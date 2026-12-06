@@ -54,7 +54,7 @@ async def _discover(settings: Settings, db: Database, enrich: bool, max_enrich: 
             rate_reserve=settings.rate_limit_reserve,
         )
     print(json.dumps(result.to_dict(), indent=2))
-    return 0 if result.status in ("succeeded", "partial") else 1
+    return 0 if result.status in ("succeeded", "partial", "empty") else 1
 
 
 def _inventory(db: Database, as_json: bool) -> int:

@@ -113,6 +113,13 @@ def plan_steps(
     return steps
 
 
+def _is_empty_repository(exc: Exception, size_kb: int | None) -> bool:
+    """GitHub lists a default branch even for a repository with no commits; cloning it then
+    fails with "Remote branch ... not found". Only that case, on a 0 KB repository, is empty."""
+    return (isinstance(exc, CloneError) and not size_kb
+            and "not found in upstream" in str(exc))
+
+
 def scan_repository(settings: Settings, db: Database, full_name: str, *, deep: bool = False,
                     sandbox: DockerSandbox | None = None) -> ScanReport:
     with db.session() as s:
@@ -141,8 +148,12 @@ def scan_repository(settings: Settings, db: Database, full_name: str, *, deep: b
         analysis = analyze_tree(settings, clone.path, deep, sandbox)
         findings, step_log, profile_dict = analysis.findings, analysis.steps, analysis.profile
     except (CloneError, SandboxError) as exc:
-        status, error = "failed", str(exc)
-        log.error("scan of %s failed: %s", full_name, exc)
+        if _is_empty_repository(exc, size_kb):
+            status, error = "empty", "the repository has no commits yet; nothing to scan"
+            log.info("scan of %s skipped: repository is empty", full_name)
+        else:
+            status, error = "failed", str(exc)
+            log.error("scan of %s failed: %s", full_name, exc)
 
     findings = dedupe(findings)
     coverage = coverage_of(step_log)
@@ -186,6 +197,9 @@ def scan_repository(settings: Settings, db: Database, full_name: str, *, deep: b
                     old.status = "fixed"  # no longer reproduced on the current head
         if status in ("succeeded", "partial"):
             repo_row.health_score = score
+            repo_row.last_scanned_at = datetime.now(UTC)
+        elif status == "empty":  # checked: the daily planner moves on to other repositories
+            repo_row.health_score = None
             repo_row.last_scanned_at = datetime.now(UTC)
         audit.append(s, ACTOR, "scan.finished", full_name,
                      {"scan_id": scan_id, "status": status, "health": score, "counts": counts,

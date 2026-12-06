@@ -174,15 +174,18 @@ def parse_pytest(step: StepResult, project: str) -> list[Finding]:
 
 
 # ================================================================================= Node
+# corepack refuses an install directory that does not exist yet (ENOENT on lstat).
+_COREPACK = "mkdir -p /work/.nexus/bin && corepack enable --install-directory /work/.nexus/bin && "
+
+
 def _pm_install(project: NodeProject) -> str:
     flags = "--ignore-scripts"
     if project.package_manager == "pnpm":
-        return ("corepack enable --install-directory /work/.nexus/bin && "
+        return (_COREPACK +
                 f"/work/.nexus/bin/pnpm install {flags} "
                 + ("--frozen-lockfile" if project.has_lockfile else "--no-frozen-lockfile"))
     if project.package_manager == "yarn":
-        return ("corepack enable --install-directory /work/.nexus/bin && "
-                f"/work/.nexus/bin/yarn install {flags}")
+        return _COREPACK + f"/work/.nexus/bin/yarn install {flags}"
     if project.has_lockfile:
         return f"npm ci {flags} --no-audit --no-fund --loglevel=error"
     return f"npm install {flags} --no-audit --no-fund --loglevel=error"

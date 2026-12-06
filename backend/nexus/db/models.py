@@ -155,7 +155,8 @@ class RepositoryScan(Base):
     )
     started_at: Mapped[datetime] = mapped_column(default=utcnow)
     finished_at: Mapped[datetime | None]
-    status: Mapped[str] = mapped_column(String(16), default="running")  # running|succeeded|failed
+    # running|succeeded|partial|failed|empty (no commits yet)
+    status: Mapped[str] = mapped_column(String(16), default="running")
     head_sha: Mapped[str | None] = mapped_column(String(64))
     deep: Mapped[bool] = mapped_column(default=False)
     profile: Mapped[dict[str, Any]] = mapped_column(default=dict)

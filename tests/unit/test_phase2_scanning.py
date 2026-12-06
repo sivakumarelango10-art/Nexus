@@ -3,6 +3,8 @@ from pathlib import Path
 
 import pytest
 
+from nexus.config import Settings
+from nexus.db.session import Database
 from nexus.execution.process import ProcessResult
 from nexus.execution.sandbox import DockerSandbox, SandboxLimits, StepResult
 from nexus.intelligence.findings import Finding, health_score
@@ -281,3 +283,64 @@ def test_node_test_needing_a_database_is_environment_not_defect() -> None:
         ("needs-external-service", "info", "environment")]
     real = parse_node_test(step("AssertionError: expected 3 to equal 4", exit_code=1), "")
     assert [(f.rule, f.confidence) for f in real] == [("test-failure", "probable")]
+
+
+# ------------------------------------------------------------------ corepack / empty repos
+def test_corepack_install_directory_exists_before_enable() -> None:
+    """corepack fails with ENOENT when --install-directory does not exist (seen on every pnpm
+    repository before this fix: install exited 1 in under a second, coverage 0)."""
+    for pm in ("pnpm", "yarn"):
+        script = node_steps(NodeProject(path="", package_manager=pm, has_lockfile=True),
+                            deep=False)[0].script
+        mkdir = script.index("mkdir -p /work/.nexus/bin")
+        assert mkdir < script.index("corepack enable --install-directory /work/.nexus/bin")
+        assert script.index("corepack enable") < script.index(f"/work/.nexus/bin/{pm} install")
+
+
+def _empty_repo_db(tmp_path: Path, size_kb: int) -> tuple[Settings, Database]:
+    from nexus.db.models import Repository
+    from tests.unit.test_repair import settings_for
+
+    settings = settings_for(tmp_path)
+    db = Database(settings.database_url)
+    db.create_all()
+    with db.session() as s:
+        s.add(Repository(id=7, full_name="o/blank", name="blank", owner="o", html_url="x",
+                         visibility="private", is_private=True, is_fork=False,
+                         is_archived=False, default_branch="main", size_kb=size_kb))
+    return settings, db
+
+
+def _clone_fails(*_a: object, **_k: object) -> None:
+    raise CloneError("git clone failed: Cloning into 'x'...\n"
+                     "fatal: Remote branch main not found in upstream origin")
+
+
+def test_empty_repository_is_reported_empty_not_failed(tmp_path: Path,
+                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    from nexus.db.models import Repository
+    from nexus.intelligence import scan_service
+
+    settings, db = _empty_repo_db(tmp_path, size_kb=0)
+    monkeypatch.setattr(scan_service, "ensure_clone", _clone_fails)
+    report = scan_service.scan_repository(settings, db, "o/blank")
+    assert report.status == "empty" and report.health_score is None
+    assert "no commits" in (report.error or "")
+    with db.session() as s:
+        repo = s.get(Repository, 7)
+        # checked, so the daily planner rotates past it
+        assert repo is not None and repo.last_scanned_at is not None
+
+
+def test_clone_failure_of_a_non_empty_repository_is_still_a_failure(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from nexus.db.models import Repository
+    from nexus.intelligence import scan_service
+
+    settings, db = _empty_repo_db(tmp_path, size_kb=512)
+    monkeypatch.setattr(scan_service, "ensure_clone", _clone_fails)
+    report = scan_service.scan_repository(settings, db, "o/blank")
+    assert report.status == "failed" and "Remote branch" in (report.error or "")
+    with db.session() as s:
+        repo = s.get(Repository, 7)
+        assert repo is not None and repo.last_scanned_at is None
