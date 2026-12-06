@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import uvicorn
+from sqlalchemy import select
 
 from nexus import audit
 from nexus.agents.messages import (
@@ -35,6 +36,7 @@ from nexus.db.models import (
     Approval,
     CycleRun,
     Job,
+    MemoryEntry,
     Notification,
     NotificationDelivery,
     ProjectIdea,
@@ -159,6 +161,7 @@ def seed(settings: Settings, db: Database) -> None:
                        decided_at=now - timedelta(minutes=2), reason="wait for the release",
                        expires_at=expires, created_at=now - timedelta(minutes=3)))
         _seed_agents(s, now)
+        _seed_memory(s, now)
         audit.append(s, "e2e", "seeded", None, {"repos": len(REPOS)})
         s.add(CycleRun(trigger="scheduled", status="succeeded", pid=1,
                        started_at=now - timedelta(hours=10), heartbeat_at=now - timedelta(hours=9),
@@ -199,6 +202,49 @@ def seed(settings: Settings, db: Database) -> None:
                                            next_attempt_at=now + timedelta(days=1),
                                            last_error="toast failed" if status != "sent"
                                            else None))
+
+
+def _seed_memory(s: Any, now: datetime) -> None:
+    """Long-term memory as the agents and a person would have left it (one corrected entry).
+    Fixed dates: the page shows them, and the visual baseline must not change daily."""
+    from nexus.memory.service import content_hash
+
+    del now
+    day = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
+
+    fixture, atlas, orbit = (f"{OWNER}/{n}" for n in ("nexus-sandbox-fixture", "atlas-web",
+                                                       "orbit-api"))
+    rows = [
+        ("instruction", atlas, "Router API", "Keep the public router API of atlas-web backwards "
+         "compatible.", "user:dashboard", None, True),
+        ("architecture", fixture, "Architecture of nexus-sandbox-fixture", "Python package with "
+         "pytest tests and pip requirements; no CI and no container.", "agent:documentation",
+         "goal:1", False),
+        ("fix", fixture, "Fix: ruff F401 at calc.py:1", "unused import os. Fixed by: remove the "
+         "unused import (1 file(s), 1 line(s)); verification passed.", "agent:documentation",
+         "goal:1", False),
+        ("failed_fix", fixture, "Failed fix: ruff F401 at calc.py:1", "Attempt 1 (add a noqa "
+         "comment) failed verification: the reviewer blocks silenced warnings.",
+         "agent:documentation", "goal:1", False),
+        ("bug", orbit, "B608 in app/db.py", "bandit reported B608 (medium, probable confidence, "
+         "security) at app/db.py:42; scan #3.", "agent:documentation", "goal:2", False),
+    ]
+    for i, (kind, repo, title, content, source, ref, approved) in enumerate(rows):
+        s.add(MemoryEntry(kind=kind, repository=repo, title=title, content=content,
+                          content_hash=content_hash(kind, repo, content),
+                          key="architecture" if kind == "architecture" else None, source=source,
+                          source_ref=ref, sources=[ref] if ref else [], tags=[],
+                          approved=approved, created_at=day + timedelta(hours=i),
+                          updated_at=day + timedelta(hours=i)))
+    s.flush()
+    current = s.scalars(select(MemoryEntry).where(MemoryEntry.kind == "architecture")).one()
+    old = "Python package with pytest tests; CI on GitHub Actions."
+    s.add(MemoryEntry(kind="architecture", repository=fixture, key="architecture",
+                      title="Architecture of nexus-sandbox-fixture", content=old,
+                      content_hash=content_hash("architecture", fixture, old),
+                      source="agent:documentation", source_ref="goal:0", sources=["goal:0"],
+                      tags=[], superseded_by=current.id, correction_reason="there is no CI",
+                      created_at=day - timedelta(days=2), updated_at=day - timedelta(days=2)))
 
 
 def _seed_agents(s: Any, now: datetime) -> None:
@@ -300,6 +346,7 @@ def main() -> None:
     slot_local = datetime.now().astimezone() - timedelta(hours=8)
     settings = Settings.load(env={"NEXUS_DATA_DIR": str(data_dir), "NEXUS_GITHUB_OWNER": OWNER,
                                   "OLLAMA_BASE_URL": "http://127.0.0.1:9",
+                                  "NEXUS_MEMORY_EMBEDDINGS": "off",
                                   "NEXUS_API_TOKEN": E2E_TOKEN,
                                   "NEXUS_WRITE_ALLOWLIST": "atlas-web",
                                   "NEXUS_CYCLE_TIME": f"{slot_local:%H:%M}",

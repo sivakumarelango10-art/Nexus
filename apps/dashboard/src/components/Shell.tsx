@@ -14,6 +14,7 @@ const NAV = [
   { href: "/repositories", label: "Repositories" },
   { href: "/tasks", label: "Autonomous tasks" },
   { href: "/agents", label: "Agents" },
+  { href: "/memory", label: "Memory" },
   { href: "/autonomy", label: "Autonomy & approvals" },
   { href: "/projects", label: "Project creator" },
   { href: "/providers", label: "AI providers" },

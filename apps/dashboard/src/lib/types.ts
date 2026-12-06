@@ -83,6 +83,23 @@ export interface AgentGoalDetail extends AgentGoalRow {
   tasks: AgentTaskRow[]; messages: AgentMessageRow[];
 }
 
+export type MemoryKind = "architecture" | "bug" | "fix" | "failed_fix" | "decision" |
+  "instruction" | "execution" | "policy";
+export interface MemoryEntryRow {
+  id: number; kind: MemoryKind; repository: string | null; title: string; content: string;
+  source: string; source_ref: string | null; approved: boolean; created_at: string;
+  updated_at: string; sources?: string[]; seen_count?: number; use_count?: number;
+  superseded_by?: number | null; score?: number;
+  reasons?: { similarity: number; method: string; recency: number; scope: number };
+}
+export interface MemoryList { mode: "search" | "list"; entries: MemoryEntryRow[] }
+export interface MemoryStats {
+  total: number; current: number; superseded: number; by_kind: Record<string, number>;
+  embedded: number; not_embedded: number; embedding_models: string[];
+  repositories: { repository: string | null; entries: number }[];
+  kinds: Record<string, string>;
+}
+
 export type Permission = "allow" | "approval" | "deny";
 export interface OperationDecision { permission: Permission; reasons: string[] }
 

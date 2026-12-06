@@ -392,3 +392,69 @@ test("agent actions are refused from another origin and validated", async ({ req
     kind: "repair", repository: "nexus-e2e/atlas-web", reason: "no token" } });
   expect(direct.status()).toBe(401);
 });
+
+test("memory: search, add an instruction, correct and forget", async ({ page, consoleErrors }) => {
+  void consoleErrors;
+  await page.goto("/memory");
+  await ready(page);
+  await expect(page.locator("[data-memory-id]")).toHaveCount(5); // the replaced entry is hidden
+  await expect(page.locator("[data-memory-count='instruction']")).toHaveText("1");
+  await page.getByLabel("Search memory").fill("router api compatible");
+  await page.getByRole("button", { name: "Search" }).click();
+  await expect(page.locator("[data-memory-mode='search']")).toBeVisible();
+  await expect(page.locator("[data-memory-id]").first()).toHaveAttribute("data-memory-kind",
+    "instruction");
+
+  await page.getByLabel("Memory repository").selectOption("nexus-e2e/orbit-api");
+  const remember = page.getByRole("button", { name: "Remember" });
+  await expect(remember).toBeDisabled();
+  await page.getByLabel("Instruction text").fill("Never touch the billing migrations.");
+  await remember.click();
+  await expect(page.locator("[data-memory-message]")).toHaveText("Memory #7 stored.");
+  await page.getByLabel("Instruction text").fill("Never touch the billing migrations.");
+  await remember.click();
+  await expect(page.locator("[data-memory-message]")).toHaveText("Memory #7 was already known.");
+
+  await page.getByLabel("Search memory").fill("");
+  await page.getByRole("button", { name: "Search" }).click();
+  const bug = page.locator("[data-memory-id='5']");
+  await bug.getByRole("button", { name: "Correct" }).click();
+  await bug.getByLabel("Corrected text").fill("bandit B608 at app/db.py:42 is a false alarm: "
+    + "the query uses bound parameters.");
+  const save = bug.getByRole("button", { name: "Save correction" });
+  await expect(save).toBeDisabled(); // a reason is required
+  await bug.getByLabel("Reason to correct").fill("reviewed the query");
+  await save.click();
+  await expect(page.locator("[data-memory-message]")).toHaveText("Memory #5 corrected by #8.");
+  await expect(page.locator("[data-memory-id='5']")).toHaveCount(0);
+  const fixed = page.locator("[data-memory-id='8']");
+  await fixed.getByRole("button", { name: "Forget" }).click();
+  await fixed.getByLabel("Reason to forget").fill("no longer relevant");
+  await fixed.getByRole("button", { name: "Forget for good" }).click();
+  await expect(page.locator("[data-memory-message]")).toHaveText("Memory #8 forgotten.");
+  await expect(page.locator("[data-memory-id='8']")).toHaveCount(0);
+});
+
+test("memory actions are refused from another origin, validated, and never store secrets", async ({
+  request }) => {
+  const cross = await request.post("/control/memory", {
+    headers: { Origin: "http://evil.example" },
+    data: { action: "add", kind: "instruction", content: "from evil" } });
+  expect(cross.status()).toBe(403);
+  for (const data of [{ action: "add", kind: "execution", content: "agents only" },
+    { action: "add", kind: "instruction", content: "" },
+    { action: "add", kind: "instruction", content: "x", repository: "../../etc" },
+    { action: "correct", id: "1; drop", content: "x", reason: "bad id" },
+    { action: "forget", id: 1, reason: "" },
+    { action: "teleport" }]) {
+    expect((await request.post("/control/memory", { data })).status(), JSON.stringify(data))
+      .toBe(400);
+  }
+  const secret = await request.post("/control/memory", { data: { action: "add",
+    kind: "instruction", content: `deploy with ghp_${"Z9y8X7w6V5u4T3s2R1q0".repeat(2)}` } });
+  expect(secret.status()).toBe(400);
+  expect(await secret.text()).not.toContain("Z9y8X7w6");
+  const direct = await request.post(`${API}/api/memory`, { data: {
+    kind: "instruction", content: "no token" } });
+  expect(direct.status()).toBe(401);
+});

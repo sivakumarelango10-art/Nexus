@@ -173,12 +173,13 @@ code { font-family: "Cascadia Code", "JetBrains Mono", ui-monospace, monospace; 
   border: 1px solid var(--line-2); color: var(--muted); text-transform: capitalize;
   max-width: 100%; }
 .pill-succeeded, .pill-merged, .pill-healthy, .pill-verified, .pill-armed, .pill-created,
-.pill-stable_production, .pill-fixed { color: var(--good); border-color: rgba(52, 211, 153, 0.4); }
+.pill-stable_production, .pill-fixed, .pill-fix { color: var(--good); border-color: rgba(52, 211, 153, 0.4); }
 .pill-running, .pill-pr_opened, .pill-verifying, .pill-generating, .pill-active_development,
-.pill-proposed { color: var(--accent-2); border-color: rgba(56, 189, 248, 0.4); }
-.pill-failed, .pill-broken, .pill-unreachable, .pill-stopped, .pill-confirmed, .pill-blocked {
+.pill-proposed, .pill-instruction, .pill-decision { color: var(--accent-2); border-color: rgba(56, 189, 248, 0.4); }
+.pill-failed, .pill-broken, .pill-unreachable, .pill-stopped, .pill-confirmed, .pill-blocked,
+.pill-failed_fix {
   color: var(--bad); border-color: rgba(248, 113, 113, 0.4); }
-.pill-queued, .pill-probable, .pill-rolled_back, .pill-experimental { color: var(--warn);
+.pill-queued, .pill-probable, .pill-rolled_back, .pill-experimental, .pill-bug { color: var(--warn);
   border-color: rgba(245, 158, 11, 0.4); }
 
 /* ---------------------------------------------------------------- notifications */
@@ -356,3 +357,17 @@ h3.sub { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; col
 .btn.danger { border-color: rgba(248, 113, 113, 0.5); color: #fecaca; }
 .pill-working, .pill-planned, .pill-ready, .pill-waiting { color: var(--accent);
   border-color: rgba(94, 234, 212, 0.4); }
+
+/* ------------------------------------------------------------------ memory */
+.memory-search { display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
+.memory-search .search { flex: 1 1 220px; min-width: 0; }
+.memory-search select { font: inherit; font-size: 13px; color: var(--text); background: var(--bg-2);
+  border: 1px solid var(--line-2); border-radius: 8px; padding: 6px 8px; }
+.memory-list { display: grid; gap: 0; }
+.memory-entry { border-bottom: 1px solid var(--line); padding: 10px 0; display: grid; gap: 4px;
+  min-width: 0; }
+.memory-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 13px; }
+.memory-head > .pill { flex: 0 0 auto; }
+.memory-content { margin: 0; font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; }
+.memory-actions { display: flex; gap: 14px; }
+.memory-text { width: 100%; min-height: 64px; resize: vertical; line-height: 1.4; }

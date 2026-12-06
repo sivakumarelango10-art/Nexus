@@ -64,6 +64,23 @@ export async function agentAction<T = unknown>(body: AgentAction): Promise<T> {
   return data as T;
 }
 
+export type MemoryAction =
+  | { action: "add"; kind: "instruction" | "decision"; content: string; repository?: string }
+  | { action: "correct"; id: number; content: string; reason: string }
+  | { action: "forget"; id: number; reason: string };
+
+/** Memory changes go through the dashboard server (token stays server-side). */
+export async function memoryAction<T = unknown>(body: MemoryAction): Promise<T> {
+  const response = await fetch("/control/memory", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  const data = (await response.json().catch(() => ({}))) as { detail?: string; error?: string };
+  if (!response.ok) {
+    throw new ApiError(response.status, data.detail ?? data.error ?? `${body.action} failed`);
+  }
+  return data as T;
+}
+
 export type AutonomyAction =
   | { action: "global"; reason: string; mode?: number; default_mode?: number;
       operations?: Record<string, string> }
