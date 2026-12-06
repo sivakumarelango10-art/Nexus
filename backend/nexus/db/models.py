@@ -244,6 +244,8 @@ class RepairJob(Base):
     # Verified file contents ({path: text | None for delete}) kept so an approved proposal can be
     # published later without regenerating it; pinned by `diff_hash`.
     patch: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    # {"files": n, "lines": m} of the stored patch (the autonomy size limits use these).
+    change_stats: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
 
 class RepositoryPolicy(Base):

@@ -33,7 +33,7 @@ from nexus.github.writer import GitHubWriter
 from nexus.intelligence.scan_service import analyze_tree
 from nexus.notify import Category, Event, Severity, notify
 from nexus.repair.edits import EditError, PatchResult, apply_edits
-from nexus.repair.generator import FindingContext, propose_fix
+from nexus.repair.generator import FindingContext, Proposal, propose_fix
 from nexus.repair.merge_gate import GateInput, evaluate
 from nexus.workspace.clones import CloneError, ensure_clone
 
@@ -199,107 +199,225 @@ def pr_body_from_job(finding: FindingContext, job: RepairJob, risk: Any) -> str:
     )
 
 
+def context_to_dict(ctx: _Context) -> dict[str, Any]:
+    """A repair context as plain JSON, so separate agents (and processes) can pass it on."""
+    f = ctx.finding
+    return {"full_name": ctx.full_name, "repo_id": ctx.repo_id,
+            "default_branch": ctx.default_branch, "private": ctx.private,
+            "size_kb": ctx.size_kb,
+            "finding": {"tool": f.tool, "rule": f.rule, "severity": f.severity,
+                        "message": f.message, "path": f.path, "line": f.line},
+            "fingerprint": ctx.fingerprint, "scan_head": ctx.scan_head,
+            "baseline": sorted(ctx.baseline), "baseline_coverage": ctx.baseline_coverage,
+            "related": list(ctx.related), "category": ctx.category}
+
+
+def context_from_dict(data: dict[str, Any]) -> _Context:
+    f = data["finding"]
+    return _Context(str(data["full_name"]), int(data["repo_id"]), str(data["default_branch"]),
+                    bool(data["private"]), int(data["size_kb"]),
+                    FindingContext(f["tool"], f["rule"], f["severity"], f["message"],
+                                   f.get("path"), f.get("line")),
+                    str(data["fingerprint"]), str(data["scan_head"]), set(data["baseline"]),
+                    float(data["baseline_coverage"]), list(data["related"]),
+                    str(data.get("category") or "lint"))
+
+
+def start_repair(db: Database, finding_id: int) -> tuple[_Context, int]:
+    """Claim an open finding for repair: checks it is fixable and not already in flight,
+    creates the repair job and marks the finding `fixing`."""
+    return _load(db, finding_id)
+
+
+async def checked_clone(settings: Settings, ctx: _Context) -> Path:
+    """The managed clone, at exactly the commit the finding was found on."""
+    clone = await asyncio.to_thread(ensure_clone, settings.workspace_dir, ctx.full_name,
+                                    ctx.default_branch, ctx.size_kb, settings.max_repo_size_mb)
+    if clone.head_sha != ctx.scan_head:
+        raise RepairError("repository moved since the scan; rescan before repairing")
+    return clone.path
+
+
+async def develop_patch(settings: Settings, db: Database, ctx: _Context, job_id: int, *,
+                        router: AIRouter, clone_path: Path, job_dir: Path, attempt: int,
+                        feedback: str | None) -> tuple[PatchResult, Proposal]:
+    """Developer step: ask the model for edits and apply them to a fresh copy of the clone.
+    Raises EditError when the edits cannot be applied. The applied contents are stored on the
+    job (not yet verified: status stays `verifying` until the tester passes them)."""
+    WritePolicy(settings, db).check_stop()
+    _update(db, job_id, status="generating", attempts=attempt)
+    await asyncio.to_thread(_fresh_copy, clone_path, job_dir)
+    proposal = await propose_fix(router, job_dir, ctx.finding, ctx.full_name, ctx.private,
+                                 ctx.related, feedback)
+    patch = apply_edits(job_dir, proposal.edits)
+    risk = classify_changes(patch.changes)
+    _update(db, job_id, status="verifying", diff=patch.diff, diff_hash=patch.diff_hash,
+            patch=dict(patch.contents), provider=proposal.provider, model=proposal.model,
+            explanation=proposal.explanation, risk_tier=risk.tier, risk_reasons=risk.reasons,
+            change_stats={"files": len(patch.changes),
+                          "lines": sum(c.added + c.removed for c in patch.changes)})
+    return patch, proposal
+
+
+def block_critical(db: Database, finding_id: int, job_id: int, patch: PatchResult,
+                   proposal: Proposal, outcome: RepairOutcome) -> bool:
+    """Critical-risk changes are never automated: record and stop. True when blocked."""
+    risk = classify_changes(patch.changes)
+    if risk.tier != "critical":
+        return False
+    _update(db, job_id, status="blocked", risk_tier=risk.tier, risk_reasons=risk.reasons,
+            diff=patch.diff, diff_hash=patch.diff_hash, provider=proposal.provider,
+            model=proposal.model, explanation=proposal.explanation)
+    outcome.status, outcome.risk_tier = "blocked", risk.tier
+    outcome.reasons = ["blocked (critical risk, never automated): " + "; ".join(risk.reasons)]
+    _set_finding(db, finding_id, "open")
+    return True
+
+
+async def materialize(job_id: int, db: Database, clone_path: Path, job_dir: Path) -> str:
+    """Rebuild the patched tree from the stored contents (tester/security in another task or
+    process). Returns the stored diff hash, which pins what was checked."""
+    with db.session() as s:
+        job = s.get(RepairJob, job_id)
+        if job is None or not job.patch or not job.diff_hash:
+            raise RepairError(f"repair job {job_id} has no stored patch")
+        contents, digest = dict(job.patch), job.diff_hash
+    await asyncio.to_thread(_fresh_copy, clone_path, job_dir)
+    for rel, text in contents.items():
+        target = job_dir / rel
+        if not target.resolve().is_relative_to(job_dir.resolve()):
+            raise RepairError(f"stored patch path escapes the workspace: {rel}")
+        if text is None:
+            target.unlink(missing_ok=True)
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(str(text), encoding="utf-8", newline="")
+    return digest
+
+
+def verify_patch(settings: Settings, ctx: _Context, root: Path,
+                 sandbox: DockerSandbox | None) -> tuple[bool, dict[str, Any], str]:
+    """Tester step: rescan the patched tree in the sandbox (see `_verify`)."""
+    return _verify(settings, ctx, root, sandbox)
+
+
+def give_up(db: Database, job_id: int, finding_id: int, evidence: dict[str, Any],
+            feedback: str | None, outcome: RepairOutcome) -> RepairOutcome:
+    _update(db, job_id, status="failed", verification=evidence,
+            error=feedback or "no valid patch")
+    _set_finding(db, finding_id, "open")
+    outcome.status, outcome.reasons = "failed", [feedback or "no valid patch"]
+    return outcome
+
+
+def record_proposal(db: Database, job_id: int, evidence: dict[str, Any]) -> RiskAssessment:
+    """Mark the stored patch verified (status `proposed`) with its risk assessment."""
+    with db.session() as s:
+        job = s.get(RepairJob, job_id)
+        if job is None or not job.diff or not job.risk_tier:
+            raise RepairError(f"repair job {job_id} has no stored patch")
+        risk = RiskAssessment(job.risk_tier, list(job.risk_reasons or []))
+    _update(db, job_id, status="proposed", verification=evidence)
+    return risk
+
+
+async def route_proposal(settings: Settings, db: Database, ctx: _Context, finding_id: int,
+                         job_id: int, outcome: RepairOutcome, *, risk: RiskAssessment,
+                         files: int, lines: int, writer: GitHubWriter | None,
+                         reader: GitHubClient | None) -> RepairOutcome:
+    """DevOps step: the autonomy policy decides what happens to a verified patch: kept local
+    (deny), an approval request (approval), or published now (allow)."""
+    policy = WritePolicy(settings, db)
+    with db.session() as s:
+        job = s.get(RepairJob, job_id)
+        if job is None or job.status != "proposed" or not job.diff_hash:
+            raise RepairError(f"repair job {job_id} is not a verified proposal")
+        diff_hash, explanation = job.diff_hash, job.explanation or ""
+    outcome.status, outcome.risk_tier = "proposed", risk.tier
+    decision = policy.autonomy.decide_publish(
+        ctx.full_name, category=ctx.category, risk_tier=risk.tier, files=files, lines=lines)
+    if decision.permission == "deny":
+        outcome.reasons = ["verified patch kept as a local proposal: "
+                           + "; ".join(decision.reasons[-2:])]
+        _set_finding(db, finding_id, "open")
+        return outcome
+    if decision.permission == "approval":
+        approval_id = _ask(db, settings, ctx.full_name, ApprovalRequest(
+            kind="open_pr", repository=ctx.full_name, pin=diff_hash,
+            subject_id=job_id, subject_key=ctx.fingerprint, risk_tier=risk.tier,
+            title=f"Open a PR fixing {ctx.finding.rule} in "
+                  f"{ctx.finding.path or ctx.full_name}",
+            details={"finding_id": finding_id, "category": ctx.category,
+                     "files": files, "lines": lines,
+                     "why": decision.reasons, "explanation": explanation[:1000]}))
+        _update(db, job_id, status="awaiting_approval")
+        outcome.status = "awaiting_approval"
+        # The specific reasons follow the mode line; when the mode alone asks, say so.
+        why = decision.reasons[1:][-3:] or decision.reasons[:1]
+        outcome.reasons = [f"approval #{approval_id} requested: " + "; ".join(why)]
+        return outcome
+    if writer is None or reader is None:
+        outcome.reasons = ["dry run: no GitHub writer configured"]
+        _set_finding(db, finding_id, "open")
+        return outcome
+    return await publish(settings, db, job_id, writer=writer, reader=reader)
+
+
+def record_failure(db: Database, ctx: _Context, finding_id: int, job_id: int,
+                   exc: BaseException, outcome: RepairOutcome) -> RepairOutcome:
+    log.warning("repair job %s failed: %s", job_id, exc)
+    _update(db, job_id, status="failed", error=str(exc)[:2000])
+    _set_finding(db, finding_id, "open")
+    with db.session() as s:
+        audit.append(s, ACTOR, "repair.failed", ctx.full_name,
+                     {"job_id": job_id, "error": str(exc)[:300]})
+    outcome.status, outcome.reasons = "failed", [str(exc)]
+    return outcome
+
+
+REPAIR_ERRORS = (RepairError, PolicyViolation, GitHubError, CloneError, SandboxError, EditError,
+                 RoutingFailure, StructuredOutputError)
+
+
 async def repair_finding(settings: Settings, db: Database, finding_id: int, *,
                          router: AIRouter, writer: GitHubWriter | None = None,
                          reader: GitHubClient | None = None,
                          sandbox: DockerSandbox | None = None,
                          max_attempts: int = 2) -> RepairOutcome:
-    ctx, job_id = _load(db, finding_id)
-    policy = WritePolicy(settings, db)
+    """The whole repair in one call (CLI, fixture E2E, `repair` jobs). The agent workflow runs
+    the same steps as separate developer / tester / security / reviewer / devops tasks."""
+    ctx, job_id = start_repair(db, finding_id)
     job_dir = settings.workspace_dir / "jobs" / f"job-{job_id}"
     outcome = RepairOutcome(job_id, "failed")
     try:
-        clone = await asyncio.to_thread(ensure_clone, settings.workspace_dir, ctx.full_name,
-                                        ctx.default_branch, ctx.size_kb,
-                                        settings.max_repo_size_mb)
-        if clone.head_sha != ctx.scan_head:
-            raise RepairError("repository moved since the scan; rescan before repairing")
-
+        clone_path = await checked_clone(settings, ctx)
         feedback: str | None = None
         patch: PatchResult | None = None
         evidence: dict[str, Any] = {}
-        proposal = None
         for attempt in range(1, max_attempts + 1):
-            policy.check_stop()
-            _update(db, job_id, status="generating", attempts=attempt)
-            await asyncio.to_thread(_fresh_copy, clone.path, job_dir)
-            proposal = await propose_fix(router, job_dir, ctx.finding, ctx.full_name,
-                                         ctx.private, ctx.related, feedback)
             try:
-                patch = apply_edits(job_dir, proposal.edits)
+                patch, proposal = await develop_patch(
+                    settings, db, ctx, job_id, router=router, clone_path=clone_path,
+                    job_dir=job_dir, attempt=attempt, feedback=feedback)
             except EditError as exc:
                 feedback, patch = f"the edits could not be applied: {exc}", None
                 continue
-            risk = classify_changes(patch.changes)
-            if risk.tier == "critical":
-                _update(db, job_id, status="blocked", risk_tier=risk.tier,
-                        risk_reasons=risk.reasons, diff=patch.diff, diff_hash=patch.diff_hash,
-                        provider=proposal.provider, model=proposal.model,
-                        explanation=proposal.explanation)
-                outcome.status, outcome.risk_tier = "blocked", risk.tier
-                outcome.reasons = ["blocked (critical risk, never automated): "
-                                   + "; ".join(risk.reasons)]
-                _set_finding(db, finding_id, "open")
+            if block_critical(db, finding_id, job_id, patch, proposal, outcome):
                 return outcome
-            _update(db, job_id, status="verifying")
             passed, evidence, problems = await asyncio.to_thread(
-                _verify, settings, ctx, job_dir, sandbox)
+                verify_patch, settings, ctx, job_dir, sandbox)
             if passed:
                 break
             feedback, patch = problems, None
-        if patch is None or proposal is None:
-            _update(db, job_id, status="failed", verification=evidence,
-                    error=feedback or "no valid patch")
-            _set_finding(db, finding_id, "open")
-            outcome.reasons = [feedback or "no valid patch"]
-            return outcome
-
-        risk = classify_changes(patch.changes)
-        _update(db, job_id, status="proposed", risk_tier=risk.tier, risk_reasons=risk.reasons,
-                diff=patch.diff, diff_hash=patch.diff_hash, verification=evidence,
-                provider=proposal.provider, model=proposal.model,
-                explanation=proposal.explanation, patch=dict(patch.contents))
-        outcome.status, outcome.risk_tier = "proposed", risk.tier
-        lines = sum(c.added + c.removed for c in patch.changes)
-        decision = policy.autonomy.decide_publish(
-            ctx.full_name, category=ctx.category, risk_tier=risk.tier,
-            files=len(patch.changes), lines=lines)
-        if decision.permission == "deny":
-            outcome.reasons = ["verified patch kept as a local proposal: "
-                               + "; ".join(decision.reasons[-2:])]
-            _set_finding(db, finding_id, "open")
-            return outcome
-        if decision.permission == "approval":
-            approval_id = _ask(db, settings, ctx.full_name, ApprovalRequest(
-                kind="open_pr", repository=ctx.full_name, pin=patch.diff_hash,
-                subject_id=job_id, subject_key=ctx.fingerprint, risk_tier=risk.tier,
-                title=f"Open a PR fixing {ctx.finding.rule} in "
-                      f"{ctx.finding.path or ctx.full_name}",
-                details={"finding_id": finding_id, "category": ctx.category,
-                         "files": len(patch.changes), "lines": lines,
-                         "why": decision.reasons, "explanation": proposal.explanation[:1000]}))
-            _update(db, job_id, status="awaiting_approval")
-            outcome.status = "awaiting_approval"
-            # The specific reasons follow the mode line; when the mode alone asks, say so.
-            why = decision.reasons[1:][-3:] or decision.reasons[:1]
-            outcome.reasons = [f"approval #{approval_id} requested: " + "; ".join(why)]
-            return outcome
-        if writer is None or reader is None:
-            outcome.reasons = ["dry run: no GitHub writer configured"]
-            _set_finding(db, finding_id, "open")
-            return outcome
-        published = await publish(settings, db, job_id, writer=writer, reader=reader)
-        return published
-    except (RepairError, PolicyViolation, GitHubError, CloneError, SandboxError, EditError,
-            RoutingFailure, StructuredOutputError) as exc:
-        log.warning("repair job %s failed: %s", job_id, exc)
-        _update(db, job_id, status="failed", error=str(exc)[:2000])
-        _set_finding(db, finding_id, "open")
-        with db.session() as s:
-            audit.append(s, ACTOR, "repair.failed", ctx.full_name,
-                         {"job_id": job_id, "error": str(exc)[:300]})
-        outcome.status, outcome.reasons = "failed", [str(exc)]
-        return outcome
+        if patch is None:
+            return give_up(db, job_id, finding_id, evidence, feedback, outcome)
+        risk = record_proposal(db, job_id, evidence)
+        return await route_proposal(
+            settings, db, ctx, finding_id, job_id, outcome, risk=risk,
+            files=len(patch.changes), lines=sum(c.added + c.removed for c in patch.changes),
+            writer=writer, reader=reader)
+    except REPAIR_ERRORS as exc:
+        return record_failure(db, ctx, finding_id, job_id, exc, outcome)
     finally:
         if job_dir.exists():
             await asyncio.to_thread(shutil.rmtree, job_dir, True)
