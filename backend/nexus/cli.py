@@ -530,6 +530,32 @@ def _autonomy_cmd(settings: Settings, db: Database, args: argparse.Namespace) ->
     return 1
 
 
+def _fleet_cmd(settings: Settings, db: Database, args: argparse.Namespace) -> int:
+    from nexus.intelligence.fleet import fleet_status
+
+    report = fleet_status(db, fresh_days=args.days)
+    if args.json:
+        print(json.dumps(report, indent=2, default=str))
+    else:
+        for r in report["repositories"]:
+            c = r["coverage"]
+            cov = f"{round(c * 100)}%" if isinstance(c, int | float) else "-"
+            print(f"{r['repository'].split('/')[-1]:<40} {r['state']:<9} {cov:>5}  {r['reason']}")
+        counts = ", ".join(f"{k} {v}" for k, v in report["counts"].items() if v)
+        print(f"{report['total']} repositories: {counts}")
+        print(f"to refresh: {len(report['refresh'])}")
+    if not args.refresh:
+        return 0
+    from nexus.orchestrator.queue import JobQueue
+
+    queue = JobQueue(db)
+    queued = [name for name in report["refresh"]
+              if queue.enqueue("scan", name, priority=80) is not None]
+    print(f"queued {len(queued)} scan job(s); already queued or running: "
+          f"{len(report['refresh']) - len(queued)}. Run them with `nexus worker`.")
+    return 0
+
+
 def _memory_cmd(settings: Settings, db: Database, args: argparse.Namespace) -> int:
     from nexus.memory import service as mem
     from nexus.memory.embeddings import embedder_for
@@ -801,6 +827,12 @@ def main(argv: list[str] | None = None) -> int:
     ag.add_argument("--run", action="store_true", help="review/repair: run the agents now")
     ag.add_argument("--concurrency", type=int, default=None)
     ag.add_argument("--reason", default="", help="cancel: why (audited)")
+    fl = sub.add_parser("fleet", help="scan state of every repository (fresh, partial, empty, "
+                                      "failed, legacy, outdated, running, never)")
+    fl.add_argument("--days", type=int, default=7, help="a complete scan is fresh this long")
+    fl.add_argument("--json", action="store_true")
+    fl.add_argument("--refresh", action="store_true",
+                    help="queue a scan for every repository that is not fresh (read-only)")
     me = sub.add_parser("memory", help="long-term memory: list | search | show | add | "
                                        "correct | forget | stats | reindex")
     me.add_argument("action", choices=["list", "search", "show", "add", "correct", "forget",
@@ -881,6 +913,8 @@ def main(argv: list[str] | None = None) -> int:
             return asyncio.run(_agents_cmd(settings, db, args))
         if args.command == "memory":
             return _memory_cmd(settings, db, args)
+        if args.command == "fleet":
+            return _fleet_cmd(settings, db, args)
         if args.command in ("ideas", "create"):
             return asyncio.run(_creator(settings, db, args))
         if args.command in ("repair", "merge-pending", "fixture"):

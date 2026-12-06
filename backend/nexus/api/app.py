@@ -706,6 +706,12 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
             raise HTTPException(409, f"goal is already {result}")
         return {"goal_id": goal_id, "result": result}
 
+    @app.get("/api/fleet")
+    def fleet(days: int = Query(default=7, ge=1, le=90)) -> dict[str, Any]:
+        from nexus.intelligence.fleet import fleet_status
+
+        return fleet_status(database, fresh_days=days)
+
     @app.get("/api/memory")
     def memory(q: str = Query(default="", max_length=500),
                repository: str | None = Query(default=None, max_length=255),
