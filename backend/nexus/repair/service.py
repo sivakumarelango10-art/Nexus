@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import re
 import shutil
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from sqlalchemy import select
 
@@ -28,11 +31,18 @@ from nexus.core.policy import (
 from nexus.db.models import RepairJob, Repository, RepositoryScan, ScanFinding
 from nexus.db.session import Database
 from nexus.execution.sandbox import DockerSandbox, SandboxError
-from nexus.github.client import GitHubClient, GitHubError
+from nexus.github.client import GitHubClient, GitHubError, RateLimitExhausted
 from nexus.github.writer import GitHubWriter
 from nexus.intelligence.scan_service import analyze_tree
 from nexus.notify import Category, Event, Severity, notify
-from nexus.repair.edits import EditError, PatchResult, apply_edits
+from nexus.repair.edits import (
+    EditError,
+    PatchResult,
+    apply_edits,
+    digest,
+    normalise,
+    render_diff,
+)
 from nexus.repair.generator import FindingContext, Proposal, propose_fix
 from nexus.repair.merge_gate import GateInput, evaluate
 from nexus.workspace.clones import CloneError, ensure_clone
@@ -479,8 +489,18 @@ async def publish(settings: Settings, db: Database, job_id: int, *, writer: GitH
         if remote_head != job.base_sha:
             raise RepairError("default branch moved since the patch was verified; "
                               "rescan and repair again (stale base)")
+        await check_patch_integrity(reader, full, job)
         fingerprint = finding.fingerprint if finding else "00000000"
-        branch = f"nexus/fix/{_slug(rule)}-{fingerprint[:8]}-{job_id}"
+        name = f"nexus/fix/{_slug(rule)}-{fingerprint[:8]}-{job_id}"
+        left = await writer.ref_sha(full, name)
+        branch = name
+        if left is not None:
+            # An earlier publish of this same job was cut off (worker stopped, crash) after
+            # creating its branch. Never adopt it (its content is unknown): start it over.
+            await writer.delete_branch(full, name, base)
+            with db.session() as s:
+                audit.append(s, ACTOR, "repair.resumed", full,
+                             {"job_id": job_id, "branch": name, "stale_head": left})
         await writer.create_branch(full, branch, job.base_sha, base, pin=job.diff_hash)
         commit = await writer.commit_files(
             full, branch, base, job.base_sha, dict(job.patch),
@@ -500,6 +520,8 @@ async def publish(settings: Settings, db: Database, job_id: int, *, writer: GitH
         with db.session() as s:
             audit.append(s, ACTOR, "repair.pr_opened", full,
                          {"job_id": job_id, "pr": pr["number"], "risk": risk.tier})
+    except RateLimitExhausted as exc:
+        return await _rate_limited(db, writer, job, full, base, branch, exc, outcome)
     except (RepairError, PolicyViolation, GitHubError) as exc:
         log.warning("publishing repair job %s failed: %s", job_id, exc)
         status = "failed"
@@ -522,6 +544,88 @@ async def publish(settings: Settings, db: Database, job_id: int, *, writer: GitH
     outcome.status, outcome.merge_sha, outcome.reasons = (
         merged.status, merged.merge_sha, merged.reasons)
     return outcome
+
+
+async def _base_text(reader: GitHubClient, full: str, path: str, sha: str) -> str:
+    data = await reader.get_json(f"/repos/{full}/contents/{quote(path)}", {"ref": sha},
+                                 allow=(404,))
+    if data is None:
+        return ""  # created by the patch
+    if not isinstance(data, dict) or data.get("encoding") != "base64":
+        raise RepairError(f"cannot read {path} at the verified base to check the patch")
+    return normalise(base64.b64decode(str(data.get("content", ""))).decode("utf-8"))
+
+
+async def check_patch_integrity(reader: GitHubClient, full: str, job: RepairJob) -> None:
+    """What is committed must be exactly the diff that was verified and approved: the stored
+    diff must match its hash (the approval's pin), and the stored file contents must produce
+    that same diff against the base commit. Raises RepairError before anything is written."""
+    diff, patch = job.diff or "", dict(job.patch or {})
+    if digest(diff) != job.diff_hash:
+        raise RepairError("the stored diff no longer matches the hash that was verified and "
+                          "approved; nothing was written")
+    if any(not isinstance(v, str) for v in patch.values()):
+        raise RepairError("the stored patch has entries that are not file contents")
+    originals = {path: await _base_text(reader, full, path, str(job.base_sha))
+                 for path in patch}
+    if render_diff(originals, patch) != diff:
+        raise RepairError("the stored patch differs from the diff that was verified and "
+                          "approved; nothing was written")
+
+
+async def _rate_limited(db: Database, writer: GitHubWriter, job: RepairJob, full: str,
+                        base: str, branch: str | None, exc: RateLimitExhausted,
+                        outcome: RepairOutcome) -> RepairOutcome:
+    """A rate limit is not a failed repair. Remove a half-made branch if GitHub lets us (a later
+    publish cleans it up otherwise) and keep the job as it was, so an approval is not used up
+    and the next cycle publishes it again. A proposal published without an approval goes back
+    to being a local proposal and its finding reopens."""
+    log.warning("publishing repair job %s hit the GitHub rate limit: %s", job.id, exc)
+    if branch:
+        try:
+            await writer.delete_branch(full, branch, base)
+        except (GitHubError, PolicyViolation) as cleanup:
+            log.info("branch %s left for the next attempt: %s", branch, cleanup)
+    if job.status == "proposed" and job.finding_id:
+        _set_finding(db, job.finding_id, "open")
+    with db.session() as s:
+        audit.append(s, ACTOR, "repair.rate_limited", full,
+                     {"job_id": job.id, "status_kept": job.status, "error": str(exc)[:300]})
+    outcome.status = "rate_limited"
+    outcome.reasons = [f"{exc}; nothing was used up, retried by the next cycle"]
+    return outcome
+
+
+def recover_interrupted_repairs(db: Database, *, older_than: timedelta = timedelta(hours=6),
+                                now: datetime | None = None) -> int:
+    """Repairs still `generating`/`verifying` long after their last update were cut off (the
+    process that ran them stopped). Mark them failed and reopen their findings, so a finding is
+    never stuck in `fixing`. Jobs of a repository with a repair goal still in progress are left
+    to that goal: the agents resume their own work from checkpoints."""
+    from nexus.db.models import AgentGoal
+
+    cutoff = (now or datetime.now(UTC)) - older_than
+    fixed = 0
+    with db.session() as s:
+        busy = {t.lower() for t in s.scalars(select(AgentGoal.target).where(
+            AgentGoal.kind == "repair", AgentGoal.status.in_(("planned", "running")))) if t}
+        rows = s.execute(select(RepairJob, Repository.full_name).join(
+            Repository, Repository.id == RepairJob.repository_id).where(
+            RepairJob.status.in_(("generating", "verifying")))).all()
+        for job, name in rows:
+            updated = job.updated_at if job.updated_at.tzinfo else \
+                job.updated_at.replace(tzinfo=UTC)
+            if name.lower() in busy or updated > cutoff:
+                continue
+            job.status, job.error = "failed", "interrupted: the process running it stopped"
+            if job.finding_id:
+                finding = s.get(ScanFinding, job.finding_id)
+                if finding is not None and finding.status == "fixing":
+                    finding.status = "open"
+            audit.append(s, ACTOR, "repair.interrupted", name,
+                         {"job_id": job.id, "was": "generating/verifying"})
+            fixed += 1
+    return fixed
 
 
 def _diff_files(diff: str) -> dict[str, tuple[int, int]]:

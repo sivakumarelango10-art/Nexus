@@ -28,11 +28,19 @@ from nexus import __version__, audit
 from nexus.core.policy import PolicyViolation, WritePolicy
 from nexus.db.session import Database
 from nexus.github.auth import GitHubCredential
-from nexus.github.client import API_VERSION, GitHubError
+from nexus.github.client import API_VERSION, GitHubError, RateLimitExhausted
 
 log = logging.getLogger(__name__)
 ACTOR = "github-writer"
 MAX_FILE_BYTES = 1_000_000
+
+
+def _rate_limited(resp: httpx.Response, message: str) -> bool:
+    """GitHub's primary (remaining 0) and secondary (retry-after / "rate limit") limits."""
+    if resp.status_code not in (403, 429):
+        return False
+    return (resp.headers.get("x-ratelimit-remaining") == "0" or "retry-after" in resp.headers
+            or "rate limit" in message.lower())
 
 
 @dataclass(frozen=True)
@@ -80,6 +88,10 @@ class GitHubWriter:
                 message = str(resp.json().get("message", ""))[:300]
             except ValueError:
                 message = resp.text[:300]
+            if _rate_limited(resp, message):
+                # transient: the caller keeps its state (an approval is not used up) and the
+                # next cycle tries again; never retried in a loop here
+                raise RateLimitExhausted(resp.status_code, f"GitHub rate limit: {message}", path)
             raise GitHubError(resp.status_code, message, path)
         raise GitHubError(0, "unreachable", path)  # pragma: no cover
 

@@ -117,6 +117,28 @@ An approval records exactly what you are approving through its **pin**:
 
 **Notifications:** each new request raises an `approval_required` notification.
 
+### When something goes wrong
+
+Each failure leaves an honest, safe state. Each row is tested in `tests/unit/test_approval_failures.py` against the real repair, publish and merge code, with an in-memory GitHub.
+
+| Situation | What NEXUS does | State afterwards |
+|---|---|---|
+| The patch does not fix the finding (verification fails) | Retries once with the tester's feedback, then gives up. Nothing is offered for approval. | Job `failed`, finding `open`, no GitHub request |
+| The patch introduces a new finding (for example a committed credential) | Same as above; the new finding is named in the reason | Job `failed`, finding `open`, nothing written |
+| The diff changed after approval (a later attempt produced another patch) | The approval is pinned to the old diff hash, so the writer refuses | Job `failed`, nothing written; the new diff needs its own approval |
+| The stored patch no longer matches the approved diff (edited contents or diff text) | Before any write, the diff is rebuilt from the base commit's files and the stored contents, then compared with the approved diff and its hash | Job `failed`, nothing written |
+| The PR head changed after the merge approval (someone pushed) | The merge gate and GitHub's own `sha` check refuse; a comment on the PR says why | PR left open, default branch untouched |
+| CI fails | No merge; a comment on the PR lists the reasons | PR open; it merges once CI passes on the same head |
+| The approval expired before it was carried out | The writer finds no valid approval; `expire_stale` marks it `expired` | Nothing written; the patch goes back to a local proposal |
+| The default branch moved after approval | Refused as a stale base | Job `failed`, finding `open`, nothing written |
+| Duplicate request, decision or execution | The identical request is reused; deciding twice is refused; an executed approval is skipped | Exactly one PR |
+| The worker stopped mid-publish | The approval stays `approved`; the next run deletes the half-made `nexus/` branch of that job (never adopting unknown content) and starts over; audited as `repair.resumed` | One branch, one PR |
+| A repair was interrupted while generating or verifying | At worker start, jobs untouched for 6 hours are marked failed and their findings reopen (`repair.interrupted`). Jobs of a repository with a repair goal still running are left to the agents, which resume from checkpoints. | Finding `open` |
+| A failure after the commit (for example the PR request fails) | The `nexus/` branch is deleted (unless the repository's rollback is `keep_branch`) | Job `rolled_back`, finding `open`; if the deletion itself fails, the job is `failed` and the branch is reported, not hidden |
+| GitHub rate limit (primary or secondary) | Nothing is used up: the job and approval keep their state and the approved action runs again in the next cycle; no retry loop | Job unchanged, approval `approved`, `repair.rate_limited` in the audit log |
+
+Known limit: if the worker stops in the instant between GitHub opening the pull request and NEXUS recording it, the next run deletes that branch, which closes the orphan pull request on GitHub, and opens a new one. There are never two open pull requests for one job, but the closed one stays in the repository's history.
+
 ## 5. Emergency stop and kill switch
 
 - **Emergency stop** (`nexus stop`, or the top-bar button) writes `data/STOP`:

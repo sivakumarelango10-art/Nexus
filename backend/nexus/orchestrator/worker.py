@@ -23,7 +23,7 @@ from nexus.core.policy import PolicyViolation, WritePolicy
 from nexus.db.models import Approval, AuditLog, RepairJob, Repository
 from nexus.db.session import Database
 from nexus.github.auth import resolve_credential
-from nexus.github.client import GitHubClient
+from nexus.github.client import GitHubClient, RateLimitExhausted
 from nexus.github.writer import GitHubWriter
 from nexus.notify.service import Category, Event, Severity, notify
 from nexus.orchestrator.queue import ClaimedJob, JobQueue
@@ -223,6 +223,11 @@ async def h_approval(sv: Services, job: ClaimedJob) -> dict[str, Any]:
             result, ok = {"repository": full}, True
         else:
             raise ValueError(f"unknown approval kind {row['kind']}")
+        if result.get("status") == "rate_limited":
+            return {"status": "waiting", "reasons": result.get("reasons", [])}
+    except RateLimitExhausted as exc:
+        # transient: the approval stays approved and the next cycle carries it out
+        return {"status": "waiting", "reasons": [f"GitHub rate limit: {exc}"]}
     except PolicyViolation as exc:
         approvals.mark_executed(sv.db, approval_id, error=f"refused by policy: {exc}")
         raise
@@ -273,6 +278,11 @@ async def run_worker(settings: Settings, db: Database, *, max_jobs: int | None =
     interrupted = recover_interrupted_scans(db, queue.running_targets())
     if interrupted:
         log.warning("%s scan(s) were cut off by a stopped worker; marked failed", interrupted)
+    from nexus.repair.service import recover_interrupted_repairs
+
+    cut_off = recover_interrupted_repairs(db)
+    if cut_off:
+        log.warning("%s repair(s) were cut off by a stopped process; findings reopened", cut_off)
     try:
         while max_jobs is None or sum(stats.values()) < max_jobs:
             if settings.stop_file.exists():

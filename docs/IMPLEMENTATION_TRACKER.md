@@ -49,6 +49,7 @@ the "Next step" line whenever work lands. Status: ✅ done and verified · 🟡 
 | 15 | QA workflows A–I | 🟡 | unit + e2e suites; no scripted A–I walkthrough yet |
 | 16 | Autonomy modes 1–5, global + per-repository + per-operation policy, risk/size/PR limits, rollback policy | ✅ | `core/policy/autonomy.py`; `docs/AUTONOMY.md`; `tests/unit/test_autonomy.py` |
 | 16 | Approval workflow (pinned to diff hash / head SHA / repo name), enforced again in the GitHub writer | ✅ | `autonomy/approvals.py`, `github/writer.py`; CLI `nexus approvals`, API, dashboard (e2e round-trip) |
+| 16 | Approval pipeline under failure: verification failure, new security finding, diff changed after approval, PR head changed after approval, CI failure, stale approval, duplicate approval, worker interruption, rollback, GitHub rate limit | ✅ (simulated GitHub) | `tests/unit/test_approval_failures.py` (17 tests, each fix mutation-checked); `docs/AUTONOMY.md` §4 "When something goes wrong". New guards: approved-diff integrity check before any write, resumable publish, writer rate-limit detection (approval not used up), interrupted-repair recovery. Not exercised against real GitHub (it would need a deliberately failing real PR) |
 | 16 | Kill switch (stop + mode 1 + cancel queued + cancel running) and audit history | ✅ | `autonomy/control.py`; CLI, API, dashboard (e2e) |
 | 16 | Approved action executed against real GitHub | ✅ | 2026-12-06: fixture at repository mode 3, `nexus fixture e2e` stopped at approval #1 (no PR); approved from the Autonomy page → PR #2 opened, merge approval #2 requested on its own, pinned to head `2ce1539`; approved → merged `d2bea17`, branch deleted, rescan clean, audit chain OK; fixture policy reset to its default afterwards |
 | 17 | Docs: README, ARCHITECTURE, OPERATIONS, SECURITY_MODEL, DECISION_LOG, AI_PROVIDER_STRATEGY, REPOSITORY_SCANNING, CHANGELOG | ✅ | `docs/`, `CHANGELOG.md` |
@@ -89,5 +90,5 @@ Scanner bugs found and fixed by this rescan:
 
 1. After 2026-12-07 02:00, confirm the first scheduled cycle in Notifications → Nightly cycle runs
    (Stage 18). The daily cycle will gradually rescan the other 33 repositories with the fixed scanner.
-2. Record the fleet rescan results (34 queued scans) from the cycle's records; then the approval-pipeline failure scenarios.
+2. Record the fleet rescan results (34 queued scans) from the cycle's records.
 3. Split OPERATIONS.md into the remaining handover documents (Stage 17).

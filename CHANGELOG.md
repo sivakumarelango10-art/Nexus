@@ -2,6 +2,23 @@
 
 All notable changes to NEXUS AI. Dates are commit dates (UTC).
 
+## Unreleased: approval pipeline under failure (2026-12-07)
+
+### Added
+- Before anything is written, a stored patch is checked against the diff that was verified and
+  approved: the diff is rebuilt from the base commit's files and must match, and so must its hash.
+- Publishing resumes after a worker stopped mid-way: the job's half-made `nexus/` branch is
+  recreated, never adopted (`repair.resumed`).
+- Repairs cut off while generating or verifying are recovered at worker start (6 h idle, not
+  while a repair goal for the repository runs): the finding reopens (`repair.interrupted`).
+- Ten failure scenarios tested end to end (`tests/unit/test_approval_failures.py`); documented
+  in `docs/AUTONOMY.md` §4.
+
+### Fixed
+- A GitHub rate limit during a write was treated as a failed repair and used up the approval.
+  The writer now raises `RateLimitExhausted`; the job and approval keep their state and the
+  next cycle carries the action out.
+
 ## Unreleased: fleet (2026-12-07)
 
 ### Added

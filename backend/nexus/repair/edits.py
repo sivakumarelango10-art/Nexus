@@ -57,7 +57,7 @@ class PatchResult:
 
     @property
     def diff_hash(self) -> str:
-        return hashlib.sha256(self.diff.encode("utf-8")).hexdigest()
+        return digest(self.diff)
 
 
 def _resolve(root: Path, rel: str) -> Path:
@@ -76,6 +76,27 @@ def _resolve(root: Path, rel: str) -> Path:
 
 def _normalise(text: str) -> str:
     return text.replace("\r\n", "\n")
+
+
+def normalise(text: str) -> str:
+    """Line endings as the edits see them (CRLF -> LF)."""
+    return _normalise(text)
+
+
+def file_diff(rel: str, old: str, new: str) -> list[str]:
+    return list(difflib.unified_diff(old.splitlines(keepends=True),
+                                     new.splitlines(keepends=True), f"a/{rel}", f"b/{rel}", n=3))
+
+
+def render_diff(originals: dict[str, str], contents: dict[str, str]) -> str:
+    """The reviewed diff of `contents` against `originals`, in the order of `contents`: exactly
+    what `apply_edits` stores, so a stored patch can be checked against its approved diff."""
+    return "\n".join("".join(file_diff(rel, originals.get(rel, ""), new))
+                     for rel, new in contents.items())
+
+
+def digest(diff: str) -> str:
+    return hashlib.sha256(diff.encode("utf-8")).hexdigest()
 
 
 def apply_edits(root: Path, edits: list[Edit]) -> PatchResult:
@@ -116,23 +137,19 @@ def apply_edits(root: Path, edits: list[Edit]) -> PatchResult:
         current[rel] = text.replace(search, _normalise(edit.replace), 1)
 
     changes: list[FileChange] = []
-    diff_parts: list[str] = []
     contents: dict[str, str] = {}
     for rel, new in current.items():
         old = originals[rel]
         if new == old:
             continue
-        lines = list(difflib.unified_diff(old.splitlines(keepends=True),
-                                          new.splitlines(keepends=True),
-                                          f"a/{rel}", f"b/{rel}", n=3))
+        lines = file_diff(rel, old, new)
         added = sum(1 for x in lines if x.startswith("+") and not x.startswith("+++"))
         removed = sum(1 for x in lines if x.startswith("-") and not x.startswith("---"))
         changes.append(FileChange(rel, added, removed, created=old == ""))
-        diff_parts.append("".join(lines))
         contents[rel] = new
         target = _resolve(root, rel)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(new, encoding="utf-8", newline="\n")
     if not changes:
         raise EditError("edits produced no change")
-    return PatchResult(changes, contents, "\n".join(diff_parts))
+    return PatchResult(changes, contents, render_diff(originals, contents))

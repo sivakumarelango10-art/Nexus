@@ -9,6 +9,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import unquote
 
 import httpx
 
@@ -40,6 +41,9 @@ class FakeRemote:
         self.blobs: dict[str, str] = {}
         self.requests: list[tuple[str, str, Any]] = []
         self.login = OWNER
+        # one-shot canned responses: (method, regex on the path, response), first match wins
+        self.inject: list[tuple[str, str, httpx.Response]] = []
+        self._params: dict[str, str] = {}
 
     # -------------------------------------------------------------- setup helpers
     def add_repo(self, full_name: str, files: dict[str, str]) -> str:
@@ -67,6 +71,11 @@ class FakeRemote:
         body = json.loads(request.content) if request.content else None
         path = request.url.path
         self.requests.append((request.method, path, body))
+        self._params = dict(request.url.params)
+        for i, (method, pattern, response) in enumerate(self.inject):
+            if method == request.method and re.search(pattern, path):
+                del self.inject[i]
+                return response
         try:
             return self._route(request.method, path, body)
         except KeyError:
@@ -92,6 +101,12 @@ class FakeRemote:
         if method == "GET" and (g := re.match(r"^/git/ref/heads/(.+)$", rest)):
             sha = repo.refs[g.group(1)]
             return httpx.Response(200, json={"object": {"sha": sha}})
+        if method == "GET" and (g := re.match(r"^/contents/(.+)$", rest)):
+            ref = self._params.get("ref") or repo.default
+            files = repo.trees[repo.commits[repo.refs.get(ref, ref)]["tree"]]
+            raw = files[unquote(g.group(1))].encode()
+            return httpx.Response(200, json={"encoding": "base64",
+                                             "content": base64.b64encode(raw).decode()})
         if method == "GET" and (g := re.match(r"^/git/commits/(\w+)$", rest)):
             c = repo.commits[g.group(1)]
             return httpx.Response(200, json={"sha": g.group(1), "tree": {"sha": c["tree"]}})
