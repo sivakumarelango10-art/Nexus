@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hmac
 import json
+import logging
 import os
 from collections import Counter
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request
@@ -32,6 +34,7 @@ from nexus.db.session import Database
 from nexus.github.auth import resolve_credential
 from nexus.github.client import GitHubClient
 from nexus.inventory.service import DiscoverySummary, run_discovery
+from nexus.notify.service import summary as notify_summary
 
 
 class LanguageOut(BaseModel):
@@ -176,9 +179,11 @@ def build_state(settings: Settings, database: Database) -> dict[str, Any]:
                 "average_health": round(sum(scored) / len(scored), 1) if scored else None,
                 "by_category": dict(Counter(r.category for r in repos).most_common()),
             },
+            "notifications": notify_summary(database),
         }
 
 
+log = logging.getLogger(__name__)
 ClientFactory = Callable[[Settings], GitHubClient]
 
 
@@ -188,15 +193,39 @@ def default_client_factory(settings: Settings) -> GitHubClient:
 
 
 def create_app(settings: Settings | None = None, db: Database | None = None,
-               client_factory: ClientFactory = default_client_factory) -> FastAPI:
+               client_factory: ClientFactory = default_client_factory,
+               health_interval_s: float = 300) -> FastAPI:
     settings = settings or Settings.load()
     database = db or Database(settings.database_url)
     discovery_lock = asyncio.Lock()
 
+    async def health_loop() -> None:
+        """Startup + periodic: detect missed/interrupted cycles and stalled jobs, retry
+        pending alert deliveries. Runs in a thread; any error is logged, never raised."""
+        from nexus.notify.service import cleanup, deliver_pending
+        from nexus.orchestrator.cycle import check_cycle_health
+
+        def once() -> None:
+            check_cycle_health(database, settings)
+            deliver_pending(database, settings)
+            cleanup(database, settings)
+
+        while True:
+            try:
+                await asyncio.to_thread(once)
+            except Exception:  # noqa: BLE001
+                log.exception("health loop pass failed")
+            await asyncio.sleep(health_interval_s)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         database.create_all()
+        task = asyncio.create_task(health_loop()) if health_interval_s > 0 else None
         yield
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
         if db is None:
             database.dispose()
 
@@ -424,6 +453,79 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         with database.session() as s:
             audit.append(s, "api", "emergency.resume", None, {})
         return {"stop": False}
+
+    @app.get("/api/notifications")
+    def list_notifications(status: str = Query(default="all", pattern="^(all|unread)$"),
+                           limit: int = Query(default=50, ge=1, le=200)) -> list[dict[str, Any]]:
+        from nexus.db.models import Notification
+        from nexus.notify.service import to_dict
+
+        with database.session() as s:
+            query = select(Notification)
+            if status == "unread":
+                query = query.where(Notification.acknowledged_at.is_(None))
+            rows = s.scalars(query.order_by(Notification.last_seen_at.desc(),
+                                            Notification.id.desc()).limit(limit))
+            return [to_dict(n) for n in rows]
+
+    @app.get("/api/notifications/summary")
+    def notifications_summary() -> dict[str, Any]:
+        from nexus.notify.service import channel_minimums
+
+        return {**notify_summary(database),
+                "channels": {"dashboard": "INFO",
+                             **{k: v.value for k, v in channel_minimums(settings).items()}},
+                "muted": list(settings.notify_muted)}
+
+    @app.get("/api/cycles")
+    def cycles(limit: int = Query(default=10, ge=1, le=60)) -> list[dict[str, Any]]:
+        from nexus.db.models import CycleRun
+
+        with database.session() as s:
+            rows = s.scalars(select(CycleRun).order_by(CycleRun.id.desc()).limit(limit))
+            return [{"id": r.id, "trigger": r.trigger, "status": r.status,
+                     "started_at": r.started_at.isoformat(),
+                     "finished_at": r.finished_at.isoformat() if r.finished_at else None,
+                     "heartbeat_at": r.heartbeat_at.isoformat(), "summary": r.summary,
+                     "error": (r.error or "")[:300]} for r in rows]
+
+    @app.post("/api/notifications/{notification_id}/ack")
+    def ack_one(notification_id: int,
+                x_nexus_token: str | None = Header(default=None)) -> dict[str, Any]:
+        from nexus.db.models import Notification
+        from nexus.notify.service import acknowledge
+
+        require_token(x_nexus_token)
+        with database.session() as s:
+            if s.get(Notification, notification_id) is None:
+                raise HTTPException(404, "notification not found")
+        return {"acknowledged": acknowledge(database, [notification_id], "dashboard")}
+
+    @app.post("/api/notifications/ack-all")
+    def ack_all(x_nexus_token: str | None = Header(default=None)) -> dict[str, Any]:
+        from nexus.notify.service import acknowledge
+
+        require_token(x_nexus_token)
+        return {"acknowledged": acknowledge(database, None, "dashboard")}
+
+    @app.post("/api/notifications/test")
+    def test_notification(severity: str = Query(default="WARNING",
+                                                pattern="^(INFO|SUCCESS|WARNING|ERROR|CRITICAL)$"),
+                          x_nexus_token: str | None = Header(default=None)) -> dict[str, Any]:
+        from nexus.db.models import Notification
+        from nexus.notify.service import Category, Event, Severity, notify, to_dict
+
+        require_token(x_nexus_token)
+        stamp = datetime.now(UTC).strftime("%H:%M:%S")
+        nid = notify(database, settings, Event(
+            Category.TEST, Severity(severity), "Test notification",
+            f"Sent from the dashboard at {stamp} UTC to check delivery.", source="dashboard",
+            dedupe_key=f"test:{stamp}"))
+        if nid is None:
+            raise HTTPException(500, "notification could not be recorded")
+        with database.session() as s:
+            row = s.get(Notification, nid)
+            return to_dict(row) if row else {}
 
     @app.get("/api/audit/verify")
     def verify_audit() -> dict[str, Any]:

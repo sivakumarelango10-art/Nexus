@@ -20,7 +20,7 @@ export const STATE_STATION: Record<AgentState, Station> = {
 
 export const ROUTE_STATION: Record<string, Station> = {
   "/": "core", "/repositories": "scanner", "/tasks": "forge", "/projects": "lab",
-  "/providers": "core", "/security": "vault",
+  "/providers": "core", "/security": "vault", "/notifications": "vault",
 };
 
 export function stationForRoute(pathname: string): Station {

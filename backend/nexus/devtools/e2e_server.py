@@ -17,7 +17,10 @@ from nexus import audit
 from nexus.api.app import create_app
 from nexus.config import Settings
 from nexus.db.models import (
+    CycleRun,
     Job,
+    Notification,
+    NotificationDelivery,
     ProjectIdea,
     RepairJob,
     Repository,
@@ -88,6 +91,43 @@ def seed(settings: Settings, db: Database) -> None:
                           score=4.3, score_reasons=["usefulness 5, novelty 4, fit 4"],
                           roadmap=["MVP tracker", "Reminders"], payload={}))
         audit.append(s, "e2e", "seeded", None, {"repos": len(REPOS)})
+        s.add(CycleRun(trigger="scheduled", status="succeeded", pid=1,
+                       started_at=now - timedelta(hours=10), heartbeat_at=now - timedelta(hours=9),
+                       finished_at=now - timedelta(hours=9),
+                       summary={"jobs": {"succeeded": 6, "failed": 0}}))
+        s.add(CycleRun(trigger="scheduled", status="interrupted", pid=2,
+                       started_at=now - timedelta(days=1, hours=10),
+                       heartbeat_at=now - timedelta(days=1, hours=9, minutes=40),
+                       finished_at=now - timedelta(days=1, hours=2),
+                       error="the cycle process ended without finishing"))
+        seeded = [
+            ("security_issue", "CRITICAL", "1 critical issue(s) in atlas-web",
+             "npm-audit vuln:next (package.json)", f"{OWNER}/atlas-web", None, ["sent"], 0),
+            ("cycle_missed", "ERROR", "Scheduled cycle did not run",
+             "No cycle started between 02:00 and 08:00 local time.", None, None, ["failed"], 0),
+            ("scan_failed", "WARNING", "Scan failed: orbit-api",
+             "SandboxError: docker is not running", f"{OWNER}/orbit-api", 6, ["pending"], 3),
+            ("cycle_completed", "SUCCESS", "Nightly cycle completed",
+             "6 jobs succeeded, 0 failed, 0 retried.", None, None, [], 0),
+        ]
+        for i, (category, severity, title, message, repo, job_id, sends, extra) in enumerate(
+                seeded):
+            n = Notification(category=category, severity=severity, title=title, message=message,
+                             source="e2e", repository=repo, job_id=job_id,
+                             dedupe_key=f"e2e:{i}", occurrences=1 + extra,
+                             created_at=now - timedelta(minutes=10 * (i + 1)),
+                             last_seen_at=now - timedelta(minutes=10 * (i + 1)),
+                             acknowledged_at=now if category == "cycle_completed" else None,
+                             acknowledged_by="e2e" if category == "cycle_completed" else None)
+            s.add(n)
+            s.flush()
+            for status in sends:
+                s.add(NotificationDelivery(notification_id=n.id, channel="desktop",
+                                           status=status, attempts=1,
+                                           # a retry that is not due yet: stays "pending"
+                                           next_attempt_at=now + timedelta(days=1),
+                                           last_error="toast failed" if status != "sent"
+                                           else None))
 
 
 def main() -> None:

@@ -94,13 +94,19 @@ def _keys(settings: Settings, action: str, name: str | None) -> int:
     import getpass
 
     from nexus.ai.keys import SLOTS, keyring_delete, keyring_set, load_slots
+    from nexus.notify.channels import SECRET_NAMES
 
     valid = {f"{p.upper()}_API_KEY_{i:02d}" for p, n in SLOTS.items() for i in range(1, n + 1)}
+    valid |= set(SECRET_NAMES)
     if action == "list":
         configured = {s.env_name: s for s in load_slots(settings.env)}
+        from nexus.notify.channels import secret
+
         for slot_name in sorted(valid):
             slot = configured.get(slot_name)
             state = f"set ({slot.source}, group={slot.quota_group})" if slot else "-"
+            if slot_name in SECRET_NAMES:
+                state = "set" if secret(slot_name) else "-"
             print(f"{slot_name:<20} {state}")
         return 0
     if name not in valid:
@@ -236,7 +242,7 @@ async def _repair_cmd(settings: Settings, db: Database, args: argparse.Namespace
 
 async def _ops(settings: Settings, db: Database, args: argparse.Namespace) -> int:
     from nexus.orchestrator.queue import JobQueue
-    from nexus.orchestrator.worker import plan_daily_cycle, run_worker
+    from nexus.orchestrator.worker import run_worker
 
     if args.command == "stop":
         settings.stop_file.parent.mkdir(parents=True, exist_ok=True)
@@ -270,17 +276,63 @@ async def _ops(settings: Settings, db: Database, args: argparse.Namespace) -> in
         print(json.dumps(result.to_dict()))
         return 0
     if args.command == "cycle":
-        from nexus.db.backup import backup_database
+        from nexus.orchestrator.cycle import run_cycle
 
-        try:  # a failed backup is reported but never blocks the day's work
-            print("backup:", json.dumps(backup_database(settings, db).to_dict()))
-        except Exception as exc:  # noqa: BLE001 - any backup failure must not stop the cycle
-            print(f"backup failed: {exc.__class__.__name__}: {exc}", file=sys.stderr)
-        ids = plan_daily_cycle(settings, db)
-        print(f"planned {len(ids)} jobs")
+        trigger = "scheduled" if getattr(args, "scheduled", False) else "manual"
+        code = await run_cycle(settings, db, trigger=trigger,
+                               max_jobs=getattr(args, "max_jobs", None))
+        print(json.dumps({"cycle_exit": code}))
+        return code
     stats = await run_worker(settings, db, max_jobs=getattr(args, "max_jobs", None))
     print(json.dumps(stats))
     return 0 if not stats.get("failed") else 1
+
+
+def _notify_cmd(settings: Settings, db: Database, args: argparse.Namespace) -> int:
+    from nexus.db.models import Notification
+    from nexus.notify.service import (
+        Category,
+        Event,
+        acknowledge,
+        deliver_pending,
+        notify,
+        severity_of,
+        to_dict,
+    )
+    from nexus.orchestrator.cycle import check_cycle_health
+
+    if args.command == "health-check":
+        print(json.dumps({"health": check_cycle_health(db, settings),
+                          "delivery": deliver_pending(db, settings)}))
+        return 0
+    if args.action == "list":
+        with db.session() as s:
+            rows = list(s.scalars(select(Notification).order_by(Notification.id.desc()).limit(25)))
+            for n in rows:
+                d = to_dict(n)
+                sent = ", ".join(f"{x['channel']}={x['status']}" for x in d["deliveries"]) or "-"
+                state = "ack" if n.acknowledged_at else "NEW"
+                print(f"#{n.id:<5} {state:<3} {n.severity:<8} x{n.occurrences:<3} "
+                      f"{n.title[:60]:<60} [{sent}]")
+        return 0
+    if args.action == "ack":
+        if not args.all and not args.id:
+            print("give --id N (repeatable) or --all", file=sys.stderr)
+            return 2
+        print(f"acknowledged {acknowledge(db, None if args.all else args.id, 'cli')}")
+        return 0
+    if args.action == "deliver":
+        print(json.dumps(deliver_pending(db, settings)))
+        return 0
+    severity = severity_of(args.severity)
+    stamp = datetime.now(UTC).strftime("%H:%M:%S")
+    nid = notify(db, settings, Event(Category.TEST, severity, "Test notification",
+                                     f"Sent from the CLI at {stamp} UTC to check delivery.",
+                                     source="cli", dedupe_key=f"test:{stamp}"))
+    with db.session() as s:
+        row = s.get(Notification, nid) if nid else None
+        print(json.dumps(to_dict(row) if row else {"error": "not recorded"}, indent=2))
+    return 0 if nid else 1
 
 
 async def _creator(settings: Settings, db: Database, args: argparse.Namespace) -> int:
@@ -359,7 +411,15 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("merge-pending", help="re-evaluate the merge gate for open NEXUS PRs")
     fx = sub.add_parser("fixture", help="private sandbox fixture: create | seed | e2e")
     fx.add_argument("action", choices=["create", "seed", "e2e"])
-    sub.add_parser("cycle", help="plan the daily cycle and run the worker until idle")
+    cy = sub.add_parser("cycle", help="plan the daily cycle and run the worker until idle")
+    cy.add_argument("--scheduled", action="store_true", help="started by the Windows task")
+    nt = sub.add_parser("notify", help="notifications: list | ack | test | deliver")
+    nt.add_argument("action", choices=["list", "ack", "test", "deliver"])
+    nt.add_argument("--id", type=int, action="append", help="notification id(s) for ack")
+    nt.add_argument("--all", action="store_true", help="ack: every unacknowledged alert")
+    nt.add_argument("--severity", default="WARNING", help="test: INFO..CRITICAL")
+    sub.add_parser("health-check", help="detect missed/interrupted cycles and stalled jobs, "
+                                        "then deliver pending alerts")
     wk = sub.add_parser("worker", help="run queued jobs until the queue is empty")
     wk.add_argument("--max-jobs", type=int, default=None)
     jb = sub.add_parser("jobs", help="list recent jobs")
@@ -412,6 +472,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"    {f.message[:160]}")
             print(f"{len(rows)} findings")
             return 0
+        if args.command in ("notify", "health-check"):
+            return _notify_cmd(settings, db, args)
         if args.command in ("cycle", "worker", "jobs", "stop", "resume", "backup"):
             return asyncio.run(_ops(settings, db, args))
         if args.command in ("ideas", "create"):

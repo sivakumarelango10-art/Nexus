@@ -22,6 +22,18 @@ export async function control(action: "stop" | "resume"): Promise<boolean> {
   return body.stop;
 }
 
+export type NotificationAction =
+  | { action: "ack"; id: number } | { action: "ack-all" } | { action: "test" };
+
+/** Notification management also goes through the dashboard server (token stays server-side). */
+export async function notificationAction(body: NotificationAction): Promise<unknown> {
+  const response = await fetch("/control/notifications", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  if (!response.ok) throw new ApiError(response.status, `notification ${body.action} failed`);
+  return response.json();
+}
+
 export function relativeTime(iso: string | null, now = Date.now()): string {
   if (!iso) return "—";
   const t = Date.parse(iso.endsWith("Z") || iso.includes("+") ? iso : `${iso}Z`);

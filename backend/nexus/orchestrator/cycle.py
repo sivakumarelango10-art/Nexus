@@ -1,0 +1,345 @@
+"""The daily cycle with reliable run tracking.
+
+Every `nexus cycle` is recorded as a CycleRun with a heartbeat. That lets NEXUS tell apart:
+  succeeded / failed   the run finished (failed = an exception ended it)
+  running              still executing and its heartbeat is fresh
+  interrupted          the process ended without finishing (shutdown, crash, kill)
+  skipped              another cycle held the lock, so this one did not start
+  missed               no run started within the grace period after the scheduled time
+An interrupted run is never marked successful. A database lock row (primary-key insert)
+guarantees only one cycle runs at a time, across processes.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import os
+import sys
+from datetime import UTC, datetime, time, timedelta
+from typing import Any
+
+from sqlalchemy import delete, select, text
+from sqlalchemy.exc import IntegrityError
+
+from nexus import audit
+from nexus.config import Settings
+from nexus.db.models import CycleRun, Job, Notification, SystemState
+from nexus.db.session import Database
+from nexus.notify.service import Category, Event, Severity, deliver_pending, notify
+
+log = logging.getLogger(__name__)
+LOCK_KEY = "cycle_lock"
+MONITOR_KEY = "schedule_monitor_since"
+HEARTBEAT_S = 30.0
+
+
+def pid_alive(pid: int) -> bool:
+    """True if a process with this id is running. Never sends a signal (on Windows,
+    os.kill(pid, 0) would be CTRL_C_EVENT)."""
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            code = wintypes.DWORD()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _scheduled_time(settings: Settings) -> time:
+    hour, _, minute = settings.cycle_time.partition(":")
+    return time(int(hour), int(minute or 0))
+
+
+def _local_tz() -> Any:
+    return datetime.now().astimezone().tzinfo
+
+
+def acquire_lock(db: Database, run_id: int) -> bool:
+    try:
+        with db.session() as s:
+            s.add(SystemState(key=LOCK_KEY, value=str(run_id)))
+        return True
+    except IntegrityError:
+        return False
+
+
+def release_lock(db: Database, run_id: int) -> None:
+    with db.session() as s:
+        s.execute(delete(SystemState).where(SystemState.key == LOCK_KEY,
+                                            SystemState.value == str(run_id)))
+
+
+def check_cycle_health(db: Database, settings: Settings, now: datetime | None = None,
+                       alive: Any = pid_alive) -> dict[str, int]:
+    """Detect interrupted, unresponsive and missed cycles and stalled jobs. Never raises."""
+    found = {"interrupted": 0, "unresponsive": 0, "missed": 0, "stalled_jobs": 0}
+    try:
+        now = now or datetime.now(UTC)
+        _check_running(db, settings, now, alive, found)
+        _check_missed(db, settings, now, found)
+        _check_stalled_jobs(db, settings, now, found)
+    except Exception:  # noqa: BLE001 - health checks must never take NEXUS down
+        log.exception("cycle health check failed")
+    return found
+
+
+def _check_running(db: Database, settings: Settings, now: datetime, alive: Any,
+                   found: dict[str, int]) -> None:
+    stale = timedelta(minutes=settings.cycle_stale_minutes)
+    events: list[Event] = []
+    with db.session() as s:
+        for run in s.scalars(select(CycleRun).where(CycleRun.status == "running")):
+            if run.pid != os.getpid() and (run.pid is None or not alive(run.pid)):
+                run.status = "interrupted"
+                run.finished_at = now
+                run.error = ("the cycle process ended without finishing "
+                             "(Windows shutdown or restart, crash, or the process was killed)")
+                s.execute(delete(SystemState).where(SystemState.key == LOCK_KEY,
+                                                    SystemState.value == str(run.id)))
+                found["interrupted"] += 1
+                events.append(Event(
+                    Category.CYCLE_INTERRUPTED, Severity.ERROR,
+                    "Nightly cycle was interrupted",
+                    f"Cycle #{run.id} started {run.started_at:%Y-%m-%d %H:%M} UTC and stopped "
+                    f"without finishing (last heartbeat {run.heartbeat_at:%H:%M} UTC). It was "
+                    "not counted as successful; queued work resumes at the next cycle.",
+                    source="scheduler", dedupe_key=f"cycle-interrupted:{run.id}",
+                    dedupe_minutes=60 * 24 * 30))
+            elif now - run.heartbeat_at > stale:
+                found["unresponsive"] += 1
+                minutes = int((now - run.heartbeat_at).total_seconds() // 60)
+                events.append(Event(
+                    Category.CYCLE_UNRESPONSIVE, Severity.WARNING,
+                    "Nightly cycle is not responding",
+                    f"Cycle #{run.id} (process {run.pid}) is still alive but has not reported "
+                    f"for {minutes} minutes. If the PC was asleep it continues on its own.",
+                    source="scheduler", dedupe_key=f"cycle-unresponsive:{run.id}",
+                    dedupe_minutes=60 * 24))
+        lock = s.get(SystemState, LOCK_KEY)
+        if lock is not None:
+            holder = s.get(CycleRun, int(lock.value)) if lock.value.isdigit() else None
+            if holder is None or holder.status != "running":
+                s.delete(lock)  # lock left behind by a run that is no longer running
+    for event in events:
+        notify(db, settings, event)
+
+
+def _check_missed(db: Database, settings: Settings, now: datetime,
+                  found: dict[str, int]) -> None:
+    with db.session() as s:
+        marker = s.get(SystemState, MONITOR_KEY)
+        if marker is None:
+            s.add(SystemState(key=MONITOR_KEY, value=now.isoformat()))
+            return  # monitoring starts now; earlier days are not judged
+        since = datetime.fromisoformat(marker.value)
+    tz = _local_tz()
+    grace = timedelta(hours=settings.cycle_grace_hours)
+    at = _scheduled_time(settings)
+    local_now = now.astimezone(tz)
+    first_day = max(since.astimezone(tz).date(), (local_now - timedelta(days=7)).date())
+    day = first_day
+    while day <= local_now.date():
+        slot = datetime.combine(day, at, tzinfo=tz).astimezone(UTC)
+        day += timedelta(days=1)
+        if slot < since or slot + grace > now:
+            continue
+        with db.session() as s:
+            started = s.scalars(select(CycleRun.id).where(
+                CycleRun.started_at >= slot - timedelta(minutes=5),
+                CycleRun.started_at <= slot + grace,
+                CycleRun.status != "skipped")).first()
+            local = slot.astimezone(tz)
+            key = f"cycle-missed:{local:%Y-%m-%d}"
+            reported = s.scalars(select(Notification.id).where(
+                Notification.dedupe_key == key)).first()
+        if started is not None or reported is not None:
+            continue  # ran, or this day was already reported (once per day, not every check)
+        found["missed"] += 1
+        notify(db, settings, Event(
+            Category.CYCLE_MISSED, Severity.ERROR, "Scheduled cycle did not run",
+            f"No cycle started between {local:%Y-%m-%d %H:%M} and "
+            f"{(local + grace):%H:%M} local time. Usual causes: the PC was off or asleep, "
+            "you were signed out, or it was on battery. Run `uv run nexus cycle` to catch up.",
+            source="scheduler", dedupe_key=key,
+            dedupe_minutes=60 * 24 * 30, quiet_if_acknowledged=True))
+
+
+def _check_stalled_jobs(db: Database, settings: Settings, now: datetime,
+                        found: dict[str, int]) -> None:
+    with db.session() as s:
+        stalled = list(s.scalars(select(Job).where(
+            Job.status == "running", Job.lease_expires_at.is_not(None),
+            Job.lease_expires_at < now)))
+        rows = [(j.id, j.kind, j.target, j.lease_owner) for j in stalled]
+    for job_id, kind, target, owner in rows:
+        found["stalled_jobs"] += 1
+        notify(db, settings, Event(
+            Category.WORKER_CRASH, Severity.WARNING, "Worker stopped responding",
+            f"Job #{job_id} ({kind}) held by {owner or 'a worker'} passed its lease without "
+            "finishing. The worker crashed, was closed or is stuck; the job is re-queued "
+            "automatically by the next worker run.",
+            source="worker", repository=target, job_id=job_id,
+            dedupe_key=f"job-stalled:{job_id}", dedupe_minutes=60 * 24))
+
+
+async def _heartbeat(db: Database, run_id: int, pauses: list[int]) -> None:
+    last = datetime.now(UTC)
+    while True:
+        await asyncio.sleep(HEARTBEAT_S)
+        now = datetime.now(UTC)
+        gap = (now - last).total_seconds()
+        if gap > HEARTBEAT_S * 4:  # the process was frozen: the PC slept or hibernated
+            pauses.append(round(gap / 60))
+        last = now
+        try:
+            with db.session() as s:
+                run = s.get(CycleRun, run_id)
+                if run is not None:
+                    run.heartbeat_at = now
+        except Exception:  # noqa: BLE001 - a missed heartbeat only delays detection
+            log.warning("cycle heartbeat write failed", exc_info=True)
+
+
+def integrity_problem(db: Database) -> str | None:
+    """None when the database and the audit chain are intact, else a description."""
+    with db.session() as s:
+        result = s.execute(text("PRAGMA quick_check")).scalar()
+        if result != "ok":
+            return f"SQLite quick_check reported: {str(result)[:200]}"
+        verdict = audit.verify(s)
+        if not verdict.ok:
+            return f"audit hash chain broken at entry {verdict.first_bad_id}: {verdict.reason}"
+    return None
+
+
+async def run_cycle(settings: Settings, db: Database, *, trigger: str = "manual",
+                    max_jobs: int | None = None) -> int:
+    """Run one tracked daily cycle. Exit code: 0 ok, 1 failed or jobs failed, 3 skipped."""
+    from nexus.db import backup as backup_mod
+    from nexus.orchestrator import worker as worker_mod
+
+    check_cycle_health(db, settings)
+    with db.session() as s:
+        run = CycleRun(trigger=trigger, pid=os.getpid())
+        s.add(run)
+        s.flush()
+        run_id = run.id
+    if not acquire_lock(db, run_id):
+        _finish(db, run_id, "skipped", {}, "another cycle is already running")
+        notify(db, settings, Event(
+            Category.CYCLE_SKIPPED, Severity.WARNING, "Cycle not started: one is already running",
+            "A second cycle was requested while another was still running, so it was skipped.",
+            source="scheduler", dedupe_key="cycle-skipped"))
+        return 3
+
+    notify(db, settings, Event(Category.CYCLE_STARTED, Severity.INFO, "Nightly cycle started",
+                               f"Cycle #{run_id} ({trigger}).", source="scheduler",
+                               dedupe_key=f"cycle-started:{run_id}"))
+    pauses: list[int] = []
+    beat = asyncio.create_task(_heartbeat(db, run_id, pauses))
+    summary: dict[str, Any] = {"trigger": trigger}
+    status, error, code = "failed", None, 1
+    try:
+        problem = integrity_problem(db)
+        if problem:
+            notify(db, settings, Event(
+                Category.DB_INTEGRITY, Severity.CRITICAL, "Database integrity check failed",
+                f"{problem}. The cycle was stopped before doing any work. Restore from "
+                "data/backups (docs/OPERATIONS.md, section 3b).", source="scheduler",
+                dedupe_key="db-integrity"))
+            raise RuntimeError(problem)
+        try:
+            summary["backup"] = backup_mod.backup_database(settings, db).to_dict()
+        except Exception as exc:  # noqa: BLE001 - reported, never blocks the cycle
+            summary["backup"] = {"error": f"{exc.__class__.__name__}: {exc}"}
+            print(f"backup failed: {exc.__class__.__name__}: {exc}", file=sys.stderr)
+            notify(db, settings, Event(
+                Category.BACKUP_FAILED, Severity.ERROR, "Database backup failed",
+                f"{exc.__class__.__name__}: {exc}. The cycle continued without a new backup.",
+                source="backup", dedupe_key="backup-failed"))
+        summary["planned"] = len(worker_mod.plan_daily_cycle(settings, db))
+        stats = await worker_mod.run_worker(settings, db, max_jobs=max_jobs)
+        summary["jobs"] = stats
+        status, code = "succeeded", (1 if stats.get("failed") else 0)
+    except (asyncio.CancelledError, KeyboardInterrupt, SystemExit) as exc:
+        status, error = "interrupted", f"stopped by {exc.__class__.__name__}"
+        raise
+    except Exception as exc:  # noqa: BLE001 - recorded and reported below
+        status, error = "failed", f"{exc.__class__.__name__}: {exc}"
+        log.exception("cycle %s failed", run_id)
+    finally:
+        beat.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await beat
+        if pauses:
+            summary["paused_minutes"] = pauses
+        _finish(db, run_id, status, summary, error)
+        release_lock(db, run_id)
+        _report(db, settings, run_id, status, summary, error)
+    return code
+
+
+def _finish(db: Database, run_id: int, status: str, summary: dict[str, Any],
+            error: str | None) -> None:
+    with db.session() as s:
+        run = s.get(CycleRun, run_id)
+        if run is not None:
+            run.status, run.summary, run.error = status, summary, error
+            run.finished_at = run.heartbeat_at = datetime.now(UTC)
+        audit.append(s, "scheduler", f"cycle.{status}", None,
+                     {"run": run_id, "error": error, **{k: v for k, v in summary.items()
+                                                       if k in ("planned", "jobs")}})
+
+
+def _report(db: Database, settings: Settings, run_id: int, status: str,
+            summary: dict[str, Any], error: str | None) -> None:
+    jobs = summary.get("jobs") or {}
+    paused = summary.get("paused_minutes")
+    note = f" The PC slept during the run ({sum(paused)} min paused)." if paused else ""
+    if status == "succeeded":
+        failed, stopped = jobs.get("failed", 0), jobs.get("stopped", 0)
+        detail = (f"{jobs.get('succeeded', 0)} jobs succeeded, {failed} failed, "
+                  f"{jobs.get('retried', 0)} retried.{note}")
+        if stopped:
+            event = Event(Category.CYCLE_COMPLETED, Severity.WARNING,
+                          "Cycle ended early: emergency stop is on", detail, source="scheduler")
+        elif failed:
+            event = Event(Category.CYCLE_COMPLETED, Severity.WARNING,
+                          f"Nightly cycle finished with {failed} failed job(s)", detail,
+                          source="scheduler")
+        else:
+            event = Event(Category.CYCLE_COMPLETED, Severity.SUCCESS,
+                          "Nightly cycle completed", detail, source="scheduler")
+    elif status == "interrupted":
+        event = Event(Category.CYCLE_INTERRUPTED, Severity.ERROR, "Nightly cycle was interrupted",
+                      f"{error}. Not counted as successful.{note}", source="scheduler")
+    else:
+        event = Event(Category.CYCLE_FAILED, Severity.ERROR, "Nightly cycle failed",
+                      f"{error}{note}", source="scheduler")
+    event.dedupe_key = f"cycle-{status}:{run_id}"
+    notify(db, settings, event)
+    with contextlib.suppress(Exception):
+        from nexus.notify.service import cleanup
+
+        cleanup(db, settings)
+    deliver_pending(db, settings)  # retries anything still pending

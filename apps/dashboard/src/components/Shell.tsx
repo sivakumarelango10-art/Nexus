@@ -6,6 +6,7 @@ import { useState, type ReactNode } from "react";
 import { control, relativeTime } from "@/lib/api";
 import { useNow } from "@/lib/client-stores";
 import { useLive } from "@/lib/live";
+import { badgeText } from "@/lib/notifications";
 import { Stage } from "./scene/Stage";
 
 const NAV = [
@@ -15,6 +16,7 @@ const NAV = [
   { href: "/projects", label: "Project creator" },
   { href: "/providers", label: "AI providers" },
   { href: "/security", label: "Security & audit" },
+  { href: "/notifications", label: "Notifications" },
 ];
 
 const CONNECTION_LABEL = { live: "Live", stale: "Stale", offline: "Backend offline",
@@ -28,6 +30,8 @@ export function Shell({ children, avatarUrl }: { children: ReactNode; avatarUrl:
   const [controlError, setControlError] = useState<string | null>(null);
   const agent = live.state?.agent.state ?? "idle";
   const stopped = live.state?.stop ?? false;
+  const alerts = live.state?.notifications;
+  const unread = alerts?.unread ?? 0;
 
   async function toggleStop() {
     setBusy(true);
@@ -52,7 +56,14 @@ export function Shell({ children, avatarUrl }: { children: ReactNode; avatarUrl:
             return (
               <li key={item.href}>
                 <Link href={item.href} aria-current={active ? "page" : undefined}
-                  className={active ? "nav-link active" : "nav-link"}>{item.label}</Link>
+                  className={active ? "nav-link active" : "nav-link"}>
+                  {item.label}
+                  {item.href === "/notifications" ? (
+                    <span className="nav-badge num" data-severity={unread ? alerts?.highest
+                      ?? undefined : undefined} data-empty={unread === 0 || undefined}
+                      aria-label={`${unread} unread`}>{badgeText(unread)}</span>
+                  ) : null}
+                </Link>
               </li>
             );
           })}

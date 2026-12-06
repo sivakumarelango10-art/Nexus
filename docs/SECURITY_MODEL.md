@@ -53,6 +53,7 @@ untrusted input and can never change policy.
 | GitHub (Phase 1) | Not stored — borrowed from the GitHub CLI's own secure store at runtime |
 | GitHub (production) | GitHub App private key in Windows Credential Manager; 1-hour installation tokens |
 | Gemini / Groq keys | Windows Credential Manager (DPAPI-backed) via `keyring`, keyed `nexus/gemini/01` … |
+| SMTP password, Telegram bot token (notifications) | Windows Credential Manager via `nexus keys set NEXUS_SMTP_PASSWORD` / `NEXUS_TELEGRAM_BOT_TOKEN`, or a process env var; never `.env`. Alert text is redacted before storage/sending; Telegram errors are reported without the request URL (it contains the token). Notification management endpoints require the API token; the dashboard adds it server-side after a same-origin check. |
 | `.env` | Non-secret config only; git-ignored; `.env.example` is the committed template |
 
 ## 5. Sandbox specification (Phase 2)

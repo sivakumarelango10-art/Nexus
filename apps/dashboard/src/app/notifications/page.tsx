@@ -1,0 +1,188 @@
+"use client";
+
+import { useState } from "react";
+import { Empty, Skeleton } from "@/components/Lists";
+import { Panel } from "@/components/Panel";
+import { StatusPill } from "@/components/StatusPill";
+import { notificationAction, relativeTime, type NotificationAction } from "@/lib/api";
+import { useNow } from "@/lib/client-stores";
+import { useLive } from "@/lib/live";
+import { clip, deliveryLabel, sortNotifications } from "@/lib/notifications";
+import type { CycleRow, NotificationRow, NotificationSummary, Severity } from "@/lib/types";
+import { useApi } from "@/lib/use-api";
+
+type Filter = "unread" | "all";
+
+const SEVERITIES: Severity[] = ["CRITICAL", "ERROR", "WARNING"];
+const KNOWN_CHANNELS = ["dashboard", "desktop", "email", "telegram"] as const;
+
+function SeverityPill({ value }: { value: Severity }) {
+  return <span className={`sev sev-${value}`}>{value}</span>;
+}
+
+function NotificationItem({ row, now, busy, onAck }: {
+  row: NotificationRow; now: number | null; busy: boolean; onAck: (id: number) => void;
+}) {
+  const read = row.acknowledged_at !== null;
+  return (
+    <li className="notif" data-notification={row.id} data-read={read || undefined}>
+      <SeverityPill value={row.severity} />
+      <div className="notif-body">
+        <span className="notif-title">
+          {clip(row.title, 160)}
+          {row.occurrences > 1 ? <span className="tag num">{`×${row.occurrences}`}</span> : null}
+        </span>
+        {row.message ? <p className="notif-msg">{clip(row.message, 600)}</p> : null}
+        <span className="notif-meta">
+          <span>{row.category.replace(/_/g, " ")}</span>
+          {row.repository ? <span title={row.repository}>{row.repository}</span> : null}
+          {row.job_id !== null ? <span className="num">{`job #${row.job_id}`}</span> : null}
+          <span>{`via ${row.source}`}</span>
+        </span>
+      </div>
+      <span className="notif-delivery" title={deliveryLabel(row)}>
+        {row.deliveries.length === 0 ? "dashboard only" : row.deliveries.map((d) => (
+          <span key={d.channel} className={`pill pill-${d.status}`}
+            title={d.last_error ?? undefined}>
+            {`${d.channel} ${d.status}${d.attempts > 1 ? ` ×${d.attempts}` : ""}`}
+          </span>
+        ))}
+      </span>
+      <div className="notif-side">
+        <time className="ts" dateTime={row.last_seen_at}>
+          {now ? relativeTime(row.last_seen_at, now) : ""}</time>
+        {read ? <StatusPill value="acknowledged" /> : (
+          <button type="button" className="btn btn-sm" disabled={busy}
+            onClick={() => onAck(row.id)} aria-label={`Acknowledge: ${clip(row.title, 80)}`}>
+            Acknowledge</button>
+        )}
+      </div>
+    </li>
+  );
+}
+
+export default function Notifications() {
+  const { state } = useLive();
+  const now = useNow();
+  const [filter, setFilter] = useState<Filter>("unread");
+  const [revision, setRevision] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+
+  const live = state?.notifications;
+  const key = `${revision}:${live?.unread ?? "-"}:${live?.highest ?? "-"}`;
+  const list = useApi<NotificationRow[]>(`/api/notifications?status=${filter}&limit=100`, key);
+  const summary = useApi<NotificationSummary>("/api/notifications/summary", key);
+  const cycles = useApi<CycleRow[]>("/api/cycles?limit=10", key);
+  const counts = summary.data ?? live;
+
+  async function run(body: NotificationAction, done: string) {
+    setBusy(true);
+    setMessage("");
+    try {
+      await notificationAction(body);
+      setMessage(done);
+    } catch {
+      setMessage("Action failed. Check that the NEXUS API is running and the token is set.");
+    } finally {
+      setBusy(false);
+      setRevision((r) => r + 1);
+    }
+  }
+
+  const rows = list.data ? sortNotifications(list.data) : [];
+  const channels = summary.data?.channels ?? {};
+
+  return (
+    <div className="grid">
+      <div className="kpis" role="list">
+        {[
+          { label: "Unread", value: counts?.unread },
+          ...SEVERITIES.map((s) => ({ label: s.charAt(0) + s.slice(1).toLowerCase(),
+            value: counts ? counts.by_severity[s] ?? 0 : undefined })),
+        ].map((k) => (
+          <div className="kpi" role="listitem" key={k.label}>
+            <span className="kpi-label">{k.label}</span>
+            <span className="kpi-value num">{k.value ?? "—"}</span>
+          </div>
+        ))}
+      </div>
+
+      <Panel id="notifications" title="Notification centre" className="span-3"
+        actions={
+          <div className="head-actions">
+            <div className="seg" role="group" aria-label="Show">
+              {(["unread", "all"] as const).map((f) => (
+                <button key={f} type="button" aria-pressed={filter === f}
+                  onClick={() => setFilter(f)}>{f === "unread" ? "Unread" : "All"}</button>
+              ))}
+            </div>
+            <button type="button" className="btn btn-sm" disabled={busy || !counts?.unread}
+              onClick={() => run({ action: "ack-all" }, "All notifications acknowledged.")}>
+              Acknowledge all</button>
+            <button type="button" className="btn btn-sm" disabled={busy}
+              onClick={() => run({ action: "test" }, "Test notification sent.")}>
+              Send test alert</button>
+          </div>
+        }>
+        <p className="action-status" role="status">{message}</p>
+        <div className="scroll tall">
+          {list.status === "loading" ? <Skeleton /> : list.status === "error"
+            ? <Empty>{`Could not load notifications (${list.error}).`}</Empty>
+            : rows.length === 0
+              ? <Empty>{filter === "unread" ? "Nothing needs your attention."
+                : "No notifications yet."}</Empty>
+              : (
+                <ul className="rows">
+                  {rows.map((row) => (
+                    <NotificationItem key={row.id} row={row} now={now} busy={busy}
+                      onAck={(id) => run({ action: "ack", id }, "Notification acknowledged.")} />
+                  ))}
+                </ul>
+              )}
+        </div>
+      </Panel>
+
+      <Panel id="cycles" title="Nightly cycle runs" className="span-2" index={1}>
+        <div className="scroll">
+          {cycles.status === "loading" ? <Skeleton /> : cycles.status === "error"
+            ? <Empty>{`Could not load cycle runs (${cycles.error}).`}</Empty>
+            : cycles.data.length === 0 ? <Empty>No cycle has run yet.</Empty> : (
+              <ul className="rows">
+                {cycles.data.map((c) => (
+                  <li key={c.id} className="row cycle-row" data-cycle={c.id}>
+                    <StatusPill value={c.status} />
+                    <span className="row-main">{`${c.trigger} · #${c.id}`}</span>
+                    <span className="row-sub" title={c.error || undefined}>
+                      {c.error ? clip(c.error, 90) : c.summary.jobs
+                        ? Object.entries(c.summary.jobs).map(([k, v]) => `${k} ${v}`).join(" · ")
+                        : c.finished_at ? "no jobs" : "in progress"}
+                    </span>
+                    <span className="ts">{now ? relativeTime(c.started_at, now) : ""}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+        </div>
+      </Panel>
+
+      <Panel id="channels" title="Delivery channels" index={2}>
+        {summary.status === "loading" ? <Skeleton rows={4} /> : (
+          <dl className="facts">
+            {KNOWN_CHANNELS.map((name) => (
+              <div key={name} style={{ display: "contents" }}>
+                <dt style={{ textTransform: "capitalize" }}>{name}</dt>
+                <dd>{channels[name] ? (name === "dashboard" ? "always on · all severities"
+                  : `on · ${channels[name]} and above`) : "off"}</dd>
+              </div>
+            ))}
+            <dt>Muted</dt>
+            <dd>{summary.data?.muted?.length ? summary.data.muted.join(", ") : "none"}</dd>
+          </dl>
+        )}
+        <p className="note muted">Channels are set in <code>.env</code>; secrets stay in the
+          environment or Windows Credential Manager (<code>nexus keys</code>).</p>
+      </Panel>
+    </div>
+  );
+}

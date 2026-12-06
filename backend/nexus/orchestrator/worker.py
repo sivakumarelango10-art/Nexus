@@ -25,6 +25,7 @@ from nexus.db.session import Database
 from nexus.github.auth import resolve_credential
 from nexus.github.client import GitHubClient
 from nexus.github.writer import GitHubWriter
+from nexus.notify.service import Category, Event, Severity, notify
 from nexus.orchestrator.queue import ClaimedJob, JobQueue
 
 log = logging.getLogger(__name__)
@@ -86,7 +87,38 @@ async def h_scan(sv: Services, job: ClaimedJob) -> dict[str, Any]:
     if not job.target:
         raise ValueError("scan job needs a target")
     report = await asyncio.to_thread(scan_repository, sv.settings, sv.db, job.target)
+    if report.status == "failed":
+        notify(sv.db, sv.settings, Event(
+            Category.SCAN_FAILED, Severity.WARNING, f"Scan failed: {job.target}",
+            report.error or "the scan did not complete", source="scanner",
+            repository=job.target, job_id=job.id, dedupe_key=f"scan-failed:{job.target}",
+            dedupe_minutes=60 * 24))
+    else:
+        _alert_critical_findings(sv, job, report.scan_id)
     return {"status": report.status, "health": report.health_score, "coverage": report.coverage}
+
+
+def _alert_critical_findings(sv: Services, job: ClaimedJob, scan_id: int) -> None:
+    """One alert per distinct set of critical findings; stays quiet once acknowledged."""
+    import hashlib
+
+    from nexus.db.models import ScanFinding
+
+    with sv.db.session() as s:
+        rows = list(s.scalars(select(ScanFinding).where(
+            ScanFinding.scan_id == scan_id, ScanFinding.severity == "critical",
+            ScanFinding.confidence.in_(("confirmed", "probable")))))
+        found = sorted((f.fingerprint, f.tool, f.rule, f.path or "-") for f in rows)
+    if not found:
+        return
+    digest = hashlib.sha256("|".join(f[0] for f in found).encode()).hexdigest()[:16]
+    lines = [f"- {tool} {rule} ({path})" for _, tool, rule, path in found[:10]]
+    notify(sv.db, sv.settings, Event(
+        Category.SECURITY_ISSUE, Severity.CRITICAL,
+        f"{len(found)} critical issue(s) in {job.target}",
+        "Critical findings from the latest scan:\n" + "\n".join(lines), source="scanner",
+        repository=job.target, job_id=job.id, dedupe_key=f"security:{job.target}:{digest}",
+        dedupe_minutes=60 * 24 * 30, quiet_if_acknowledged=True))
 
 
 async def h_repair(sv: Services, job: ClaimedJob) -> dict[str, Any]:
@@ -101,6 +133,14 @@ async def h_repair(sv: Services, job: ClaimedJob) -> dict[str, Any]:
         return {"status": "nothing_to_fix"}
     out = await repair_finding(sv.settings, sv.db, int(finding), router=sv.router(),
                                writer=await sv.writer(), reader=await sv.reader())
+    if out.status == "blocked":
+        notify(sv.db, sv.settings, Event(
+            Category.APPROVAL_REQUIRED, Severity.WARNING,
+            f"Human review needed: fix for {job.target}",
+            f"Repair #{out.job_id} was not committed (risk {out.risk_tier or 'unknown'}): "
+            + "; ".join(out.reasons[:3]), source="repair", repository=job.target,
+            job_id=job.id, dedupe_key=f"approval:repair:{out.job_id}",
+            dedupe_minutes=60 * 24 * 30))
     return out.to_dict()
 
 
@@ -146,7 +186,13 @@ async def run_worker(settings: Settings, db: Database, *, max_jobs: int | None =
     handlers = handlers or HANDLERS
     sv = services or Services(settings, db)
     stats = {"succeeded": 0, "failed": 0, "retried": 0, "stopped": 0}
-    queue.recover_expired()
+    recovered = queue.recover_expired()
+    if recovered:
+        notify(db, settings, Event(
+            Category.WORKER_CRASH, Severity.WARNING, "Recovered work from a stopped worker",
+            f"{recovered} job(s) were still marked running after their lease expired, so a "
+            "previous worker crashed or was closed. They were re-queued.", source="worker",
+            dedupe_key="worker-recovered", dedupe_minutes=60))
     try:
         while max_jobs is None or sum(stats.values()) < max_jobs:
             if settings.stop_file.exists():
@@ -167,6 +213,7 @@ async def run_worker(settings: Settings, db: Database, *, max_jobs: int | None =
                 retry = not isinstance(exc, NON_RETRYABLE)
                 state = queue.fail(job.id, f"{exc.__class__.__name__}: {exc}", retryable=retry)
                 stats["retried" if state == "queued" else "failed"] += 1
+                _alert_failure(settings, db, job, exc, state)
                 log.warning("job %s (%s %s) failed: %s", job.id, job.kind, job.target, exc)
                 if state == "queued":
                     continue
@@ -176,6 +223,42 @@ async def run_worker(settings: Settings, db: Database, *, max_jobs: int | None =
     with db.session() as s:
         audit.append(s, ACTOR, "worker.finished", None, dict(stats))
     return stats
+
+
+def _alert_failure(settings: Settings, db: Database, job: ClaimedJob, exc: Exception,
+                   state: str) -> None:
+    """Turn a job failure into the right alert. Auth and AI problems alert at once (retrying
+    will not fix them); other failures alert only when the job has given up."""
+    from nexus.ai.models import ProviderError, RoutingFailure
+    from nexus.github.auth import CredentialError
+    from nexus.github.client import GitHubError, RateLimitExhausted
+
+    text = f"{exc.__class__.__name__}: {exc}"
+    if isinstance(exc, CredentialError) or (
+            isinstance(exc, GitHubError) and not isinstance(exc, RateLimitExhausted)
+            and exc.status in (401, 403) and "rate limit" not in str(exc).lower()):
+        event = Event(Category.GITHUB_AUTH, Severity.ERROR, "GitHub authentication failed",
+                      f"{text}. Run `gh auth status` and `gh auth login` if it expired.",
+                      source="github", dedupe_key="github-auth")
+    elif isinstance(exc, (RoutingFailure, ProviderError)):
+        quota = "429" in text or "quota" in text.lower() or "rate" in text.lower()
+        title = "AI provider quota exhausted" if quota else "AI provider unavailable"
+        event = Event(Category.AI_PROVIDER, Severity.ERROR, title,
+                      f"{text}. Check Ollama is running (`ollama list`) or your cloud keys.",
+                      source="ai", repository=job.target, job_id=job.id,
+                      dedupe_key=f"ai:{'quota' if quota else 'down'}")
+    elif state != "failed":
+        return  # will be retried; alert only if it finally gives up
+    elif job.kind == "scan":
+        event = Event(Category.SCAN_FAILED, Severity.WARNING, f"Scan failed: {job.target}", text,
+                      source="scanner", repository=job.target, job_id=job.id,
+                      dedupe_key=f"scan-failed:{job.target}", dedupe_minutes=60 * 24)
+    else:
+        event = Event(Category.CYCLE_FAILED, Severity.WARNING,
+                      f"Job failed: {job.kind.replace('_', ' ')}", text, source="worker",
+                      repository=job.target, job_id=job.id,
+                      dedupe_key=f"job-failed:{job.kind}:{job.target}")
+    notify(db, settings, event)
 
 
 def plan_daily_cycle(settings: Settings, db: Database) -> list[int]:

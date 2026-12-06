@@ -18,6 +18,28 @@ OWNER = "sivakumarelango10-art"
 FAKE_TOKEN = "ghp_" + "A1b2C3d4E5f6G7h8I9j0" * 2  # 40 chars, fake
 
 
+@pytest.fixture(autouse=True)
+def _no_real_alerts(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, str]]:
+    """Tests never pop real Windows toasts or open real SMTP connections. Tests that check a
+    channel inject their own runner / smtp_factory / transport, which bypasses these guards."""
+    from nexus.execution.process import ProcessResult
+
+    toasts: list[dict[str, str]] = []
+
+    def fake_toast(args: Any, **kwargs: Any) -> ProcessResult:
+        env = kwargs.get("env") or {}
+        toasts.append({k: v for k, v in env.items() if k.startswith("NEXUS_TOAST_")})
+        return ProcessResult(tuple(args), 0, "", "")
+
+    def refuse_smtp(*_a: Any, **_k: Any) -> Any:
+        raise OSError("real SMTP is disabled in tests")
+
+    monkeypatch.setattr("nexus.notify.channels.run", fake_toast)
+    monkeypatch.setattr("smtplib.SMTP", refuse_smtp)
+    monkeypatch.setattr("smtplib.SMTP_SSL", refuse_smtp)
+    return toasts
+
+
 @pytest.fixture
 def anyio_backend() -> str:
     return "asyncio"

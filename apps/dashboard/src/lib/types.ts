@@ -45,6 +45,51 @@ export interface NexusState {
     average_health: number | null;
     by_category: Record<string, number>;
   };
+  notifications?: NotificationSummary;
+}
+
+export type Severity = "INFO" | "SUCCESS" | "WARNING" | "ERROR" | "CRITICAL";
+
+export interface NotificationSummary {
+  unread: number;
+  by_severity: Partial<Record<Severity, number>>;
+  highest: Severity | null;
+  channels?: Record<string, Severity>;
+  muted?: string[];
+}
+
+export interface DeliveryRow {
+  channel: string;
+  status: "pending" | "sent" | "failed" | "cancelled";
+  attempts: number;
+  last_error: string | null;
+}
+
+export interface NotificationRow {
+  id: number;
+  category: string;
+  severity: Severity;
+  title: string;
+  message: string;
+  source: string;
+  repository: string | null;
+  job_id: number | null;
+  occurrences: number;
+  created_at: string;
+  last_seen_at: string;
+  acknowledged_at: string | null;
+  deliveries: DeliveryRow[];
+}
+
+export interface CycleRow {
+  id: number;
+  trigger: string;
+  status: string;
+  started_at: string;
+  finished_at: string | null;
+  heartbeat_at: string;
+  error: string;
+  summary: { jobs?: Record<string, number>; paused_minutes?: number[] };
 }
 
 export interface Repository {

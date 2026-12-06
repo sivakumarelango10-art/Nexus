@@ -34,7 +34,7 @@ signed in (`gh auth login`), and optionally Ollama with `qwen3:4b` for local AI.
 
 ## 3a. Scheduled daily cycle
 `scripts/windows/register_daily_task.ps1 -At 02:00` registers the per-user task
-**"NEXUS AI daily cycle"**, which runs `uv run nexus cycle` and appends to
+**"NEXUS AI daily cycle"**, which runs `uv run nexus cycle --scheduled` and appends to
 `data/logs/scheduler.log`. Check it with:
 ```powershell
 Get-ScheduledTask 'NEXUS AI daily cycle' | Get-ScheduledTaskInfo
@@ -52,6 +52,114 @@ When it runs (measured on this machine, 2026-12-06):
 - **Docker Desktop must be running,** or scans fail. Enable "Start Docker Desktop when you sign in".
 - **Limits:** at most 6 hours per run, and one instance at a time.
 - **Remove it:** `Unregister-ScheduledTask -TaskName 'NEXUS AI daily cycle' -Confirm:$false`
+
+## 3c. Failure notifications
+NEXUS raises an alert for events that need you, not for every log line:
+
+| Event | Category | Severity |
+|---|---|---|
+| Cycle started / completed (all jobs fine) | `cycle_started` / `cycle_completed` | INFO / SUCCESS |
+| Cycle completed with failed jobs | `cycle_completed` | WARNING |
+| Cycle failed | `cycle_failed` | ERROR |
+| Cycle interrupted (process ended mid-run: shutdown, restart, crash, kill) | `cycle_interrupted` | ERROR |
+| Cycle still "running" but silent for `NEXUS_CYCLE_STALE_MINUTES` | `cycle_unresponsive` | WARNING |
+| A second cycle requested while one runs (it is skipped) | `cycle_skipped` | WARNING |
+| Scheduled run never started (PC off/asleep, signed out, on battery) | `cycle_missed` | ERROR |
+| GitHub authentication failed (401/403, missing credential) | `github_auth` | ERROR |
+| AI provider unavailable or quota exhausted | `ai_provider` | ERROR |
+| Repository scan failed | `scan_failed` | WARNING |
+| Backup failed (the cycle continues) | `backup_failed` | ERROR |
+| Database integrity / audit-chain check failed (the cycle stops) | `db_integrity` | CRITICAL |
+| Worker crashed or stalled (jobs with expired leases are re-queued) | `worker_crash` | WARNING |
+| A job failed after its last retry | `cycle_failed` | WARNING |
+| Critical security finding in a scan | `security_issue` | CRITICAL |
+| Repair blocked: human approval required | `approval_required` | WARNING |
+
+Every alert is stored in SQLite (`notifications`, with one `notification_deliveries` row per
+channel) and shown in the dashboard. Message text is redacted (tokens, keys, passwords), stripped
+of control characters and length-limited before it is stored or sent.
+
+### Channels (all free; none required)
+| Channel | Turn on | Minimum severity (default) |
+|---|---|---|
+| Dashboard notification centre | always on | everything |
+| Windows desktop toast | `NEXUS_NOTIFY_DESKTOP=true` | `NEXUS_NOTIFY_DESKTOP_MIN=WARNING` |
+| Email (any SMTP server, e.g. Gmail app password) | `NEXUS_NOTIFY_EMAIL_TO`, `NEXUS_NOTIFY_EMAIL_FROM`, `NEXUS_SMTP_HOST`, `NEXUS_SMTP_PORT` (587 STARTTLS / 465 TLS), `NEXUS_SMTP_USER` | `NEXUS_NOTIFY_EMAIL_MIN=ERROR` |
+| Telegram bot | `NEXUS_TELEGRAM_CHAT_ID` | `NEXUS_NOTIFY_TELEGRAM_MIN=ERROR` |
+
+Secrets never go in `.env` or chat. Store them in Windows Credential Manager (you type them at a
+hidden prompt) or as process environment variables:
+```powershell
+uv run nexus keys set NEXUS_SMTP_PASSWORD
+```
+```powershell
+uv run nexus keys set NEXUS_TELEGRAM_BOT_TOKEN
+```
+`uv run nexus keys list` shows only whether each is set. Desktop toasts use the built-in Windows
+PowerShell 5.1; nothing is installed. Windows "Do not disturb" / Focus hides the banner, but the
+toast still lands in the notification centre (Win+N).
+
+Other settings: `NEXUS_NOTIFY_MUTE=scan_failed,cycle_started` (categories kept in the dashboard
+but not sent anywhere), `NEXUS_NOTIFY_DEDUPE_MINUTES=360` (a repeat of the same unacknowledged
+alert inside this window only increases its `×N` counter; an escalation to a higher severity is
+sent again), `NEXUS_NOTIFY_RETENTION_DAYS=90` (acknowledged alerts older than this are deleted;
+unacknowledged ones are kept).
+
+### Delivery, retries and failures
+A failed send is retried after 1, 2, 4, 8 minutes (5 attempts in all); errors that cannot succeed
+(bad credentials, unknown chat, channel switched off) fail at once. Pending retries are sent by the
+API's health loop (every 5 minutes) and at the end of each cycle, or by hand with
+`uv run nexus notify deliver`. The dashboard shows each channel's status per alert
+(`desktop sent`, `email failed ×5`; hover for the error). Alert recording and delivery never raise:
+a broken channel can't stop the worker, the scheduler or a cycle.
+
+### Acknowledging
+Dashboard → **Notifications** → *Acknowledge* (or *Acknowledge all*). The nav badge counts unread
+alerts and takes the colour of the most severe one. From the CLI:
+```powershell
+uv run nexus notify list
+```
+```powershell
+uv run nexus notify ack --id 12
+```
+```powershell
+uv run nexus notify ack --all
+```
+Acknowledging cancels sends still pending for that alert. An acknowledged security finding or
+missed run stays quiet; a *new* event of the same kind alerts again.
+
+### Missed and interrupted runs
+Every cycle writes a `cycle_runs` row (`running` → `succeeded` / `failed` / `interrupted` /
+`skipped`) with its process id and a 30-second heartbeat, and holds a database lock so two cycles
+never run together. `uv run nexus health-check` (also run by the API at start and every 5 minutes,
+and at the start of every cycle) then:
+- marks a `running` row whose process no longer exists as **interrupted** (never as succeeded),
+  releases its lock and alerts;
+- warns when the process exists but the heartbeat is older than `NEXUS_CYCLE_STALE_MINUTES`;
+- reports each scheduled slot (`NEXUS_CYCLE_TIME`, local time) with no cycle started within
+  `NEXUS_CYCLE_GRACE_HOURS` as **missed**, once per day. Only slots after monitoring began are
+  judged, and at most the last 7 days;
+- reports jobs whose worker lease expired.
+
+Sleep is detected too: a gap between heartbeats is recorded in the run's summary.
+After a Windows restart: register the sign-in check so it runs as soon as you log on:
+```powershell
+scripts\windows\register_daily_task.ps1 -At 02:00 -HealthCheckAtLogon
+```
+Without it, the check still runs with the next cycle (the catch-up run that `StartWhenAvailable`
+starts after sign-in) or whenever the API starts. To recover from a missed or interrupted run,
+run a cycle by hand; it re-queues anything left over:
+```powershell
+uv run nexus cycle
+```
+
+### Test delivery
+```powershell
+uv run nexus notify test --severity WARNING
+```
+This prints the stored alert with each channel's delivery status. The dashboard has a *Send test
+alert* button (WARNING). An INFO test stays dashboard-only when the desktop minimum is WARNING, as
+designed.
 
 ## 3b. Backups
 - **Automatic:** every `nexus cycle` first runs a backup. A failed backup is logged
@@ -158,6 +266,11 @@ npx playwright test --project=perf                           # needs a GPU
 | Scan `partial`, coverage < 1 | A step hit its limit (often a slow dependency install). Raise `NEXUS_SANDBOX_TIMEOUT_S` or accept it; partial scans never close findings. |
 | Repair job `blocked` | Risk tier high or critical, or the repo is outside write scope. Review it yourself. |
 | PR stays `pr_opened` | Checks are pending or failing; `merge-pending` re-evaluates. Failing checks are never overridden. |
+| No desktop toast | `NEXUS_NOTIFY_DESKTOP=true`? Severity below `NEXUS_NOTIFY_DESKTOP_MIN`? Focus/Do not disturb hides banners (check Win+N). Settings → System → Notifications → "Windows PowerShell" must be allowed. The alert's delivery row shows the error. |
+| Email `failed` at once | Wrong password or server rejected login (permanent). Re-store it with `nexus keys set NEXUS_SMTP_PASSWORD`; Gmail needs an app password. |
+| Telegram `failed` at once | Bad bot token, or the chat id is wrong / you never sent the bot a message. |
+| Missed-run alert after the PC was off | Expected. Acknowledge it and run `uv run nexus cycle` to catch up. |
+| Cycle shows `interrupted` | The process ended mid-run (restart, shutdown, kill). Jobs are re-queued; run `nexus cycle`. |
 | `PolicyViolation: emergency stop` | `data/STOP` exists; run `nexus resume`. |
 | Stop/Resume button fails with 503 | `NEXUS_API_TOKEN` is empty; set it and restart the API. |
 | Stop/Resume fails with 401 | The API was started with a different token. Restart the API after editing `.env`. |

@@ -135,3 +135,50 @@ test("emergency stop round-trip through the dashboard", async ({ page, consoleEr
   await page.getByRole("button", { name: "Resume agent" }).click();
   await expect(page.locator("[data-agent-state]")).toHaveAttribute("data-agent-state", "scanning");
 });
+
+test("notification centre: unread badge, delivery status and acknowledge round-trip", async ({
+  page, consoleErrors }) => {
+  void consoleErrors;
+  await page.goto("/notifications");
+  await ready(page);
+  const badge = page.locator(".nav-badge");
+  await expect(badge).toHaveText("3"); // seeded: CRITICAL, ERROR, WARNING unread
+  await expect(badge).toHaveAttribute("data-severity", "CRITICAL");
+  const list = page.locator("[data-panel='notifications']");
+  await expect(list.locator(".notif").first()).toContainText("1 critical issue(s) in atlas-web");
+  await expect(list.getByText("desktop sent", { exact: true })).toBeVisible();
+  await expect(list.getByText("desktop failed", { exact: true })).toBeVisible();
+  await expect(list.getByText("desktop pending", { exact: true })).toBeVisible();
+  await expect(list.getByText("×4")).toBeVisible();
+  await expect(list.getByText("job #6")).toBeVisible();
+  for (const width of [1440, 1024, 768]) { // the row's action column never spills sideways
+    await page.setViewportSize({ width, height: 900 });
+    const spill = await list.locator(".scroll").evaluate((el) => el.scrollWidth - el.clientWidth);
+    expect(spill, `notification list overflow at ${width}px`).toBeLessThanOrEqual(0);
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  await page.getByRole("button", { name: "Send test alert" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "Test notification sent." }))
+    .toBeVisible();
+  await expect(badge).toHaveText("4");
+  const testRow = list.locator(".notif", { hasText: "Test notification" });
+  await expect(testRow).toContainText("dashboard only");
+  await testRow.getByRole("button", { name: /^Acknowledge/ }).click();
+  await expect(badge).toHaveText("3");
+  await expect(testRow).toHaveCount(0); // unread view hides it
+  await page.getByRole("button", { name: "All", exact: true }).click();
+  await expect(list.locator(".notif", { hasText: "Test notification" }))
+    .toContainText("acknowledged");
+});
+
+test("notification actions are refused from another origin and validated", async ({
+  request }) => {
+  const cross = await request.post("/control/notifications", {
+    headers: { Origin: "http://evil.example" }, data: { action: "ack-all" } });
+  expect(cross.status()).toBe(403);
+  const bad = await request.post("/control/notifications", { data: { action: "ack", id: -1 } });
+  expect(bad.status()).toBe(400);
+  const direct = await request.post(`${API}/api/notifications/ack-all`);
+  expect(direct.status()).toBe(401); // the API itself still demands the token
+});

@@ -65,6 +65,16 @@ code { font-family: "Cascadia Code", "JetBrains Mono", ui-monospace, monospace; 
 .nav-link:hover { background: rgba(148, 187, 233, 0.07); color: var(--text); text-decoration: none; }
 .nav-link.active { background: rgba(94, 234, 212, 0.1); color: var(--text);
   box-shadow: inset 0 0 0 1px rgba(94, 234, 212, 0.35); }
+.nav-link:has(.nav-badge) { display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; }
+/* Fixed box (fits "99+") and always laid out, so a count change never moves anything. */
+.nav-badge { flex: none; width: 3.2ch; height: 18px; line-height: 18px; text-align: center;
+  font-size: 11px; font-weight: 600; border-radius: 999px; color: #001;
+  background: var(--accent-2); }
+.nav-badge[data-empty] { visibility: hidden; }
+.nav-badge[data-severity="WARNING"] { background: var(--warn); }
+.nav-badge[data-severity="ERROR"] { background: var(--bad); }
+.nav-badge[data-severity="CRITICAL"] { background: #f43f5e; box-shadow: 0 0 10px rgba(244, 63, 94, 0.6); }
 .sidebar-foot { margin-top: auto; color: var(--muted); font-size: 12px; padding: 0 8px; }
 
 .workspace { min-width: 0; display: flex; flex-direction: column; }
@@ -171,6 +181,38 @@ code { font-family: "Cascadia Code", "JetBrains Mono", ui-monospace, monospace; 
 .pill-queued, .pill-probable, .pill-rolled_back, .pill-experimental { color: var(--warn);
   border-color: rgba(245, 158, 11, 0.4); }
 
+/* ---------------------------------------------------------------- notifications */
+.pill-sent, .pill-acknowledged { color: var(--good); border-color: rgba(52, 211, 153, 0.4); }
+.pill-pending { color: var(--warn); border-color: rgba(245, 158, 11, 0.4); }
+.pill-interrupted, .pill-unresponsive { color: var(--bad); border-color: rgba(248, 113, 113, 0.4); }
+.sev { display: inline-block; width: 78px; text-align: center; padding: 2px 0; border-radius: 999px;
+  font-size: 11px; font-weight: 600; letter-spacing: 0.04em; border: 1px solid var(--line-2);
+  color: var(--muted); }
+.sev-INFO { color: var(--accent-2); border-color: rgba(56, 189, 248, 0.4); }
+.sev-SUCCESS { color: var(--good); border-color: rgba(52, 211, 153, 0.4); }
+.sev-WARNING { color: var(--warn); border-color: rgba(245, 158, 11, 0.45); }
+.sev-ERROR { color: var(--bad); border-color: rgba(248, 113, 113, 0.5); }
+.sev-CRITICAL { color: #fff1f2; background: rgba(244, 63, 94, 0.22); border-color: #f43f5e; }
+.notif { display: grid; grid-template-columns: 92px minmax(0, 1fr) minmax(0, 0.55fr) 148px;
+  gap: 12px; align-items: start; padding: 10px 0; border-bottom: 1px solid var(--line); }
+.notif[data-read] { opacity: 0.62; }
+.notif-body { min-width: 0; display: grid; gap: 3px; }
+.notif-title { font-weight: 600; overflow-wrap: anywhere; }
+.notif-msg { margin: 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere;
+  white-space: pre-line; }
+.notif-meta { color: var(--muted); font-size: 12px; display: flex; gap: 10px; flex-wrap: wrap; }
+.notif-delivery { display: flex; gap: 4px; flex-wrap: wrap; align-content: start; font-size: 12px;
+  color: var(--muted); }
+.notif-side { display: grid; gap: 6px; justify-items: end; min-width: 0; padding-right: 2px; }
+.btn-sm { font-size: 12px; padding: 3px 10px; }
+.seg { display: inline-flex; border: 1px solid var(--line-2); border-radius: 8px; overflow: hidden; }
+.seg button { font: inherit; font-size: 12px; background: none; border: 0; color: var(--muted);
+  padding: 4px 10px; cursor: pointer; }
+.seg button[aria-pressed="true"] { background: rgba(94, 234, 212, 0.12); color: var(--text); }
+.head-actions { display: flex; gap: 8px; align-items: center; }
+.action-status { min-height: 18px; margin: 0 0 6px; font-size: 12px; color: var(--muted); }
+.cycle-row { grid-template-columns: 104px minmax(0, 1fr) minmax(0, 1fr) 72px; }
+
 .table { width: 100%; border-collapse: collapse; table-layout: fixed; }
 .table th { text-align: left; font-weight: 500; color: var(--muted); font-size: 12px;
   position: sticky; top: 0; background: #0d1424; height: 34px; }
@@ -231,6 +273,8 @@ code { font-family: "Cascadia Code", "JetBrains Mono", ui-monospace, monospace; 
   .sidebar-foot { display: none; }
   .grid { grid-template-columns: minmax(0, 1fr); }
   .span-2, .span-3, .kpis { grid-column: span 1; }
+  .notif { grid-template-columns: 84px minmax(0, 1fr); }
+  .notif-delivery, .notif-side { grid-column: 2; justify-items: start; }
   .agent-target { display: none; }
   .topbar { padding: 0 12px; }
   .conn { width: 22ch; }

@@ -21,6 +21,8 @@ _PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bgsk_[A-Za-z0-9]{20,}\b"),
     # Anthropic / OpenAI style keys
     re.compile(r"\bsk-(?:ant-)?[A-Za-z0-9_\-]{20,}\b"),
+    # Telegram bot tokens (<bot id>:<secret>)
+    re.compile(r"\d{6,12}:[A-Za-z0-9_\-]{30,}"),  # no word boundary: often follows "/bot" in URLs
     # AWS access key ids
     re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
     # PEM private keys

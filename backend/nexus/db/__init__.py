@@ -1,18 +1,23 @@
 from nexus.db.models import (
     AuditLog,
     Base,
+    CycleRun,
     DiscoveryRun,
     Job,
+    Notification,
+    NotificationDelivery,
     ProjectIdea,
     RepairJob,
     Repository,
     RepositoryLanguage,
     RepositoryScan,
     ScanFinding,
+    SystemState,
 )
 from nexus.db.session import Database
 
 __all__ = [
-    "AuditLog", "Base", "Database", "DiscoveryRun", "Job", "ProjectIdea", "RepairJob", "Repository",
-    "RepositoryLanguage", "RepositoryScan", "ScanFinding",
+    "AuditLog", "Base", "CycleRun", "Database", "DiscoveryRun", "Job", "Notification",
+    "NotificationDelivery", "ProjectIdea", "RepairJob", "Repository", "RepositoryLanguage",
+    "RepositoryScan", "ScanFinding", "SystemState",
 ]

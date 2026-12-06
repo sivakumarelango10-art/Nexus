@@ -1,0 +1,525 @@
+from __future__ import annotations
+
+import asyncio
+import os
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+
+from nexus.api.app import create_app
+from nexus.config import Settings
+from nexus.db.models import CycleRun, Job, Notification, NotificationDelivery, SystemState
+from nexus.db.session import Database
+from nexus.notify import channels as channels_mod
+from nexus.notify.service import (
+    MAX_ATTEMPTS,
+    Category,
+    DeliveryError,
+    Event,
+    Severity,
+    acknowledge,
+    cleanup,
+    deliver_pending,
+    notify,
+    summary,
+)
+from nexus.orchestrator import cycle as cycle_mod
+from nexus.orchestrator.queue import JobQueue
+from nexus.orchestrator.worker import Services, run_worker
+from tests.conftest import FAKE_TOKEN
+from tests.unit.test_repair import settings_for
+
+NOW = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
+
+
+class FakeChannel:
+    """Records sends; fails the first `failures` attempts (optionally permanently)."""
+
+    def __init__(self, name: str = "desktop", failures: int = 0, permanent: bool = False,
+                 error: Exception | None = None) -> None:
+        self.name, self.failures, self.permanent, self.error = name, failures, permanent, error
+        self.sent: list[str] = []
+        self.calls = 0
+
+    def send(self, notification: Notification) -> None:
+        self.calls += 1
+        if self.error is not None:
+            raise self.error
+        if self.calls <= self.failures:
+            raise DeliveryError("temporarily unavailable", permanent=self.permanent)
+        self.sent.append(notification.title)
+
+
+def make(tmp_path: Path, **env: str) -> tuple[Settings, Database]:
+    settings = settings_for(tmp_path, **{"NEXUS_NOTIFY_DESKTOP": "true", **env})
+    db = Database(settings.database_url)
+    db.create_all()
+    return settings, db
+
+
+def ev(title: str = "Backup failed", severity: Severity = Severity.ERROR, **kw: Any) -> Event:
+    return Event(Category.BACKUP_FAILED, severity, title, "details", source="test", **kw)
+
+
+def deliveries(db: Database) -> list[NotificationDelivery]:
+    with db.session() as s:
+        return list(s.scalars(select(NotificationDelivery).order_by(NotificationDelivery.id)))
+
+
+# ---------------------------------------------------------------- service
+def test_notification_is_created_sanitised_and_delivered(tmp_path: Path) -> None:
+    settings, db = make(tmp_path)
+    channel = FakeChannel()
+    nid = notify(db, settings, Event(Category.BACKUP_FAILED, Severity.ERROR,
+                                     f"Disk\x07 full {FAKE_TOKEN}", "x" * 5000, source="test"),
+                 channels={"desktop": channel}, now=NOW)
+    assert nid is not None and len(channel.sent) == 1
+    with db.session() as s:
+        row = s.get(Notification, nid)
+        assert row is not None
+        assert FAKE_TOKEN not in row.title and "[REDACTED]" in row.title
+        assert "\x07" not in row.title and len(row.message) <= 2000
+    assert [d.status for d in deliveries(db)] == ["sent"]
+    assert summary(db) == {"unread": 1, "by_severity": {"ERROR": 1}, "highest": "ERROR"}
+
+
+def test_below_minimum_severity_stays_in_dashboard_only(tmp_path: Path) -> None:
+    settings, db = make(tmp_path)  # desktop minimum is WARNING by default
+    channel = FakeChannel()
+    notify(db, settings, ev("Cycle started", Severity.INFO), channels={"desktop": channel})
+    assert channel.calls == 0 and deliveries(db) == [] and summary(db)["unread"] == 1
+
+
+def test_failed_delivery_is_retried_with_backoff_then_gives_up(tmp_path: Path) -> None:
+    settings, db = make(tmp_path)
+    channel = FakeChannel(failures=99)
+    notify(db, settings, ev(), channels={"desktop": channel}, now=NOW)
+    (d,) = deliveries(db)
+    assert d.status == "pending" and d.attempts == 1 and d.last_error
+    assert d.next_attempt_at == NOW + timedelta(minutes=1)
+    assert deliver_pending(db, settings, channels={"desktop": channel}, now=NOW) == {
+        "sent": 0, "retry": 0, "failed": 0}  # not due yet
+    t = NOW
+    for _ in range(MAX_ATTEMPTS - 1):
+        t += timedelta(hours=7)
+        deliver_pending(db, settings, channels={"desktop": channel}, now=t)
+    (d,) = deliveries(db)
+    assert d.status == "failed" and d.attempts == MAX_ATTEMPTS
+
+
+def test_retry_succeeds_after_a_temporary_failure(tmp_path: Path) -> None:
+    settings, db = make(tmp_path)
+    channel = FakeChannel(failures=1)
+    notify(db, settings, ev(), channels={"desktop": channel}, now=NOW)
+    stats = deliver_pending(db, settings, channels={"desktop": channel},
+                            now=NOW + timedelta(minutes=2))
+    assert stats["sent"] == 1 and deliveries(db)[0].status == "sent"
+    assert channel.sent == ["Backup failed"]
+
+
+def test_permanent_failure_is_not_retried(tmp_path: Path) -> None:
+    settings, db = make(tmp_path)
+    channel = FakeChannel(failures=1, permanent=True)
+    notify(db, settings, ev(), channels={"desktop": channel}, now=NOW)
+    assert deliveries(db)[0].status == "failed" and channel.calls == 1
+
+
+def test_duplicates_are_suppressed_and_escalation_is_resent(tmp_path: Path) -> None:
+    settings, db = make(tmp_path)
+    channel = FakeChannel()
+    first = notify(db, settings, ev(dedupe_key="k", severity=Severity.WARNING),
+                   channels={"desktop": channel}, now=NOW)
+    again = notify(db, settings, ev(dedupe_key="k", severity=Severity.WARNING),
+                   channels={"desktop": channel}, now=NOW + timedelta(minutes=5))
+    assert first == again and channel.calls == 1
+    worse = notify(db, settings, ev(dedupe_key="k", severity=Severity.CRITICAL),
+                   channels={"desktop": channel}, now=NOW + timedelta(minutes=6))
+    assert worse == first and channel.calls == 2
+    with db.session() as s:
+        row = s.get(Notification, first)
+        assert row is not None and row.occurrences == 3 and row.severity == "CRITICAL"
+    later = notify(db, settings, ev(dedupe_key="k"), channels={"desktop": channel},
+                   now=NOW + timedelta(days=2))
+    assert later != first  # outside the window it is a new alert
+
+
+def test_acknowledgement_cancels_pending_and_allows_quiet_repeat(tmp_path: Path) -> None:
+    settings, db = make(tmp_path)
+    channel = FakeChannel(failures=99)
+    nid = notify(db, settings, ev(dedupe_key="sec", quiet_if_acknowledged=True,
+                                  dedupe_minutes=60 * 24 * 30),
+                 channels={"desktop": channel}, now=NOW)
+    assert nid is not None
+    assert acknowledge(db, [nid], "test", now=NOW) == 1
+    assert deliveries(db)[0].status == "cancelled" and summary(db)["unread"] == 0
+    assert acknowledge(db, [nid], "test") == 0  # already acknowledged
+    assert notify(db, settings, ev(dedupe_key="sec", quiet_if_acknowledged=True,
+                                   dedupe_minutes=60 * 24 * 30),
+                  channels={"desktop": channel}, now=NOW + timedelta(days=1)) is None
+
+
+def test_muted_category_is_recorded_but_not_sent(tmp_path: Path) -> None:
+    settings, db = make(tmp_path, NEXUS_NOTIFY_MUTE="backup_failed")
+    channel = FakeChannel()
+    assert notify(db, settings, ev(), channels={"desktop": channel}) is not None
+    assert channel.calls == 0 and deliveries(db) == []
+
+
+def test_notify_never_raises_and_delivery_errors_are_contained(tmp_path: Path) -> None:
+    settings, db = make(tmp_path)
+    boom = FakeChannel(error=RuntimeError("driver exploded"))
+    nid = notify(db, settings, ev(), channels={"desktop": boom})
+    assert nid is not None and "driver exploded" in (deliveries(db)[0].last_error or "")
+    db.dispose()
+    broken = Database("sqlite:///" + (tmp_path / "missing" / "dir" / "x.db").as_posix())
+    broken.engine.dispose()
+    (tmp_path / "missing" / "dir").rmdir()
+    assert notify(broken, settings, ev()) is None  # no table, no directory: still no raise
+
+
+def test_retention_removes_only_old_acknowledged(tmp_path: Path) -> None:
+    settings, db = make(tmp_path, NEXUS_NOTIFY_RETENTION_DAYS="30")
+    old = notify(db, settings, ev("old"), channels={}, now=NOW - timedelta(days=40))
+    unread_old = notify(db, settings, ev("unread old"), channels={},
+                        now=NOW - timedelta(days=40))
+    assert old is not None and unread_old is not None
+    acknowledge(db, [old], "test", now=NOW - timedelta(days=39))
+    assert cleanup(db, settings, now=NOW) == 1
+    with db.session() as s:
+        assert s.get(Notification, old) is None and s.get(Notification, unread_old) is not None
+
+
+# ---------------------------------------------------------------- channels
+def test_telegram_errors_never_contain_the_bot_token(tmp_path: Path,
+                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    settings, db = make(tmp_path, NEXUS_TELEGRAM_CHAT_ID="42", NEXUS_NOTIFY_DESKTOP="false")
+    token = "123456789:" + "A1b2C3d4E5" * 4  # fake, built so scanners skip it
+    monkeypatch.setenv("NEXUS_TELEGRAM_BOT_TOKEN", token)
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        raise httpx.ConnectError("boom " + str(request.url))
+
+    channel = channels_mod.TelegramChannel(settings, transport=httpx.MockTransport(handler))
+    notify(db, settings, ev(), channels={"telegram": channel}, now=NOW)
+    (d,) = deliveries(db)
+    assert d.channel == "telegram" and d.status == "pending" and seen
+    assert token not in (d.last_error or "") and "ConnectError" in (d.last_error or "")
+    ok = channels_mod.TelegramChannel(settings, transport=httpx.MockTransport(
+        lambda r: httpx.Response(200, json={"ok": True})))
+    assert deliver_pending(db, settings, channels={"telegram": ok},
+                           now=NOW + timedelta(minutes=2))["sent"] == 1
+
+
+def test_email_channel_sends_through_smtp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    settings, _db = make(tmp_path, NEXUS_SMTP_HOST="smtp.test", NEXUS_SMTP_USER="me@test",
+                         NEXUS_NOTIFY_EMAIL_TO="me@test")
+    monkeypatch.setenv("NEXUS_SMTP_PASSWORD", "app-password")
+    sent: list[Any] = []
+
+    class FakeSMTP:
+        def __init__(self, host: str, port: int) -> None:
+            assert (host, port) == ("smtp.test", 587)
+
+        def __enter__(self) -> FakeSMTP:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+        def login(self, user: str, password: str) -> None:
+            assert (user, password) == ("me@test", "app-password")
+
+        def send_message(self, msg: Any) -> None:
+            sent.append(msg)
+
+    channel = channels_mod.EmailChannel(settings, smtp_factory=FakeSMTP)
+    row = Notification(id=7, category="backup_failed", severity="ERROR", title="Backup failed",
+                       message="disk full", source="test", repository="o/r", job_id=3,
+                       dedupe_key="k", created_at=NOW, last_seen_at=NOW)
+    channel.send(row)
+    assert sent[0]["Subject"] == "NEXUS ERROR: Backup failed"
+    assert "app-password" not in sent[0].as_string() and "o/r" in sent[0].get_content()
+
+
+def test_only_enabled_channels_are_built_and_disabled_ones_never_send(tmp_path: Path) -> None:
+    settings, db = make(tmp_path, NEXUS_NOTIFY_DESKTOP="false")
+    assert channels_mod.build_channels(settings) == {}
+    on, _ = make(tmp_path / "on", NEXUS_TELEGRAM_CHAT_ID="42")
+    assert set(channels_mod.build_channels(on)) == {"desktop", "telegram"}
+    # A delivery queued while desktop was on, then desktop switched off: fails, never sent.
+    nid = notify(db, settings, Event(Category.TEST, Severity.ERROR, "x"), deliver=False, now=NOW)
+    assert nid is not None
+    with db.session() as s:
+        s.add(NotificationDelivery(notification_id=nid, channel="desktop", next_attempt_at=NOW))
+    assert deliver_pending(db, settings, now=NOW) == {"sent": 0, "retry": 0, "failed": 1}
+    with db.session() as s:
+        row = s.scalars(select(NotificationDelivery)).one()
+        assert row.status == "failed" and "not configured" in (row.last_error or "")
+
+
+def test_desktop_channel_passes_text_by_environment_not_command_line() -> None:
+    calls: list[tuple[list[str], dict[str, str]]] = []
+
+    class Result:
+        returncode, timed_out, stdout, stderr = 0, False, "", ""
+
+    def runner(args: list[str], env: dict[str, str], timeout_s: float) -> Result:
+        calls.append((args, env))
+        return Result()
+
+    row = Notification(id=1, category="test", severity="WARNING", title="'; rm -rf / #",
+                       message="<b>x</b>", source="t", dedupe_key="k", created_at=NOW,
+                       last_seen_at=NOW)
+    if os.name != "nt":
+        pytest.skip("desktop toasts are Windows-only")
+    channels_mod.DesktopChannel(runner=runner).send(row)
+    args, env = calls[0]
+    assert all("rm -rf" not in a for a in args)
+    assert env["NEXUS_TOAST_TITLE"].endswith("'; rm -rf / #")
+    assert env["NEXUS_TOAST_BODY"] == "<b>x</b>"
+
+
+# ---------------------------------------------------------------- scheduler reliability
+def _run(db: Database, **kw: Any) -> int:
+    with db.session() as s:
+        run = CycleRun(**kw)
+        s.add(run)
+        s.flush()
+        return run.id
+
+
+def _categories(db: Database) -> list[str]:
+    with db.session() as s:
+        return [n.category for n in s.scalars(select(Notification).order_by(Notification.id))]
+
+
+def test_missed_scheduled_run_is_detected_once(tmp_path: Path) -> None:
+    settings, db = make(tmp_path, NEXUS_CYCLE_TIME="02:00", NEXUS_CYCLE_GRACE_HOURS="6")
+    tz = datetime.now().astimezone().tzinfo
+    slot = datetime(2026, 12, 6, 2, 0, tzinfo=tz).astimezone(UTC)
+    with db.session() as s:
+        s.add(SystemState(key=cycle_mod.MONITOR_KEY,
+                          value=(slot - timedelta(days=1, hours=1)).isoformat()))
+    _run(db, status="succeeded", started_at=slot - timedelta(days=1) + timedelta(minutes=1),
+         heartbeat_at=slot - timedelta(days=1))
+    early = cycle_mod.check_cycle_health(db, settings, now=slot + timedelta(hours=3))
+    assert early["missed"] == 0  # still inside the grace period
+    found = cycle_mod.check_cycle_health(db, settings, now=slot + timedelta(hours=7))
+    assert found["missed"] == 1 and _categories(db) == ["cycle_missed"]
+    again = cycle_mod.check_cycle_health(db, settings, now=slot + timedelta(hours=8))
+    assert again["missed"] == 0 and _categories(db) == ["cycle_missed"]  # reported once
+    with db.session() as s:
+        assert s.scalars(select(Notification)).one().occurrences == 1  # not re-counted
+
+
+def test_monitoring_starts_without_judging_the_past(tmp_path: Path) -> None:
+    settings, db = make(tmp_path)
+    assert cycle_mod.check_cycle_health(db, settings, now=NOW)["missed"] == 0
+    with db.session() as s:
+        assert s.get(SystemState, cycle_mod.MONITOR_KEY) is not None
+
+
+def test_interrupted_run_is_never_marked_successful(tmp_path: Path) -> None:
+    settings, db = make(tmp_path)
+    run_id = _run(db, status="running", pid=999_999, started_at=NOW - timedelta(hours=1),
+                  heartbeat_at=NOW - timedelta(minutes=50))
+    with db.session() as s:
+        s.add(SystemState(key=cycle_mod.LOCK_KEY, value=str(run_id)))
+    found = cycle_mod.check_cycle_health(db, settings, now=NOW, alive=lambda pid: False)
+    assert found["interrupted"] == 1
+    with db.session() as s:
+        run = s.get(CycleRun, run_id)
+        assert run is not None and run.status == "interrupted" and run.finished_at is not None
+        assert s.get(SystemState, cycle_mod.LOCK_KEY) is None  # lock released
+    assert "cycle_interrupted" in _categories(db)
+
+
+def test_alive_but_silent_run_is_unresponsive_not_interrupted(tmp_path: Path) -> None:
+    settings, db = make(tmp_path)
+    run_id = _run(db, status="running", pid=4242, started_at=NOW - timedelta(hours=2),
+                  heartbeat_at=NOW - timedelta(hours=1))
+    found = cycle_mod.check_cycle_health(db, settings, now=NOW, alive=lambda pid: True)
+    assert found == {"interrupted": 0, "unresponsive": 1, "missed": 0, "stalled_jobs": 0}
+    with db.session() as s:
+        run = s.get(CycleRun, run_id)
+        assert run is not None and run.status == "running"
+
+
+def test_pid_alive_detects_this_process_and_a_dead_one() -> None:
+    assert cycle_mod.pid_alive(os.getpid()) is True
+    assert cycle_mod.pid_alive(0) is False
+
+
+def _patch_cycle(monkeypatch: pytest.MonkeyPatch, *, plan: Any = None,
+                 stats: dict[str, int] | None = None) -> None:
+    async def fake_worker(*_a: object, **_k: object) -> dict[str, int]:
+        return stats or {"succeeded": 2, "failed": 0, "retried": 0, "stopped": 0}
+
+    monkeypatch.setattr("nexus.orchestrator.worker.plan_daily_cycle", plan or (lambda *_a: [1]))
+    monkeypatch.setattr("nexus.orchestrator.worker.run_worker", fake_worker)
+
+
+def test_cycle_records_success_and_notifications(tmp_path: Path,
+                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    settings, db = make(tmp_path)
+    _patch_cycle(monkeypatch)
+    assert asyncio.run(cycle_mod.run_cycle(settings, db, trigger="scheduled")) == 0
+    with db.session() as s:
+        (run,) = s.scalars(select(CycleRun))
+        assert run.status == "succeeded" and run.trigger == "scheduled" and run.finished_at
+        assert run.summary["jobs"]["succeeded"] == 2 and "backup" in run.summary
+        assert s.get(SystemState, cycle_mod.LOCK_KEY) is None
+    assert _categories(db) == ["cycle_started", "cycle_completed"]
+
+
+def test_cycle_failure_and_interruption_are_recorded(tmp_path: Path,
+                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    settings, db = make(tmp_path)
+
+    def broken_plan(*_a: object) -> list[int]:
+        raise RuntimeError("planner crashed")
+
+    _patch_cycle(monkeypatch, plan=broken_plan)
+    assert asyncio.run(cycle_mod.run_cycle(settings, db)) == 1
+
+    def interrupted(*_a: object) -> list[int]:
+        raise KeyboardInterrupt
+
+    _patch_cycle(monkeypatch, plan=interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        asyncio.run(cycle_mod.run_cycle(settings, db))
+    with db.session() as s:
+        statuses = [r.status for r in s.scalars(select(CycleRun).order_by(CycleRun.id))]
+    assert statuses == ["failed", "interrupted"]
+    assert _categories(db).count("cycle_failed") == 1
+    assert _categories(db).count("cycle_interrupted") == 1
+
+
+def test_second_cycle_is_skipped_while_one_runs(tmp_path: Path,
+                                                monkeypatch: pytest.MonkeyPatch) -> None:
+    settings, db = make(tmp_path)
+    _patch_cycle(monkeypatch)
+    holder = _run(db, status="running", pid=os.getpid(), started_at=datetime.now(UTC),
+                  heartbeat_at=datetime.now(UTC))
+    assert cycle_mod.acquire_lock(db, holder)
+    assert asyncio.run(cycle_mod.run_cycle(settings, db)) == 3
+    with db.session() as s:
+        statuses = [r.status for r in s.scalars(select(CycleRun).order_by(CycleRun.id))]
+    assert statuses == ["running", "skipped"] and "cycle_skipped" in _categories(db)
+
+
+def test_delivery_failure_never_crashes_the_cycle(tmp_path: Path,
+                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    settings, db = make(tmp_path, NEXUS_NOTIFY_DESKTOP_MIN="INFO")
+    _patch_cycle(monkeypatch)
+    boom = FakeChannel(error=OSError("toast service down"))
+    monkeypatch.setattr("nexus.notify.channels.build_channels", lambda _s: {"desktop": boom})
+    assert asyncio.run(cycle_mod.run_cycle(settings, db)) == 0
+    assert boom.calls >= 2
+    assert all(d.status == "pending" and "toast service down" in (d.last_error or "")
+               for d in deliveries(db))
+
+
+def test_backup_failure_alerts_and_integrity_failure_stops_the_cycle(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        _no_real_alerts: list[dict[str, str]]) -> None:
+    settings, db = make(tmp_path)
+    _patch_cycle(monkeypatch)
+
+    def broken_backup(*_a: object, **_k: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr("nexus.db.backup.backup_database", broken_backup)
+    assert asyncio.run(cycle_mod.run_cycle(settings, db)) == 0
+    assert "backup_failed" in _categories(db)
+    monkeypatch.setattr(cycle_mod, "integrity_problem", lambda _db: "quick_check: page 7 bad")
+    assert asyncio.run(cycle_mod.run_cycle(settings, db)) == 1
+    assert "db_integrity" in _categories(db)
+    # The real desktop channel ran end to end, but against the test guard, not Windows.
+    titles = [t["NEXUS_TOAST_TITLE"] for t in _no_real_alerts]
+    assert "NEXUS CRITICAL: Database integrity check failed" in titles
+
+
+# ---------------------------------------------------------------- worker
+async def test_worker_crash_recovery_is_reported(tmp_path: Path) -> None:
+    settings, db = make(tmp_path)
+    queue = JobQueue(db, lease_s=60)
+    jid = queue.enqueue("scan", "o/a")
+    assert jid is not None and queue.claim("dead-worker") is not None
+    with db.session() as s:
+        job = s.get(Job, jid)
+        assert job is not None
+        job.lease_expires_at = datetime.now(UTC) - timedelta(seconds=5)
+    assert cycle_mod.check_cycle_health(db, settings)["stalled_jobs"] == 1
+
+    async def ok(_sv: Services, _job: Any) -> dict[str, Any]:
+        return {"ok": True}
+
+    stats = await run_worker(settings, db, handlers={"scan": ok}, services=Services(settings, db))
+    assert stats["succeeded"] == 1
+    assert {"worker_crash"} == set(_categories(db))
+
+
+@pytest.mark.parametrize(("exc", "category"), [
+    ("github", "github_auth"), ("ai", "ai_provider"), ("other", "cycle_failed")])
+async def test_job_failures_map_to_the_right_alert(tmp_path: Path, exc: str,
+                                                   category: str) -> None:
+    from nexus.ai.models import RouteAttempt, RoutingFailure
+    from nexus.github.client import GitHubError
+
+    settings, db = make(tmp_path)
+    JobQueue(db).enqueue("repair", "o/a", max_attempts=1)
+    errors = {"github": GitHubError(401, "Bad credentials", "/user"),
+              "ai": RoutingFailure("repair", [RouteAttempt("ollama", "m", "local", False,
+                                                           "connection refused")]),
+              "other": RuntimeError("unexpected")}
+
+    async def fail(_sv: Services, _job: Any) -> dict[str, Any]:
+        raise errors[exc]
+
+    await run_worker(settings, db, handlers={"repair": fail}, services=Services(settings, db))
+    assert _categories(db) == [category]
+
+
+pytestmark = pytest.mark.anyio
+
+
+# ---------------------------------------------------------------- API
+def test_notification_api_requires_token_and_validates(tmp_path: Path) -> None:
+    settings, db = make(tmp_path, NEXUS_API_TOKEN="t0k")
+    nid = notify(db, settings, ev(), channels={})
+    with TestClient(create_app(settings, db, health_interval_s=0)) as http:
+        listed = http.get("/api/notifications").json()
+        assert listed[0]["id"] == nid and listed[0]["severity"] == "ERROR"
+        assert http.get("/api/notifications/summary").json()["unread"] == 1
+        assert http.get("/api/state").json()["notifications"]["unread"] == 1
+        for path in (f"/api/notifications/{nid}/ack", "/api/notifications/ack-all",
+                     "/api/notifications/test"):
+            assert http.post(path).status_code == 401
+            assert http.post(path, headers={"X-Nexus-Token": "nope"}).status_code == 401
+        good = {"X-Nexus-Token": "t0k"}
+        assert http.post("/api/notifications/999/ack", headers=good).status_code == 404
+        assert http.post("/api/notifications/abc/ack", headers=good).status_code == 422
+        assert http.post("/api/notifications/test?severity=LOUD", headers=good).status_code == 422
+        assert http.post(f"/api/notifications/{nid}/ack", headers=good).json() == {
+            "acknowledged": 1}
+        test = http.post("/api/notifications/test?severity=INFO", headers=good).json()
+        assert test["category"] == "test" and test["severity"] == "INFO"
+        assert http.get("/api/notifications?status=unread").json()[0]["id"] == test["id"]
+        assert http.post("/api/notifications/ack-all", headers=good).json() == {"acknowledged": 1}
+        assert http.get("/api/notifications/summary").json()["unread"] == 0
+        assert http.get("/api/cycles").status_code == 200
+
+
+def test_notification_api_fails_closed_without_configured_token(tmp_path: Path) -> None:
+    settings, db = make(tmp_path, NEXUS_API_TOKEN="")
+    with TestClient(create_app(settings, db, health_interval_s=0)) as http:
+        assert http.post("/api/notifications/ack-all",
+                         headers={"X-Nexus-Token": "x"}).status_code == 503

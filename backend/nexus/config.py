@@ -65,6 +65,23 @@ class Settings:
     auto_create_projects: bool = True
     min_idea_score: float = 3.0
     backup_keep: int = 14
+    # --- notifications (failure alerts) ---
+    notify_desktop: bool = False
+    notify_desktop_min: str = "WARNING"
+    notify_email_to: str | None = None
+    notify_email_from: str | None = None
+    smtp_host: str | None = None
+    smtp_port: int = 587
+    smtp_user: str | None = None
+    notify_email_min: str = "ERROR"
+    telegram_chat_id: str | None = None
+    notify_telegram_min: str = "ERROR"
+    notify_muted: tuple[str, ...] = ()
+    notify_dedupe_minutes: int = 360
+    notify_retention_days: int = 90
+    cycle_time: str = "02:00"
+    cycle_grace_hours: float = 6.0
+    cycle_stale_minutes: int = 20
     api_token: str | None = field(default=None, repr=False)
     # Raw merged environment (may contain API keys): never printed.
     env: Mapping[str, str] = field(default_factory=dict, repr=False, compare=False)
@@ -125,6 +142,22 @@ class Settings:
             auto_create_projects=_bool(merged.get("NEXUS_AUTO_CREATE_PROJECTS"), True),
             min_idea_score=float(merged.get("NEXUS_MIN_IDEA_SCORE") or 3.0),
             backup_keep=int(merged.get("NEXUS_BACKUP_KEEP") or 14),
+            notify_desktop=_bool(merged.get("NEXUS_NOTIFY_DESKTOP"), False),
+            notify_desktop_min=(merged.get("NEXUS_NOTIFY_DESKTOP_MIN") or "WARNING").upper(),
+            notify_email_to=(merged.get("NEXUS_NOTIFY_EMAIL_TO") or "").strip() or None,
+            notify_email_from=(merged.get("NEXUS_NOTIFY_EMAIL_FROM") or "").strip() or None,
+            smtp_host=(merged.get("NEXUS_SMTP_HOST") or "").strip() or None,
+            smtp_port=int(merged.get("NEXUS_SMTP_PORT") or 587),
+            smtp_user=(merged.get("NEXUS_SMTP_USER") or "").strip() or None,
+            notify_email_min=(merged.get("NEXUS_NOTIFY_EMAIL_MIN") or "ERROR").upper(),
+            telegram_chat_id=(merged.get("NEXUS_TELEGRAM_CHAT_ID") or "").strip() or None,
+            notify_telegram_min=(merged.get("NEXUS_NOTIFY_TELEGRAM_MIN") or "ERROR").upper(),
+            notify_muted=tuple(c.lower() for c in _csv(merged.get("NEXUS_NOTIFY_MUTE"))),
+            notify_dedupe_minutes=int(merged.get("NEXUS_NOTIFY_DEDUPE_MINUTES") or 360),
+            notify_retention_days=int(merged.get("NEXUS_NOTIFY_RETENTION_DAYS") or 90),
+            cycle_time=(merged.get("NEXUS_CYCLE_TIME") or "02:00").strip(),
+            cycle_grace_hours=float(merged.get("NEXUS_CYCLE_GRACE_HOURS") or 6),
+            cycle_stale_minutes=int(merged.get("NEXUS_CYCLE_STALE_MINUTES") or 20),
             api_token=(merged.get("NEXUS_API_TOKEN") or "").strip() or None,
             env=dict(merged),
         )
