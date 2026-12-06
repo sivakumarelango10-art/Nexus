@@ -326,6 +326,9 @@ _ESLINT_BUG_RULES = {"no-undef", "no-unreachable", "no-dupe-keys", "no-dupe-args
                      "valid-typeof", "no-unsafe-finally", "getter-return", "no-cond-assign"}
 
 
+_OUTSIDE_TSCONFIG = "was not found in any of the provided project(s)"
+
+
 def parse_eslint(step: StepResult, _project: str) -> list[Finding]:
     start = step.stdout.find("[")
     try:
@@ -336,7 +339,11 @@ def parse_eslint(step: StepResult, _project: str) -> list[Finding]:
     for f in files:
         for m in f.get("messages") or []:
             rule = str(m.get("ruleId") or "parse-error")
-            if rule == "parse-error" and m.get("fatal"):
+            if rule == "parse-error" and _OUTSIDE_TSCONFIG in str(m.get("message")):
+                # typed linting of a file its tsconfig does not include (e.g. vitest.config.ts):
+                # a lint-scope gap in the configuration, not broken code
+                rule, sev, conf = "outside-tsconfig", "low", "probable"
+            elif rule == "parse-error" and m.get("fatal"):
                 sev, conf = "high", "confirmed"
             elif rule in _ESLINT_BUG_RULES and m.get("severity") == 2:
                 sev, conf = "medium", "probable"

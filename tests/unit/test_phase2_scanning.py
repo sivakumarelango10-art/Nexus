@@ -171,6 +171,19 @@ def test_parse_eslint_bug_rule_vs_style() -> None:
     assert [x.confidence for x in f] == ["probable", "smell"]
 
 
+def test_parse_eslint_file_outside_tsconfig_is_a_config_gap_not_broken_code() -> None:
+    msg = ("Parsing error: \"parserOptions.project\" has been provided for"
+           " @typescript-eslint/parser. The file was not found in any of the provided"
+           " project(s): vitest.config.ts")
+    out = json.dumps([{"filePath": "/work/apps/api/vitest.config.ts", "messages": [
+        {"ruleId": None, "fatal": True, "severity": 2, "message": msg, "line": 0},
+        {"ruleId": None, "fatal": True, "severity": 2, "message": "Unexpected token", "line": 3}]}])
+    gap, broken = parse_eslint(step(out), "")
+    assert (gap.rule, gap.severity, gap.confidence, gap.category) == (
+        "outside-tsconfig", "low", "probable", "lint")
+    assert (broken.rule, broken.severity, broken.confidence) == ("parse-error", "high", "confirmed")
+
+
 def test_parse_npm_audit_ignores_low() -> None:
     out = json.dumps({"vulnerabilities": {
         "next": {"severity": "critical", "range": "<15.2", "fixAvailable": True},
