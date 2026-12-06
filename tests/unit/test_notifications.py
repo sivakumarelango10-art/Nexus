@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -442,9 +443,15 @@ def test_backup_failure_alerts_and_integrity_failure_stops_the_cycle(
     monkeypatch.setattr(cycle_mod, "integrity_problem", lambda _db: "quick_check: page 7 bad")
     assert asyncio.run(cycle_mod.run_cycle(settings, db)) == 1
     assert "db_integrity" in _categories(db)
-    # The real desktop channel ran end to end, but against the test guard, not Windows.
     titles = [t["NEXUS_TOAST_TITLE"] for t in _no_real_alerts]
-    assert "NEXUS CRITICAL: Database integrity check failed" in titles
+    if sys.platform == "win32":
+        # The real desktop channel ran end to end, but against the test guard, not Windows.
+        assert "NEXUS CRITICAL: Database integrity check failed" in titles
+    else:  # elsewhere the channel refuses permanently, without trying
+        assert titles == []
+        with db.session() as s:
+            errors = {d.last_error for d in s.scalars(select(NotificationDelivery))}
+        assert errors == {"DeliveryError: desktop notifications need Windows"}
 
 
 # ---------------------------------------------------------------- worker
