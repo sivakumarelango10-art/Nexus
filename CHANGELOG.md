@@ -14,16 +14,22 @@ All notable changes to NEXUS AI. Dates are commit dates (UTC).
   `nexus findings --triage`, API `POST /api/findings/{id}/triage`.
 - Job lease heartbeat, per-job cancel for queued jobs, recovery of scans cut off by a stopped worker.
 - Backup restore drill: `nexus backup --verify-restore`.
+- Size-based rotation of redirected logs (`data/logs/*.log`) at the start of each daily cycle.
 - Dashboard: scan verdict, coverage, confidence and checks per category on the Repositories page;
   finding evidence; an incomplete scan never says "no findings" without saying it was incomplete.
 - Docs: `MASTER_SYSTEM_AUDIT.md`, `PRODUCTION_READINESS.md`, `IMPLEMENTATION_TRACKER.md`,
   `REPOSITORY_SCANNING.md`, this changelog.
+- Cooperative cancel for running scans: `nexus jobs --cancel ID`, `POST /api/jobs/{id}/cancel`.
+- Dashboard finding triage form (false positive / accepted risk, reason required).
 
 ### Changed
 - AI router: a 429 now pauses the whole provider by default (`NEXUS_AI_QUOTA_SCOPE=provider`)
   instead of failing over to the provider's next project/account. `group` is an explicit opt-in.
-- npm/pnpm installs use a 600 s fetch timeout with retries; install failures caused by the network
-  are recorded as `dependency-install-network` (environment) with the real error as evidence.
+- npm/pnpm installs use a 600 s fetch timeout with retries, set through `pnpm_config_*` /
+  `npm_config_*` environment variables so every pnpm generation (9–12) accepts them; install
+  failures caused by the network are recorded as `dependency-install-network` (environment) with
+  the real error as evidence.
+- pnpm/yarn/npm workspace members are installed by the root install, not one by one.
 
 ## 2026-12-06
 - `13e372b` fix(scanner): pnpm/yarn installs never ran; empty repos reported as failed

@@ -46,3 +46,28 @@ def configure_logging(log_dir: Path | None, level: int = logging.INFO) -> None:
 
     # httpx logs full URLs at INFO; keep it quiet.
     logging.getLogger("httpx").setLevel(logging.WARNING)
+
+
+def rotate_logs(log_dir: Path, max_bytes: int = 10_000_000, keep: int = 5) -> dict[str, list[str]]:
+    """Size-based rotation for logs written by shell redirection or `Popen` (scheduler.log,
+    dashboard.log, …), which no logging handler rotates. `x.log` → `x.log.1` … `x.log.<keep>`.
+    A file another process holds open cannot be renamed on Windows: it is skipped and retried
+    on the next cycle. Only `*.log` files directly in log_dir are touched."""
+    done: dict[str, list[str]] = {"rotated": [], "skipped": []}
+    if not log_dir.is_dir():
+        return done
+    for log in sorted(log_dir.glob("*.log")):
+        try:
+            if not log.is_file() or log.stat().st_size < max_bytes:
+                continue
+            oldest = log.with_name(f"{log.name}.{keep}")
+            oldest.unlink(missing_ok=True)
+            for i in range(keep - 1, 0, -1):
+                older = log.with_name(f"{log.name}.{i}")
+                if older.exists():
+                    older.replace(log.with_name(f"{log.name}.{i + 1}"))
+            log.replace(log.with_name(f"{log.name}.1"))
+            done["rotated"].append(log.name)
+        except OSError:
+            done["skipped"].append(log.name)
+    return done

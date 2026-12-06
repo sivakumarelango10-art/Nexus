@@ -54,8 +54,8 @@ from the system on this date; nothing is estimated. Where something was **not** 
 | A-7 | Medium | The 02:00 scheduled cycle has never fired since registration; no real overnight/reboot run has been observed | Open — first evidence expected 2026-12-07 02:00 |
 | A-8 | Medium | Worker lease was 1 h with no heartbeat: a scan longer than that could be claimed by a second worker; scans cut off by a closed worker stayed `running` forever | **Fixed**: lease heartbeat every lease/4 while a handler runs; interrupted scans are marked failed at worker start (never counted as results) |
 | A-9 | Low | No restore test existed for backups | **Fixed**: `nexus backup --verify-restore` (scratch copy, integrity, audit chain, row-count comparison); real drill passed on `nexus-20261206-142013.db` |
-| A-10 | Low | Shell-redirected logs (`scheduler.log`, `scan-all.log`, `rescan.log`) are not rotated; only `nexus.jsonl` uses a rotating handler | Open (small today: 38 KB total) |
-| A-11 | Info | Spec stages not implemented: multi-agent orchestration, long-term memory, autonomy modes 1–5 with per-repo policies, dashboard triage buttons, cancelling a *running* scan, several handover documents | Tracked in `IMPLEMENTATION_TRACKER.md` |
+| A-10 | Low | Shell-redirected logs (`scheduler.log`, `scan-all.log`, `rescan.log`) are not rotated; only `nexus.jsonl` uses a rotating handler | **Fixed**: size-based rotation (10 MB × 5) at the start of every daily cycle; open files are skipped and retried |
+| A-11 | Info | Spec stages not implemented: multi-agent orchestration, long-term memory, autonomy modes 1–5 with per-repo policies, several handover documents. (Dashboard triage and cancelling a running scan were built during this audit.) | Tracked in `IMPLEMENTATION_TRACKER.md` |
 
 ## 5. Repository fleet (43 accessible repositories)
 

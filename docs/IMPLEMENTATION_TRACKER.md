@@ -23,10 +23,11 @@ the "Next step" line whenever work lands. Status: ✅ done and verified · 🟡 
 | 1 | Never clean / never 100 when incomplete | ✅ | `capped_health`; stored scans reassessed (`nexus scan --reassess`) |
 | 1 | Verify `13e372b`, rescan the 10 named repositories | ✅ / 🟡 | see §Rescan |
 | 1 | Scheduling: leases, heartbeats, checkpoints, retries, interrupted recovery | ✅ | `orchestrator/queue.py`, `worker._with_heartbeat`, `recover_interrupted_scans` |
-| 1 | Cancel a **running** scan mid-step | ⬜ | needs a cooperative cancel flag checked between sandbox steps |
+| 1 | Cancel a **running** scan | ✅ | `nexus jobs --cancel ID`, `POST /api/jobs/{id}/cancel`; stops between sandbox steps, stored as `cancelled` (`test_scan_coverage.py`) |
+| 1 | Package-manager compatibility (pnpm 9–12, npm, workspaces) | ✅ | config env vars instead of version-specific flags; workspace members installed by the root |
 | 1 | Shared, integrity-checked dependency cache for slow networks | ⬜ | must not let one repository's container write into another's cache |
 | 2 | Security findings with evidence | ✅ | `secrets_scan.classify`, `ScanFinding.evidence` |
-| 2 | False-positive / accepted-risk management | ✅ CLI/API · ⬜ dashboard buttons | `intelligence/triage.py`; dashboard needs a `/control/findings` route like `/control/notifications` |
+| 2 | False-positive / accepted-risk management | ✅ | `intelligence/triage.py`; CLI, API, dashboard form via `/control/findings` (e2e: triage round-trip, cross-origin refused) |
 | 3 | AI routing/failover without quota evasion | ✅ | `ai/router.py` (`NEXUS_AI_QUOTA_SCOPE`), `tests/unit/test_ai_router.py` |
 | 3 | Owner decision on the 15 declared quota groups | 🔒 | confirm whether any are genuinely separate entitlements; otherwise leave `provider` scope |
 | 4 | Multi-agent orchestration | ⬜ | single worker today; design needed (planner/scanner/repairer roles over the job queue) |
@@ -38,13 +39,14 @@ the "Next step" line whenever work lands. Status: ✅ done and verified · 🟡 
 | 10 | Long-term memory | ⬜ | Ollama `nomic-embed-text` available; nothing built |
 | 11 | Notifications | 🟡 | dashboard + desktop live; 🔒 email/Telegram need owner credentials and one real send |
 | 12 | Security hardening | ✅ | `SECURITY_MODEL.md`; CSRF/DNS-rebinding closed (`150f1cd`) |
-| 13 | Reliability: log rotation | 🟡 | `nexus.jsonl` rotates; shell-redirected logs do not |
+| 13 | Reliability: log rotation | ✅ | `nexus.jsonl` RotatingFileHandler; `rotate_logs` (10 MB × 5) for redirected logs at each cycle start |
 | 13 | Reliability: backup + restore test | ✅ | `nexus backup --verify-restore`; real drill passed |
 | 14 | Hybrid operation | 🟡 | `docs/HYBRID_DEPLOYMENT.md` (design); not exercised |
 | 15 | QA workflows A–I | 🟡 | unit + e2e suites; no scripted A–I walkthrough yet |
 | 16 | Autonomy modes 1–5, per-repository policies | ⬜ | today: allowlist + fixture + auto-merge flags |
 | 17 | Docs: README, ARCHITECTURE, OPERATIONS, SECURITY_MODEL, DECISION_LOG, AI_PROVIDER_STRATEGY, REPOSITORY_SCANNING, CHANGELOG | ✅ | `docs/`, `CHANGELOG.md` |
-| 17 | Docs: INSTALLATION, CONFIGURATION, AUTONOMOUS_REPAIR, RECOVERY, BACKUP_RESTORE, TROUBLESHOOTING, USER_GUIDE | ⬜ | content partly in OPERATIONS.md; split out |
+| 17 | Docs: INSTALLATION, CONFIGURATION, RECOVERY, BACKUP_RESTORE, TROUBLESHOOTING | 🟡 | content exists in OPERATIONS.md §1–2, §3a–3c, §6 (restore drill added); not yet split into separate files |
+| 17 | Docs: AUTONOMOUS_REPAIR, USER_GUIDE | ⬜ | repair flow is described in ARCHITECTURE/SECURITY_MODEL only |
 | 18 | Unattended proof: first 02:00 run, reboot | 🔒 | wait for 2026-12-07 02:00; do not claim before it happens |
 
 ## Rescan (Stage 1)

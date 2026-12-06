@@ -224,6 +224,13 @@ designed.
   Manager. They do contain your repository names and scan findings, so keep them private.
 
 ### Check a backup without touching live data
+Quickest: the restore drill. It copies the newest backup to a scratch file, runs the integrity
+check and the audit-chain verification there, and compares table sizes with the live database
+(a live table smaller than the backup means data was lost since). Neither file is modified.
+```powershell
+uv run nexus backup --verify-restore
+```
+Manual equivalent, for an older backup:
 ```powershell
 $tmp = Join-Path $env:TEMP "nexus-restore-check"
 New-Item -ItemType Directory -Force "$tmp\database" | Out-Null
@@ -320,7 +327,11 @@ npx playwright test --project=perf                           # needs a GPU
 ## 6. Troubleshooting
 | Symptom | Cause / fix |
 |---|---|
-| Scan `partial`, coverage < 1 | A step hit its limit (often a slow dependency install). Raise `NEXUS_SANDBOX_TIMEOUT_S` or accept it; partial scans never close findings. |
+| Scan `partial`, coverage < 1 | A check was skipped or timed out (often a dependency install). The Repositories page shows which category and why; partial scans are capped and never close findings. See `docs/REPOSITORY_SCANNING.md`. |
+| Finding `dependency-install-network` | The package registry was too slow or unreachable from this PC. Environment, not a code defect: rescan later. |
+| A finding is a false positive | Repositories → select the repo → **Dismiss…** (reason required), or `uv run nexus findings REPO --triage ID --as false_positive --reason "..."`. Reopen with `--as open`. |
+| Stop one scan | `uv run nexus jobs --cancel ID`: a queued job is cancelled at once; a running scan stops before its next step. |
+| Gemini/Groq paused after a 429 | Expected: a rate limit pauses that whole provider for `Retry-After` and work moves to another provider or Ollama (`NEXUS_AI_QUOTA_SCOPE`, `docs/AI_PROVIDER_STRATEGY.md`). |
 | Repair job `blocked` | Risk tier high or critical, or the repo is outside write scope. Review it yourself. |
 | PR stays `pr_opened` | Checks are pending or failing; `merge-pending` re-evaluates. Failing checks are never overridden. |
 | No desktop toast | `NEXUS_NOTIFY_DESKTOP=true`? Severity below `NEXUS_NOTIFY_DESKTOP_MIN`? Focus/Do not disturb hides banners (check Win+N). Settings → System → Notifications → "Windows PowerShell" must be allowed. The alert's delivery row shows the error. |

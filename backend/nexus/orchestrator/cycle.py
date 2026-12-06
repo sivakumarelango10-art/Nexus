@@ -468,6 +468,12 @@ async def run_cycle(settings: Settings, db: Database, *, trigger: str = "manual"
                 Category.BACKUP_FAILED, Severity.ERROR, "Database backup failed",
                 f"{exc.__class__.__name__}: {exc}. The cycle continued without a new backup.",
                 source="backup", dedupe_key="backup-failed"))
+        try:
+            from nexus.logging_setup import rotate_logs
+
+            summary["logs"] = rotate_logs(settings.log_dir)
+        except Exception as exc:  # noqa: BLE001 - housekeeping never blocks the cycle
+            summary["logs"] = {"error": exc.__class__.__name__}
         summary["planned"] = len(worker_mod.plan_daily_cycle(settings, db))
         stats = await worker_mod.run_worker(settings, db, max_jobs=max_jobs)
         summary["jobs"] = stats

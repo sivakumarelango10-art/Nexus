@@ -31,7 +31,7 @@ Conditions that must hold before relying on the system unattended:
 |---|---|---|---|
 | A. Security | Untrusted code only in hardened Docker; tokens never logged; write policy fail-closed; control endpoints need a token | **Pass** | `tests/unit/test_phase2_scanning.py` (sandbox flags), `test_policy.py`, `test_redaction.py`, `test_recovery_actions.py`, `test_finding_triage.py` (401 without token) |
 | B. Scan truthfulness | Never "clean" or 100 on an incomplete scan; explicit coverage, confidence and per-category state | **Pass** | `test_scan_coverage.py` (16 tests); live: zyrocore `clean/high`, qraftly `partial/low`, no partial scan scores 100 after reassessment |
-| C. Findings quality | Evidence per finding; false-positive and accepted-risk triage that persists and is audited | **Pass (CLI/API)**, dashboard buttons missing | `test_finding_triage.py`; `nexus findings REPO --triage ID --as false_positive --reason …` |
+| C. Findings quality | Evidence per finding; false-positive and accepted-risk triage that persists and is audited | **Pass** | `test_finding_triage.py`; `nexus findings REPO --triage ID --as false_positive --reason …` |
 | D. AI provider policy | No key/project/account rotation on rate limits; private code stays local | **Pass** | `test_ai_router.py::test_429_never_rotates_to_another_project_or_account_by_default`, `test_private_request_stays_local` |
 | E. Reliability and recovery | Leases + heartbeat, retries with backoff, interrupted runs never succeed, missed-cycle recovery, consistent backups, restore drill | **Pass** | `test_orchestrator.py`, `test_scan_coverage.py` (heartbeat, interrupted scans), `test_recovery_actions.py`, `test_backup.py`; real restore drill OK (177 audit entries) |
 | F. Notifications | Dedupe, escalation, retry, never crash the worker; each channel proven | **Partial** | dashboard + desktop live-verified; email/Telegram code-tested with fakes only |
@@ -42,6 +42,5 @@ Conditions that must hold before relying on the system unattended:
 
 - Dependency installs depend on network speed. On this host (~220 KB/s) large Node installs can
   still time out; those scans are reported partial with an environment note, never as clean.
-- A running scan cannot be cancelled mid-step. Queued jobs can be cancelled; the emergency stop
-  halts the worker before its next job.
-- Shell-redirected logs are not rotated (small today).
+- Cancelling a running scan takes effect at the next step boundary; a step that is already
+  running (e.g. a 20-minute install) finishes first.

@@ -139,3 +139,20 @@ def test_restore_drill_detects_a_tampered_audit_chain(tmp_path: Path) -> None:
     with pytest.raises(BackupError, match="restore drill failed"):
         verify_restore(settings, db, made.path)
     db.dispose()
+
+
+def test_rotate_logs_keeps_a_bounded_history(tmp_path: Path) -> None:
+    from nexus.logging_setup import rotate_logs
+
+    big, small = tmp_path / "scheduler.log", tmp_path / "api.log"
+    other = tmp_path / "nexus.jsonl"  # handled by its own RotatingFileHandler
+    for generation in range(4):
+        big.write_text(f"gen{generation}" * 10, encoding="utf-8")
+        small.write_text("x", encoding="utf-8")
+        other.write_text("y" * 100, encoding="utf-8")
+        assert rotate_logs(tmp_path, max_bytes=20, keep=2)["rotated"] == ["scheduler.log"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "api.log", "nexus.jsonl", "scheduler.log.1", "scheduler.log.2"]
+    assert (tmp_path / "scheduler.log.1").read_text(encoding="utf-8").startswith("gen3")
+    assert (tmp_path / "scheduler.log.2").read_text(encoding="utf-8").startswith("gen2")
+    assert rotate_logs(tmp_path / "missing") == {"rotated": [], "skipped": []}

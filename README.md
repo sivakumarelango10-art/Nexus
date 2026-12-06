@@ -71,7 +71,12 @@ npm run e2e:perf                                                     # frame-tim
 
 | Doc | Purpose |
 |---|---|
-| [OPERATIONS](docs/OPERATIONS.md) | Setup, keys, scheduler, dashboard, avatar, troubleshooting |
+| [OPERATIONS](docs/OPERATIONS.md) | Setup, keys, scheduler, dashboard, backups and restore, troubleshooting |
+| [REPOSITORY_SCANNING](docs/REPOSITORY_SCANNING.md) | Scan results, coverage, health cap, evidence, false-positive triage |
+| [MASTER_SYSTEM_AUDIT](docs/MASTER_SYSTEM_AUDIT.md) | 2026-12-06 audit findings and fixes |
+| [PRODUCTION_READINESS](docs/PRODUCTION_READINESS.md) | Release decision and gates |
+| [IMPLEMENTATION_TRACKER](docs/IMPLEMENTATION_TRACKER.md) | Resumable status of the master specification |
+| [CHANGELOG](CHANGELOG.md) | Notable changes |
 | [PROJECT_SPECIFICATION](docs/PROJECT_SPECIFICATION.md) | Scope, configuration, KPIs |
 | [ARCHITECTURE](docs/ARCHITECTURE.md) | Modules, diagrams, job lifecycle |
 | [SECURITY_MODEL](docs/SECURITY_MODEL.md) | Threats, permission matrix, sandbox, write path |
