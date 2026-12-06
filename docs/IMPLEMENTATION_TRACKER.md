@@ -56,7 +56,8 @@ the "Next step" line whenever work lands. Status: ✅ done and verified · 🟡 
 | 17 | Docs: README, ARCHITECTURE, OPERATIONS, SECURITY_MODEL, DECISION_LOG, AI_PROVIDER_STRATEGY, REPOSITORY_SCANNING, CHANGELOG | ✅ | `docs/`, `CHANGELOG.md` |
 | 17 | Docs: INSTALLATION, CONFIGURATION, RECOVERY, BACKUP_RESTORE, TROUBLESHOOTING | 🟡 | content exists in OPERATIONS.md §1–2, §3a–3c, §6 (restore drill added); not yet split into separate files |
 | 17 | Docs: AUTONOMOUS_REPAIR, USER_GUIDE | ✅ | `docs/AUTONOMOUS_REPAIR.md`, `docs/USER_GUIDE.md` (written from the code and dashboard pages) |
-| 18 | Unattended proof: first 02:00 run, reboot | 🔒 | wait for 2026-12-07 02:00; do not claim before it happens |
+| 18 | Unattended proof: first 02:00 run, reboot | 🔒 | 2026-12-07 02:00: **did not run.** The laptop was on battery (40 %, `PowerOnline=False`) and the task has `DisallowStartIfOnBatteries=true` (OPERATIONS §3a); at 02:02 `LastRunTime` was still never (result 267011) and the next run became 2026-12-08 02:00. The 34 queued scans are still waiting. Needs: the PC plugged in at 02:00, or the owner choosing to allow battery runs. No reboot test yet |
+| 9 | Displayed data is real | ✅ | 2026-12-07: the API on the live database matches direct database counts (43 repositories, fleet 43, 16 active memories, 7 agent goals, 0 pending approvals, 2 repair jobs, 0 unread notifications, audit chain OK); the dashboard source has no mock/sample data and fetches every panel with `cache: "no-store"`. The e2e suite uses seeded data on its own server by design |
 
 ## Rescan (Stage 1)
 
