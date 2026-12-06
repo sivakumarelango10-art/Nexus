@@ -5,7 +5,17 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import JSON, BigInteger, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 from sqlalchemy.types import TypeDecorator
 
@@ -411,3 +421,95 @@ class SystemState(Base):
     key: Mapped[str] = mapped_column(String(64), primary_key=True)
     value: Mapped[str] = mapped_column(Text)
     updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow)
+
+
+# ---------------------------------------------------------------------- multi-agent (Stage 4)
+class AgentGoal(Base):
+    """One piece of work the manager plans and the agents carry out (e.g. review a repository,
+    repair a finding). `active_key` is set while the goal runs, so the same work cannot be
+    started twice; it is cleared when the goal finishes (SQLite allows many NULLs)."""
+
+    __tablename__ = "agent_goals"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    kind: Mapped[str] = mapped_column(String(32), index=True)
+    target: Mapped[str | None] = mapped_column(String(255), index=True)
+    params: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    # planned|running|succeeded|failed|cancelled
+    status: Mapped[str] = mapped_column(String(16), default="planned", index=True)
+    active_key: Mapped[str | None] = mapped_column(String(255), unique=True, nullable=True)
+    requested_by: Mapped[str] = mapped_column(String(64), default="system")
+    ai_calls_budget: Mapped[int] = mapped_column(Integer, default=8)
+    ai_calls_used: Mapped[int] = mapped_column(Integer, default=0)
+    deadline_at: Mapped[datetime | None]
+    cancel_requested: Mapped[bool] = mapped_column(Boolean, default=False)
+    summary: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow, index=True)
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow)
+    started_at: Mapped[datetime | None]
+    finished_at: Mapped[datetime | None]
+
+
+class AgentTask(Base):
+    """One step of a goal, owned by one agent role. Leased like a job: a crashed owner's task is
+    re-run from its checkpoint after the lease expires."""
+
+    __tablename__ = "agent_tasks"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    goal_id: Mapped[int] = mapped_column(ForeignKey("agent_goals.id", ondelete="CASCADE"),
+                                         index=True)
+    role: Mapped[str] = mapped_column(String(24), index=True)
+    step: Mapped[str] = mapped_column(String(48))
+    # waiting|ready|running|succeeded|failed|cancelled|skipped
+    status: Mapped[str] = mapped_column(String(16), default="waiting", index=True)
+    depends_on: Mapped[list[Any]] = mapped_column(default=list)
+    run_when: Mapped[str] = mapped_column(String(8), default="success")  # success|always
+    priority: Mapped[int] = mapped_column(Integer, default=100)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=2)
+    timeout_s: Mapped[int] = mapped_column(Integer, default=900)
+    run_after: Mapped[datetime] = mapped_column(default=utcnow)
+    resources: Mapped[list[Any]] = mapped_column(default=list)
+    lease_owner: Mapped[str | None] = mapped_column(String(64))
+    lease_expires_at: Mapped[datetime | None]
+    input: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    output: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    checkpoint: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow)
+    started_at: Mapped[datetime | None]
+    finished_at: Mapped[datetime | None]
+
+
+class AgentMessage(Base):
+    """A typed message between agents of one goal (see `nexus.agents.messages`). The unique
+    (goal, dedupe_key) pair makes delivery idempotent: a retried task cannot send twice."""
+
+    __tablename__ = "agent_messages"
+    __table_args__ = (UniqueConstraint("goal_id", "dedupe_key", name="uq_agent_message_key"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    goal_id: Mapped[int] = mapped_column(ForeignKey("agent_goals.id", ondelete="CASCADE"),
+                                         index=True)
+    sender_task_id: Mapped[int | None] = mapped_column(Integer)
+    sender_role: Mapped[str] = mapped_column(String(24))
+    recipient: Mapped[str] = mapped_column(String(24), default="*")
+    type: Mapped[str] = mapped_column(String(32), index=True)
+    payload: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    dedupe_key: Mapped[str] = mapped_column(String(160))
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+
+class AgentLock(Base):
+    """Exclusive ownership of a shared resource (e.g. `clone:owner/repo`, the managed clone that
+    scans and repairs both use). Expires with the owning task's lease."""
+
+    __tablename__ = "agent_locks"
+
+    resource: Mapped[str] = mapped_column(String(255), primary_key=True)
+    task_id: Mapped[int] = mapped_column(Integer)
+    owner: Mapped[str] = mapped_column(String(64))
+    expires_at: Mapped[datetime]

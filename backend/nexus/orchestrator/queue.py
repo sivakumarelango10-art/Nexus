@@ -10,7 +10,7 @@ from typing import Any
 
 from sqlalchemy import or_, select, update
 
-from nexus.db.models import Job
+from nexus.db.models import AgentLock, Job
 from nexus.db.session import Database
 
 ACTIVE = ("queued", "running")
@@ -69,7 +69,12 @@ class JobQueue:
                 Job.status == "queued", Job.run_after <= now,
                 or_(Job.target.is_(None), Job.target.not_in(busy))).order_by(
                 Job.priority, Job.id).limit(5)).all()
+            # a repository clone an agent task holds is not used by a job at the same time
+            locked = {r[6:].lower() for r in s.scalars(select(AgentLock.resource).where(
+                AgentLock.resource.like("clone:%"), AgentLock.expires_at >= now))}
             for job in candidates:
+                if job.target and job.target.lower() in locked:
+                    continue
                 # optimistic compare-and-set: only one worker can flip queued -> running
                 result = s.execute(update(Job).where(Job.id == job.id, Job.status == "queued")
                                    .values(status="running", lease_owner=owner,

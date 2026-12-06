@@ -62,6 +62,7 @@ class Settings:
     cloud_ai_allowed_repos: tuple[str, ...] = ()
     # --- scheduler (Phase 9) ---
     daily_scan_limit: int = 5
+    agent_concurrency: int = 3
     auto_create_projects: bool = True
     min_idea_score: float = 3.0
     backup_keep: int = 14
@@ -141,6 +142,7 @@ class Settings:
             max_prs_per_day=int(merged.get("NEXUS_MAX_PRS_PER_DAY") or 3),
             cloud_ai_allowed_repos=_csv(merged.get("NEXUS_CLOUD_AI_ALLOWED_REPOS")),
             daily_scan_limit=int(merged.get("NEXUS_DAILY_SCAN_LIMIT") or 5),
+            agent_concurrency=max(1, int(merged.get("NEXUS_AGENT_CONCURRENCY") or 3)),
             auto_create_projects=_bool(merged.get("NEXUS_AUTO_CREATE_PROJECTS"), True),
             min_idea_score=float(merged.get("NEXUS_MIN_IDEA_SCORE") or 3.0),
             backup_keep=int(merged.get("NEXUS_BACKUP_KEEP") or 14),
