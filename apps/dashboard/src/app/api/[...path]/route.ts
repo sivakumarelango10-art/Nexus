@@ -1,3 +1,4 @@
+import { checkLocalHost, extraAllowedHosts } from "@/lib/request-guard";
 import { backendUrl } from "@/lib/server-config";
 
 export const dynamic = "force-dynamic";
@@ -7,6 +8,8 @@ const ALLOWED = /^(health|state|events|repositories(\/[\w.-]+\/[\w.-]+(\/(scans|
 /** Same-origin, read-only proxy to the local NEXUS API (streams SSE). Writes go through
  *  /control/* only. */
 export async function GET(request: Request, ctx: { params: Promise<{ path: string[] }> }) {
+  const guard = checkLocalHost(request.headers, extraAllowedHosts());
+  if (!guard.ok) return Response.json({ error: guard.reason }, { status: guard.status });
   const { path } = await ctx.params;
   const joined = path.join("/");
   if (!ALLOWED.test(joined)) return Response.json({ error: "not found" }, { status: 404 });

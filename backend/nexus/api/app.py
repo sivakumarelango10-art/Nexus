@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import os
 from collections import Counter
@@ -304,8 +305,21 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
                 s.scalars(select(DiscoveryRun).order_by(DiscoveryRun.id.desc()).limit(limit))
             )
 
+    def require_token(token: str | None) -> None:
+        """Every state-changing endpoint needs X-Nexus-Token. Fails closed: without a configured
+        NEXUS_API_TOKEN these endpoints are disabled, because a custom header is also what stops
+        other websites in the user's browser from calling them (no CORS preflight otherwise)."""
+        expected = settings.api_token
+        if not expected:
+            raise HTTPException(503, "control endpoints are disabled: set NEXUS_API_TOKEN")
+        if not token or not hmac.compare_digest(token.encode(), expected.encode()):
+            raise HTTPException(401, "missing or invalid X-Nexus-Token")
+
     @app.post("/api/discovery/runs")
-    async def trigger_discovery(enrich: bool = True) -> dict[str, Any]:
+    async def trigger_discovery(enrich: bool = True,
+                                x_nexus_token: str | None = Header(default=None)
+                                ) -> dict[str, Any]:
+        require_token(x_nexus_token)
         if discovery_lock.locked():
             raise HTTPException(409, "a discovery run is already in progress")
         async with discovery_lock, client_factory(settings) as client:
@@ -314,10 +328,6 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
                 rate_reserve=settings.rate_limit_reserve,
             )
         return result.to_dict()
-
-    def require_token(token: str | None) -> None:
-        if settings.api_token and token != settings.api_token:
-            raise HTTPException(401, "missing or invalid X-Nexus-Token")
 
     @app.get("/api/state")
     def state() -> dict[str, Any]:

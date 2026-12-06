@@ -270,12 +270,12 @@ async def _ops(settings: Settings, db: Database, args: argparse.Namespace) -> in
         print(json.dumps(result.to_dict()))
         return 0
     if args.command == "cycle":
-        from nexus.db.backup import BackupError, backup_database
+        from nexus.db.backup import backup_database
 
         try:  # a failed backup is reported but never blocks the day's work
             print("backup:", json.dumps(backup_database(settings, db).to_dict()))
-        except (BackupError, OSError, ValueError) as exc:
-            print(f"backup failed: {exc}", file=sys.stderr)
+        except Exception as exc:  # noqa: BLE001 - any backup failure must not stop the cycle
+            print(f"backup failed: {exc.__class__.__name__}: {exc}", file=sys.stderr)
         ids = plan_daily_cycle(settings, db)
         print(f"planned {len(ids)} jobs")
     stats = await run_worker(settings, db, max_jobs=getattr(args, "max_jobs", None))

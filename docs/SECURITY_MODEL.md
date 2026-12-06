@@ -108,3 +108,8 @@ Those changes always require human review regardless of risk tier.
   its next job. Queued jobs can be cancelled.
 - **Dashboard control.** `/control/*` is a server route, and `NEXUS_API_TOKEN` never reaches the
   browser. The browser API proxy is read-only and allow-listed.
+- **Local web attack surface (audit 2026-12-06).** Every state-changing API endpoint (stop,
+  resume, discovery) needs the token, compared in constant time. With no token configured they
+  fail closed (503); a custom header is also what forces a CORS preflight. The dashboard refuses
+  cross-site `/control/*` requests and any non-loopback `Host`, which prevents a malicious website
+  or DNS rebinding from using the dashboard to act with the token.

@@ -166,11 +166,13 @@ async def test_list_only_mode(db, fake_portfolio) -> None:  # type: ignore[no-un
 
 def test_api_endpoints(db, fake_portfolio, tmp_path) -> None:  # type: ignore[no-untyped-def]
     fake = fake_portfolio()
-    settings = Settings.load(env={"NEXUS_DATA_DIR": str(tmp_path)}, root=tmp_path)
+    settings = Settings.load(env={"NEXUS_DATA_DIR": str(tmp_path), "NEXUS_API_TOKEN": "t0k"},
+                             root=tmp_path)
     app = create_app(settings, db, client_factory=lambda _s: fake.client())
     with TestClient(app) as http:
         assert http.get("/api/health").json()["status"] == "ok"
-        run = http.post("/api/discovery/runs").json()
+        assert http.post("/api/discovery/runs").status_code == 401  # state-changing: token only
+        run = http.post("/api/discovery/runs", headers={"X-Nexus-Token": "t0k"}).json()
         assert run["status"] == "succeeded" and run["repos_seen"] == 6
 
         repos = http.get("/api/repositories").json()
@@ -278,6 +280,9 @@ def test_state_and_control_endpoints(db, tmp_path) -> None:  # type: ignore[no-u
         state = http.get("/api/state").json()
         assert state["agent"]["state"] == "scanning" and state["queue"] == {"running": 1}
         assert http.post("/api/control/stop").status_code == 401
+        assert http.post("/api/control/stop", headers={"X-Nexus-Token": "t0"}).status_code == 401
+        assert http.post("/api/control/stop", headers={"X-Nexus-Token": "t0kX"}).status_code == 401
+        assert not settings.stop_file.exists()
         assert http.post("/api/control/stop", headers={"X-Nexus-Token": "t0k"}).json()["stop"]
         assert settings.stop_file.exists()
         assert http.get("/api/state").json()["agent"]["state"] == "stopped"
@@ -286,3 +291,13 @@ def test_state_and_control_endpoints(db, tmp_path) -> None:  # type: ignore[no-u
         assert http.get("/api/jobs").json()[0]["kind"] == "scan"
         assert http.get("/api/repairs").json() == [] and http.get("/api/ideas").json() == []
         assert http.get("/api/audit/verify").json()["ok"] is True
+
+
+def test_control_endpoints_fail_closed_without_a_configured_token(db, tmp_path) -> None:  # type: ignore[no-untyped-def]
+    settings = Settings.load(env={"NEXUS_DATA_DIR": str(tmp_path), "NEXUS_API_TOKEN": ""},
+                             root=tmp_path)
+    with TestClient(create_app(settings, db)) as http:
+        for path in ("/api/control/stop", "/api/control/resume", "/api/discovery/runs"):
+            assert http.post(path, headers={"X-Nexus-Token": "anything"}).status_code == 503
+        assert not settings.stop_file.exists()
+        assert http.get("/api/state").status_code == 200  # read-only views stay available

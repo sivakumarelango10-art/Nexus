@@ -39,7 +39,7 @@ export default defineConfig({
     {
       command: `npx next start --port ${WEB_PORT}`,
       url: `http://127.0.0.1:${WEB_PORT}`,
-      env: { NEXUS_API_URL: `http://127.0.0.1:${API_PORT}`, NEXUS_API_TOKEN: "" },
+      env: { NEXUS_API_URL: `http://127.0.0.1:${API_PORT}`, NEXUS_API_TOKEN: "nexus-e2e-token" },
       reuseExistingServer: false,
       timeout: 120_000,
     },

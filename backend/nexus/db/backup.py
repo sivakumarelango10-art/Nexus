@@ -60,9 +60,13 @@ def backup_database(settings: Settings, db: Database, keep: int | None = None,
     try:
         src.backup(dst)
         result = dst.execute("PRAGMA integrity_check").fetchone()
-    finally:
+    except BaseException:
         dst.close()
         src.close()
+        target.unlink(missing_ok=True)  # never leave a partial copy that looks like a backup
+        raise
+    dst.close()
+    src.close()
     if not result or result[0] != "ok":
         target.unlink(missing_ok=True)
         raise BackupError(f"backup failed the integrity check: {result}")

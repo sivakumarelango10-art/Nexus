@@ -52,3 +52,53 @@ def test_rotation_keeps_newest_and_ignores_foreign_files(tmp_path: Path) -> None
     with pytest.raises(BackupError):
         backup_database(settings, db, keep=0)
     db.dispose()
+
+
+def test_failed_copy_leaves_no_partial_backup(tmp_path: Path,
+                                              monkeypatch: pytest.MonkeyPatch) -> None:
+    db, settings = make_db(tmp_path)
+
+    class Boom(sqlite3.Connection):
+        def backup(self, *args: object, **kwargs: object) -> None:  # type: ignore[override]
+            raise sqlite3.OperationalError("disk I/O error")
+
+    real_connect = sqlite3.connect
+    monkeypatch.setattr("nexus.db.backup.sqlite3.connect",
+                        lambda path, **kw: real_connect(path, factory=Boom, **kw))
+    with pytest.raises(sqlite3.OperationalError):
+        backup_database(settings, db)
+    assert list(backup_dir(settings).glob("nexus-*.db")) == []
+    db.dispose()
+
+
+async def _run_cycle(settings: Settings, db: Database) -> int:
+    import argparse
+
+    from nexus import cli
+
+    return await cli._ops(settings, db, argparse.Namespace(command="cycle", max_jobs=None))  # noqa: SLF001
+
+
+def test_cycle_continues_when_backup_raises_a_database_error(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    from sqlalchemy.exc import OperationalError
+
+    db, settings = make_db(tmp_path)
+    ran: list[str] = []
+
+    def broken_backup(*_a: object, **_k: object) -> None:
+        raise OperationalError("INSERT", {}, Exception("database is locked"))
+
+    async def fake_worker(*_a: object, **_k: object) -> dict[str, int]:
+        ran.append("worker")
+        return {"succeeded": 0, "failed": 0, "retried": 0, "stopped": 0}
+
+    monkeypatch.setattr("nexus.db.backup.backup_database", broken_backup)
+    monkeypatch.setattr("nexus.orchestrator.worker.plan_daily_cycle",
+                        lambda *_a: ran.append("plan") or [])
+    monkeypatch.setattr("nexus.orchestrator.worker.run_worker", fake_worker)
+    assert asyncio.run(_run_cycle(settings, db)) == 0
+    assert ran == ["plan", "worker"]
+    db.dispose()

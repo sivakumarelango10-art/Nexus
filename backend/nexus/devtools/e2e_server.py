@@ -37,6 +37,10 @@ REPOS = [
 ]
 
 
+# Test-only token shared with playwright.config.ts; never a real credential.
+E2E_TOKEN = "nexus-e2e-token"  # noqa: S105
+
+
 def seed(settings: Settings, db: Database) -> None:
     now = datetime.now(UTC)
     with db.session() as s:
@@ -93,7 +97,8 @@ def main() -> None:
     args = parser.parse_args()
     data_dir = Path(args.data_dir or tempfile.mkdtemp(prefix="nexus-e2e-"))
     settings = Settings.load(env={"NEXUS_DATA_DIR": str(data_dir), "NEXUS_GITHUB_OWNER": OWNER,
-                                  "OLLAMA_BASE_URL": "http://127.0.0.1:9"},
+                                  "OLLAMA_BASE_URL": "http://127.0.0.1:9",
+                                  "NEXUS_API_TOKEN": E2E_TOKEN},
                              root=data_dir)
     db = Database(settings.database_url)
     db.create_all()
