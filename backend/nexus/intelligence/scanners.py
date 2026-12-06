@@ -37,8 +37,12 @@ class ScanStep:
     analysis: bool = True  # counts towards scan coverage (installs do not)
 
 
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
+
+
 def _msg(text: str, limit: int = 300) -> str:
-    return redact(" ".join(text.split()))[:limit]
+    """One line of tool output for a finding: colour codes removed, redacted, bounded."""
+    return redact(" ".join(_ANSI.sub("", text).split()))[:limit]
 
 
 def _rel(path: str) -> str:

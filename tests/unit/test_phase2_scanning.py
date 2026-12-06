@@ -454,3 +454,23 @@ def test_workspace_setup_steps_run_before_any_check(tmp_path: Path) -> None:
     names = [st.name for st in plan_steps([], build_profile(tmp_path).node, deep=False)]
     assert names.index("node-install:.") < names.index("prisma-generate:packages/database")
     assert names.index("prisma-generate:packages/database") < names.index("tsc:apps/worker")
+
+
+def test_tool_output_colour_codes_never_reach_findings() -> None:
+    from nexus.intelligence.scanners import _msg
+
+    esc = chr(27)
+    raw = f"{esc}[90m {esc}[2m❯{esc}[22m Object.<anonymous> src/db.ts:3{esc}[39m"
+    assert _msg(raw) == "❯ Object.<anonymous> src/db.ts:3"
+
+
+def test_cli_output_never_crashes_on_characters_the_console_lacks() -> None:
+    import io
+
+    from nexus.cli import safe_output
+
+    piped = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+    safe_output(piped)
+    piped.write("finding: ❯ Object.<anonymous>\n")  # cp1252 has no ❯
+    piped.flush()
+    assert piped.buffer.getvalue().decode("utf-8").startswith("finding: ❯")  # type: ignore[attr-defined]
