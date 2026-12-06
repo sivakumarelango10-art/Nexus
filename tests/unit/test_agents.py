@@ -417,6 +417,28 @@ async def test_no_verified_patch_gives_up_without_writing(
         assert s.scalars(select(RepairJob.status)).one() == "failed"
 
 
+async def test_failed_fixes_are_remembered_and_briefed_to_the_next_developer(
+        tmp_path: Path, db: Database, monkeypatch: pytest.MonkeyPatch) -> None:
+    from nexus.memory import service as memory
+
+    goal, remote, _, settings = await run_repair(tmp_path, db, monkeypatch, [BAD])
+    assert goal_row(db, goal).summary["result"] == "no_verified_patch"
+    kinds = sorted(r["kind"] for r in memory.list_entries(db, repository=FIXTURE))
+    assert "failed_fix" in kinds and "execution" in kinds and "policy" in kinds
+    router = FakeRouter([GOOD, APPROVE])
+    async with writer_for(remote, settings, db) as w, reader_for(remote) as r:
+        second, created = workflows.start_goal(settings, db, "repair", FIXTURE,
+                                               requested_by="test")
+        assert created and second != goal
+        await workflows.build_runtime(settings, db, FakeServices(router, w, r), retry_base_s=0,
+                                      poll_s=0.02, heartbeat_s=0.05).run()
+    patch_prompts = [q.prompt for q in router.requests if q.task == "repair_patch"]
+    assert patch_prompts and "Earlier fixes for this finding that failed" in patch_prompts[0]
+    assert "could not be applied" in patch_prompts[0]
+    assert goal_row(db, second).summary["result"] == "merged"
+    assert memory.list_entries(db, repository=FIXTURE, kind="fix")
+
+
 async def test_reviewer_blocks_a_fix_that_silences_a_warning(
         tmp_path: Path, db: Database, monkeypatch: pytest.MonkeyPatch) -> None:
     silenced = {"explanation": "fixed", "edits": [{

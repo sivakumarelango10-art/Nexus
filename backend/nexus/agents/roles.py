@@ -7,7 +7,6 @@ autonomy policy and the policy-checked GitHub writer.
 from __future__ import annotations
 
 import asyncio
-import importlib
 import json
 import re
 import shutil
@@ -216,10 +215,11 @@ class Research:
             "last_scanned": repo.last_scanned_at.isoformat() if repo.last_scanned_at else None,
             "last_commit": repo.last_commit_at.isoformat() if repo.last_commit_at else None}
         findings = _finding_refs(ctx, scan.id) if scan else []
-        fingerprint = None
+        fingerprint, topic = None, " ".join(f"{f.rule} {f.path or ''}" for f in findings[:8])
         if ctx.task.step == "repair_brief":
-            started, rctx = _repair(ctx)
+            _, rctx = _repair(ctx)
             fingerprint = rctx.fingerprint
+            topic = f"{rctx.finding.tool} {rctx.finding.rule} {rctx.finding.message}"
         with ctx.db.session() as s:
             q = select(RepairJob, ScanFinding).outerjoin(
                 ScanFinding, ScanFinding.id == RepairJob.finding_id).where(
@@ -236,18 +236,17 @@ class Research:
         if fingerprint and failed:
             notes.append(f"{len(failed)} earlier attempt(s) at this finding did not succeed; "
                          "the last error: " + (failed[0].error or "unknown"))
-        memory = self._memory(ctx, repo.full_name)
+        memory = self._memory(ctx, repo.full_name, topic)
         ctx.send(ResearchBrief(repository=repo.full_name, facts=facts, open_findings=findings,
                                history=history, memory=memory, notes=notes))
         return {"findings": len(findings), "history": len(history), "memory": len(memory)}
 
     @staticmethod
-    def _memory(ctx: AgentContext, full_name: str) -> list[str]:
-        try:
-            memory = importlib.import_module("nexus.memory.service")
-        except ModuleNotFoundError:
-            return []
-        return list(memory.recall_for_agents(ctx.settings, ctx.db, full_name, ctx.task.step))
+    def _memory(ctx: AgentContext, full_name: str, topic: str) -> list[str]:
+        from nexus.memory.service import recall_for_agents
+
+        return recall_for_agents(ctx.settings, ctx.db, full_name, ctx.task.step,
+                                 query=f"{ctx.task.step.replace('_', ' ')} {topic}".strip())
 
 
 # ====================================================================== repository analyst
@@ -514,6 +513,18 @@ def _removed_lines(diff: str) -> list[tuple[str, str]]:
 
 
 # ====================================================================== developer
+def _with_memory(ctx: AgentContext, rctx: Any, feedback: str | None) -> str | None:
+    """Add earlier failed fixes for this finding (long-term memory) to the developer's brief."""
+    from nexus.memory.service import failed_solutions
+
+    earlier = failed_solutions(ctx.db, rctx.full_name, rctx.fingerprint)
+    if not earlier:
+        return feedback
+    note = ("Earlier fixes for this finding that failed (do not repeat them):\n- "
+            + "\n- ".join(earlier))
+    return f"{feedback}\n\n{note}" if feedback else note
+
+
 class Developer:
     role = "developer"
     description = ("Writes the patch: asks the local model for minimal edits to fix one "
@@ -549,7 +560,7 @@ class Developer:
                 patch, proposal = await develop_patch(
                     ctx.settings, ctx.db, rctx, job.id, router=ctx.router(), clone_path=clone,
                     job_dir=job_dir, attempt=attempt,
-                    feedback=ctx.task.input.get("feedback"))
+                    feedback=_with_memory(ctx, rctx, ctx.task.input.get("feedback")))
             except EditError as exc:
                 ctx.send(PatchProposal(repair_job_id=job.id, attempt=attempt, applied=False,
                                        feedback=f"the edits could not be applied: {exc}"),
@@ -872,12 +883,10 @@ class Documentation:
 
     @staticmethod
     def _remember(ctx: AgentContext, messages: list[AnyMessage]) -> int:
-        try:
-            memory = importlib.import_module("nexus.memory.service")
-        except ModuleNotFoundError:
-            return 0
-        return int(memory.remember_goal(ctx.settings, ctx.db, ctx.task.goal_id,
-                                        ctx.task.goal_kind, ctx.target, messages))
+        from nexus.memory.service import remember_goal
+
+        return remember_goal(ctx.settings, ctx.db, ctx.task.goal_id, ctx.task.goal_kind,
+                             ctx.target, messages)
 
 
 AGENTS: dict[str, Any] = {cls.role: cls() for cls in (
