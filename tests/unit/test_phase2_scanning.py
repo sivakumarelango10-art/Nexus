@@ -1,0 +1,243 @@
+import json
+from pathlib import Path
+
+import pytest
+
+from nexus.execution.process import ProcessResult
+from nexus.execution.sandbox import DockerSandbox, SandboxLimits, StepResult
+from nexus.intelligence.findings import Finding, health_score
+from nexus.intelligence.profile import NodeProject, PythonProject, build_profile
+from nexus.intelligence.scanners import (
+    node_steps,
+    parse_bandit,
+    parse_eslint,
+    parse_npm_audit,
+    parse_pytest,
+    parse_ruff,
+    parse_tsc,
+    python_steps,
+)
+from nexus.intelligence.secrets_scan import scan_secrets
+from nexus.workspace.clones import CloneError, clone_dir
+from tests.conftest import FAKE_TOKEN
+
+
+def step(stdout: str = "", exit_code: int = 0, stderr: str = "", name: str = "x:.",
+         timed_out: bool = False) -> StepResult:
+    return StepResult(name, exit_code, stdout, stderr, timed_out, 1.0, False)
+
+
+# ------------------------------------------------------------------ sandbox
+class RecordingRunner:
+    def __init__(self) -> None:
+        self.calls: list[list[str]] = []
+
+    def __call__(self, args: list[str], **_kw: object) -> ProcessResult:
+        self.calls.append(list(args))
+        return ProcessResult(tuple(args), 0, "ok", "")
+
+
+def test_sandbox_step_is_hardened() -> None:
+    runner = RecordingRunner()
+    box = DockerSandbox(SandboxLimits(cpus=1.5, memory="2g", timeout_s=30), runner=runner)
+    box.run_step("vol", "test", "python:3", "echo hi", network=False)
+    args = runner.calls[-1]
+    joined = " ".join(args)
+    assert "--user 10001:10001" in joined
+    assert "--cap-drop ALL" in joined
+    assert "no-new-privileges" in joined
+    assert "--read-only" in args
+    assert "--network none" in joined
+    assert "--cpus 1.5" in joined and "--memory 2g" in joined
+    assert "docker.sock" not in joined
+    # no host bind mounts during code execution
+    assert "type=bind" not in joined
+
+
+def test_sandbox_install_step_uses_network() -> None:
+    runner = RecordingRunner()
+    DockerSandbox(runner=runner).run_step("vol", "i", "img", "pip install x", network=True)
+    assert "--network bridge" in " ".join(runner.calls[-1])
+
+
+def test_prepare_mounts_source_read_only(tmp_path: Path) -> None:
+    runner = RecordingRunner()
+    DockerSandbox(runner=runner).prepare(tmp_path, "img")
+    prepare = next(c for c in runner.calls if "cp -a /src/. /work/" in " ".join(c))
+    joined = " ".join(prepare)
+    assert "dst=/src,readonly" in joined
+    assert "--network none" in joined
+    assert "rm -rf /work/.git" in joined
+
+
+def test_timeout_kills_container() -> None:
+    class SlowRunner(RecordingRunner):
+        def __call__(self, args: list[str], **kw: object) -> ProcessResult:
+            self.calls.append(list(args))
+            if args[1] == "run":
+                return ProcessResult(tuple(args), -1, "", "", timed_out=True)
+            return ProcessResult(tuple(args), 0, "", "")
+
+    runner = SlowRunner()
+    result = DockerSandbox(runner=runner).run_step("v", "t", "img", "sleep 999", network=False)
+    assert result.timed_out
+    assert runner.calls[-1][1] == "kill"
+
+
+# ---------------------------------------------------------------- scanners
+def test_scripts_quote_repository_controlled_paths() -> None:
+    evil = PythonProject(path="x; rm -rf /", manager="pip", requirement_files=["a b.txt"],
+                         has_tests=True)
+    steps = python_steps(evil, run_tests=True)
+    ruff = next(st for st in steps if st.name.startswith("ruff:"))
+    assert "'x; rm -rf /'" in ruff.script
+    deps = next(st for st in steps if st.name.startswith("python-deps:"))
+    assert "-r 'a b.txt'" in deps.script
+    for st in steps:
+        assert " x; rm -rf / " not in st.script  # never unquoted
+    node = NodeProject(path="$(curl evil)", package_manager="npm", has_lockfile=True)
+    for st in node_steps(node, deep=True):
+        assert "'$(curl evil)'" in st.script
+
+
+def test_python_dependency_failure_only_skips_tests() -> None:
+    project = PythonProject(path="", manager="pip", requirement_files=["requirements.txt"],
+                            has_tests=True)
+    steps = python_steps(project, run_tests=True)
+    tools = next(st for st in steps if st.name.startswith("python-tools:"))
+    deps = next(st for st in steps if st.name.startswith("python-deps:"))
+    assert tools.group != deps.group and tools.required and deps.required
+    by_group = {st.name.split(":")[0]: st.group for st in steps}
+    assert by_group["ruff"] == by_group["bandit"] == by_group["pip-audit"] == tools.group
+    assert by_group["pytest"] == deps.group
+    assert "requirements.txt" not in tools.script  # tools never wait on project deps
+
+
+def test_node_install_never_runs_lifecycle_scripts() -> None:
+    for pm in ("npm", "pnpm", "yarn"):
+        node = NodeProject(path="", package_manager=pm, has_lockfile=True)
+        install = node_steps(node, deep=False)[0]
+        assert install.network and "--ignore-scripts" in install.script
+
+
+def test_code_execution_steps_are_offline() -> None:
+    node = NodeProject(path="", package_manager="npm", has_lockfile=True, has_typescript=True,
+                       has_tsconfig=True, has_eslint=True, test_runner="vitest",
+                       scripts={"build": "next build", "test": "vitest"})
+    for st in node_steps(node, deep=True):
+        if any(k in st.name for k in ("tsc", "eslint", "node-test", "node-build")):
+            assert st.network is False
+
+
+def test_parse_ruff_confidence_levels() -> None:
+    out = json.dumps([
+        {"code": "E999", "message": "SyntaxError", "filename": "/work/a.py",
+         "location": {"row": 3}},
+        {"code": "F821", "message": "Undefined name `x`", "filename": "/work/b.py",
+         "location": {"row": 1}},
+        {"code": "F401", "message": "unused import", "filename": "/work/c.py",
+         "location": {"row": 1}},
+    ])
+    f = parse_ruff(step(out), "")
+    assert [(x.confidence, x.path) for x in f] == [
+        ("confirmed", "a.py"), ("probable", "b.py"), ("smell", "c.py")]
+
+
+def test_parse_bandit() -> None:
+    out = json.dumps({"results": [
+        {"test_id": "B602", "issue_severity": "HIGH", "issue_confidence": "HIGH",
+         "filename": "/work/x.py", "line_number": 9, "issue_text": "shell=True"},
+        {"test_id": "B311", "issue_severity": "LOW", "issue_confidence": "HIGH",
+         "filename": "/work/y.py", "line_number": 1, "issue_text": "random"}]})
+    f = parse_bandit(step(out), "")
+    assert f[0].confidence == "probable" and f[0].severity == "high"
+    assert f[1].confidence == "smell"
+
+
+def test_parse_tsc() -> None:
+    out = "src/app.tsx(12,5): error TS2322: Type 'string' is not assignable to type 'number'.\n"
+    f = parse_tsc(step(out, 2), "web")
+    assert f[0].confidence == "confirmed" and f[0].path == "web/src/app.tsx" and f[0].line == 12
+
+
+def test_parse_eslint_bug_rule_vs_style() -> None:
+    out = "noise " + json.dumps([{"filePath": "/work/a.js", "messages": [
+        {"ruleId": "no-undef", "severity": 2, "message": "x is not defined", "line": 2},
+        {"ruleId": "semi", "severity": 2, "message": "Missing semicolon", "line": 3}]}])
+    f = parse_eslint(step(out), "")
+    assert [x.confidence for x in f] == ["probable", "smell"]
+
+
+def test_parse_npm_audit_ignores_low() -> None:
+    out = json.dumps({"vulnerabilities": {
+        "next": {"severity": "critical", "range": "<15.2", "fixAvailable": True},
+        "debug": {"severity": "low", "range": "*", "fixAvailable": False}}})
+    f = parse_npm_audit(step(out), "")
+    assert len(f) == 1 and f[0].severity == "critical" and f[0].category == "dependency"
+
+
+def test_parse_pytest_outcomes() -> None:
+    assert parse_pytest(step("", 0), "") == []
+    assert parse_pytest(step("", 5), "") == []  # no tests
+    failed = parse_pytest(step("FAILED tests/test_a.py::test_x - assert 1 == 2\n", 1), "")
+    assert failed[0].path == "tests/test_a.py" and failed[0].category == "test"
+    assert parse_pytest(step("", 2), "")[0].rule == "exit-2"
+    assert parse_pytest(step("", -1, timed_out=True), "")[0].rule == "timeout"
+
+
+def test_tool_output_is_redacted() -> None:
+    out = json.dumps([{"code": "F821", "message": f"name {FAKE_TOKEN}", "filename": "a.py",
+                       "location": {"row": 1}}])
+    assert FAKE_TOKEN not in parse_ruff(step(out), "")[0].message
+
+
+# ---------------------------------------------------------------- secrets
+def test_secret_scan_reports_location_not_value(tmp_path: Path) -> None:
+    (tmp_path / "config.py").write_text(f"TOKEN = '{FAKE_TOKEN}'\n", encoding="utf-8")
+    (tmp_path / ".env").write_text("A=1\n", encoding="utf-8")
+    (tmp_path / ".env.example").write_text("A=\n", encoding="utf-8")
+    (tmp_path / "node_modules").mkdir()
+    (tmp_path / "node_modules" / "x.js").write_text(FAKE_TOKEN, encoding="utf-8")
+    (tmp_path / "docs.md").write_text("key: AIzaYOUR_API_KEY_HERE_xxxxxxxxxxxxxxxxxxxxx",
+                                      encoding="utf-8")
+    findings = scan_secrets(tmp_path)
+    rules = sorted((f.rule, f.path) for f in findings)
+    assert rules == [("committed-env-file", ".env"), ("github-token", "config.py")]
+    assert all(FAKE_TOKEN not in f.message for f in findings)
+
+
+# ---------------------------------------------------------------- profile
+def test_profile_detects_node_and_python(tmp_path: Path) -> None:
+    (tmp_path / "web").mkdir()
+    (tmp_path / "web" / "package.json").write_text(json.dumps({
+        "scripts": {"build": "next build", "test": "vitest run"},
+        "dependencies": {"next": "15"}, "devDependencies": {"typescript": "5", "vitest": "3",
+                                                            "eslint": "9"}}), encoding="utf-8")
+    (tmp_path / "web" / "pnpm-lock.yaml").write_text("", encoding="utf-8")
+    (tmp_path / "web" / "tsconfig.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "api").mkdir()
+    (tmp_path / "api" / "requirements.txt").write_text("fastapi\n", encoding="utf-8")
+    (tmp_path / "api" / "test_main.py").write_text("def test_x(): pass\n", encoding="utf-8")
+    profile = build_profile(tmp_path)
+    node = profile.node[0]
+    assert (node.path, node.package_manager, node.test_runner) == ("web", "pnpm", "vitest")
+    assert node.has_typescript and node.has_tsconfig and node.has_eslint
+    py = profile.python[0]
+    assert py.path == "api" and py.has_tests and py.requirement_files == ["api/requirements.txt"]
+    assert "dep:fastapi" in profile.signals
+
+
+def test_health_score() -> None:
+    assert health_score([]) == 100
+    smell = Finding("ruff", "F401", "low", "smell", "lint", "m")
+    assert health_score([smell] * 50) == 100
+    bad = Finding("tsc", "TS2322", "high", "confirmed", "type", "m", "a.ts", 1)
+    assert health_score([bad]) == 88
+    assert health_score([bad] * 10) == 70  # one noisy rule capped at 30
+
+
+def test_clone_dir_rejects_traversal(tmp_path: Path) -> None:
+    assert clone_dir(tmp_path, "o/r").name == "o__r"
+    for bad in ("../x", "o/../../x", "o/r;rm", "o r/x"):
+        with pytest.raises(CloneError):
+            clone_dir(tmp_path, bad)

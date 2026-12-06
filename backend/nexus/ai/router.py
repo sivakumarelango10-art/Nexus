@@ -1,0 +1,199 @@
+"""Central AI router: one interface over Gemini, Groq and Ollama.
+
+Policy (deterministic, see docs/AI_PROVIDER_STRATEGY.md):
+  * private content → Ollama only, unless the repository is in NEXUS_CLOUD_AI_ALLOWED_REPOS
+  * every prompt is secret-redacted before it is sent anywhere
+  * a 429 cools down the whole *quota group* (project/org) — sibling keys of the same group are
+    never tried to evade the limit; a different provider or a different, legitimately separate
+    group may serve the request instead
+  * models are discovered at runtime; configured names are preferences, not assumptions
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+
+import httpx
+
+from nexus.ai.keys import KeySlot, load_slots
+from nexus.ai.models import AIRequest, AIResponse, ProviderError, RouteAttempt, RoutingFailure
+from nexus.ai.providers.adapters import GeminiProvider, GroqProvider, OllamaProvider
+from nexus.ai.providers.base import Provider, pick_model
+from nexus.config import Settings
+from nexus.db.models import AIUsage
+from nexus.db.session import Database
+from nexus.redaction import redact
+
+log = logging.getLogger(__name__)
+
+# Preference order per complexity. Each entry: (provider, model tier)
+ROUTES: dict[str, list[tuple[str, str]]] = {
+    "high": [("gemini", "deep"), ("groq", "deep"), ("gemini", "fast"), ("ollama", "local")],
+    "medium": [("groq", "deep"), ("gemini", "fast"), ("groq", "fast"), ("ollama", "local")],
+    "low": [("ollama", "local"), ("groq", "fast"), ("gemini", "fast")],
+}
+MODEL_HINTS = {
+    ("gemini", "deep"): ("pro", "flash"),
+    ("gemini", "fast"): ("flash-lite", "flash"),
+    ("groq", "deep"): ("70b", "gpt-oss-120b", "qwen", "llama-4"),
+    ("groq", "fast"): ("8b", "instant", "gpt-oss-20b"),
+    ("ollama", "local"): ("coder", "qwen", "llama"),
+}
+
+
+@dataclass
+class Candidate:
+    provider: Provider
+    tier: str
+
+
+class QuotaManager:
+    """Cooldowns per quota group (in-memory) + persistent usage records."""
+
+    def __init__(self, db: Database | None, clock: Callable[[], float] = time.monotonic) -> None:
+        self.db = db
+        self.clock = clock
+        self._cooldown_until: dict[str, float] = {}
+
+    def available(self, group: str) -> bool:
+        return self.clock() >= self._cooldown_until.get(group, 0.0)
+
+    def cooldown(self, group: str, seconds: float) -> None:
+        self._cooldown_until[group] = self.clock() + max(seconds, 1.0)
+
+    def cooldowns(self) -> dict[str, float]:
+        now = self.clock()
+        return {g: round(t - now, 1) for g, t in self._cooldown_until.items() if t > now}
+
+    def record(self, provider: str, model: str, group: str, task: str, ok: bool,
+               response: AIResponse | None = None, error: ProviderError | None = None) -> None:
+        if self.db is None:
+            return
+        with self.db.session() as s:
+            s.add(AIUsage(
+                provider=provider, model=model, quota_group=group, task=task, ok=ok,
+                status_code=error.status if error else 200,
+                latency_ms=response.latency_ms if response else None,
+                input_tokens=response.input_tokens if response else None,
+                output_tokens=response.output_tokens if response else None,
+                error=redact(str(error))[:300] if error else None,
+            ))
+
+
+class AIRouter:
+    def __init__(self, settings: Settings, db: Database | None = None,
+                 transport: httpx.AsyncBaseTransport | None = None,
+                 slots: list[KeySlot] | None = None, use_keyring: bool = True) -> None:
+        self.settings = settings
+        self.quota = QuotaManager(db)
+        env = settings.env
+        self.preferred = {
+            ("gemini", "deep"): env.get("GEMINI_MODEL_DEEP") or "gemini-2.5-pro",
+            ("gemini", "fast"): env.get("GEMINI_MODEL_FAST") or "gemini-2.5-flash",
+            ("groq", "deep"): env.get("GROQ_MODEL_DEEP") or "llama-3.3-70b-versatile",
+            ("groq", "fast"): env.get("GROQ_MODEL_FAST") or "llama-3.1-8b-instant",
+            ("ollama", "local"): env.get("OLLAMA_MODEL") or "qwen3:4b",
+        }
+        slots = slots if slots is not None else load_slots(env, use_keyring=use_keyring)
+        self.providers: dict[str, list[Provider]] = {"gemini": [], "groq": [], "ollama": []}
+        # One provider instance per *quota group*: first key of a group represents the group.
+        seen_groups: set[str] = set()
+        for slot in slots:
+            if slot.quota_group in seen_groups:
+                continue
+            seen_groups.add(slot.quota_group)
+            if slot.provider == "gemini":
+                self.providers["gemini"].append(GeminiProvider(slot, transport))
+            elif slot.provider == "groq":
+                self.providers["groq"].append(GroqProvider(slot, transport))
+        self.providers["ollama"].append(OllamaProvider(
+            env.get("OLLAMA_BASE_URL") or "http://127.0.0.1:11434", transport))
+
+    # ---------------------------------------------------------------- planning
+    def cloud_allowed(self, request: AIRequest, repo: str | None) -> bool:
+        if request.privacy == "public":
+            return True
+        return bool(repo) and (repo in self.settings.cloud_ai_allowed_repos
+                               or "*" in self.settings.cloud_ai_allowed_repos)
+
+    def candidates(self, request: AIRequest, repo: str | None = None) -> list[Candidate]:
+        allow_cloud = self.cloud_allowed(request, repo)
+        out: list[Candidate] = []
+        for provider_name, tier in ROUTES[request.complexity]:
+            if provider_name != "ollama" and not allow_cloud:
+                continue
+            for provider in self.providers[provider_name]:
+                if self.quota.available(provider.quota_group):
+                    out.append(Candidate(provider, tier))
+        if not any(c.provider.name == "ollama" for c in out):
+            out += [Candidate(p, "local") for p in self.providers["ollama"]]
+        return out
+
+    async def resolve_model(self, provider: Provider, tier: str) -> str | None:
+        preferred = self.preferred[(provider.name, tier)]
+        try:
+            available = await provider.models()
+        except ProviderError as exc:
+            log.warning("model discovery failed for %s: %s", provider.name, exc)
+            return None
+        return pick_model(available, preferred, MODEL_HINTS[(provider.name, tier)])
+
+    # ---------------------------------------------------------------- execution
+    async def generate(self, request: AIRequest, repo: str | None = None) -> AIResponse:
+        safe = AIRequest(**{**request.__dict__, "prompt": redact(request.prompt),
+                            "system": redact(request.system) if request.system else None})
+        failure = RoutingFailure(request.task)
+        tried: set[tuple[str, str]] = set()
+        for cand in self.candidates(safe, repo):
+            provider = cand.provider
+            if not self.quota.available(provider.quota_group):
+                continue
+            model = await self.resolve_model(provider, cand.tier)
+            if model is None or (provider.quota_group, model) in tried:
+                continue
+            tried.add((provider.quota_group, model))
+            try:
+                response = await provider.generate(safe, model)
+            except ProviderError as exc:
+                failure.attempts.append(RouteAttempt(provider.name, model, provider.quota_group,
+                                                     False, str(exc)))
+                self.quota.record(provider.name, model, provider.quota_group, request.task,
+                                  False, error=exc)
+                if exc.status == 429:
+                    self.quota.cooldown(provider.quota_group, exc.retry_after_s or 60)
+                elif exc.status in (401, 403):
+                    self.quota.cooldown(provider.quota_group, 3600)
+                continue
+            if not response.text.strip():
+                failure.attempts.append(RouteAttempt(provider.name, model, provider.quota_group,
+                                                     False, "empty text"))
+                continue
+            self.quota.record(provider.name, model, provider.quota_group, request.task, True,
+                              response=response)
+            return response
+        raise failure
+
+    async def status(self) -> list[dict[str, object]]:
+        rows: list[dict[str, object]] = []
+        for name, providers in self.providers.items():
+            if not providers:
+                rows.append({"provider": name, "configured": False})
+            for p in providers:
+                try:
+                    models = await p.models()
+                    healthy, err = True, None
+                except ProviderError as exc:
+                    models, healthy, err = [], False, str(exc)
+                rows.append({
+                    "provider": name, "configured": True, "quota_group": p.quota_group,
+                    "healthy": healthy, "models": len(models),
+                    "cooldown_s": self.quota.cooldowns().get(p.quota_group),
+                    "resolved": {tier: pick_model(models, self.preferred[(name, tier)],
+                                                  MODEL_HINTS[(name, tier)])
+                                 for (pn, tier) in MODEL_HINTS if pn == name},
+                    "error": err,
+                })
+        return rows

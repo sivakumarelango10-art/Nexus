@@ -1,0 +1,159 @@
+"""Technology profile of a local checkout (read-only filesystem inspection).
+
+The profile decides which scanners apply. Repository files are untrusted data: we only read
+manifests with safe parsers and never execute anything on the host.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+from nexus.intelligence.stack import build_signals, select_manifests
+
+_SKIP = {"node_modules", ".git", ".next", "dist", "build", "out", ".venv", "venv", "__pycache__",
+         "coverage", ".turbo", "vendor", "target"}
+MAX_FILES = 20_000
+
+_EXT_LANG = {
+    ".py": "Python", ".ts": "TypeScript", ".tsx": "TypeScript", ".js": "JavaScript",
+    ".jsx": "JavaScript", ".mjs": "JavaScript", ".cjs": "JavaScript", ".java": "Java",
+    ".go": "Go", ".rs": "Rust", ".php": "PHP", ".dart": "Dart", ".kt": "Kotlin",
+    ".html": "HTML", ".css": "CSS", ".vue": "Vue", ".svelte": "Svelte",
+}
+
+
+@dataclass
+class NodeProject:
+    path: str  # relative directory containing package.json ("" = root)
+    package_manager: str  # npm | pnpm | yarn | bun
+    has_lockfile: bool
+    scripts: dict[str, str] = field(default_factory=dict)
+    has_typescript: bool = False
+    has_tsconfig: bool = False
+    has_eslint: bool = False
+    test_runner: str | None = None  # vitest | jest | other | None
+
+
+@dataclass
+class PythonProject:
+    path: str
+    manager: str  # pip | uv | poetry
+    requirement_files: list[str] = field(default_factory=list)
+    has_pyproject: bool = False
+    has_tests: bool = False
+
+
+@dataclass
+class TechProfile:
+    languages: dict[str, int] = field(default_factory=dict)  # file counts
+    signals: list[str] = field(default_factory=list)
+    node: list[NodeProject] = field(default_factory=list)
+    python: list[PythonProject] = field(default_factory=list)
+    java: bool = False
+    dockerfile: bool = False
+    file_count: int = 0
+    truncated: bool = False
+
+    def to_dict(self) -> dict[str, object]:
+        return asdict(self)
+
+
+def _walk(root: Path) -> tuple[list[str], bool]:
+    paths: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in _SKIP and not d.startswith(".")]
+        rel = Path(dirpath).relative_to(root)
+        for name in filenames:
+            paths.append((rel / name).as_posix() if str(rel) != "." else name)
+            if len(paths) >= MAX_FILES:
+                return paths, True
+    return paths, False
+
+
+def _read(path: Path, limit: int = 200_000) -> str:
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            return fh.read(limit)
+    except OSError:
+        return ""
+
+
+def build_profile(root: Path) -> TechProfile:
+    paths, truncated = _walk(root)
+    profile = TechProfile(file_count=len(paths), truncated=truncated)
+    for p in paths:
+        lang = _EXT_LANG.get(Path(p).suffix.lower())
+        if lang:
+            profile.languages[lang] = profile.languages.get(lang, 0) + 1
+    names = set(paths)
+    manifests = {m: _read(root / m) for m in select_manifests(paths)}
+    profile.signals = build_signals(paths, manifests)
+    profile.dockerfile = any(Path(p).name == "Dockerfile" for p in paths)
+    profile.java = any(Path(p).name in ("pom.xml", "build.gradle", "build.gradle.kts")
+                       for p in paths)
+
+    for pkg in sorted(p for p in paths if Path(p).name == "package.json"
+                      and len(Path(p).parts) <= 3):
+        directory = Path(pkg).parent.as_posix()
+        directory = "" if directory == "." else directory
+        prefix = f"{directory}/" if directory else ""
+        try:
+            data = json.loads(_read(root / pkg))
+        except ValueError:
+            continue
+        if not isinstance(data, dict):
+            continue
+        deps: dict[str, object] = {}
+        for key in ("dependencies", "devDependencies"):
+            if isinstance(data.get(key), dict):
+                deps.update(data[key])
+        scripts = data.get("scripts") if isinstance(data.get("scripts"), dict) else {}
+        manager = "npm"
+        lock = False
+        for lockfile, mgr in (("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"),
+                              ("bun.lockb", "bun"), ("package-lock.json", "npm")):
+            if f"{prefix}{lockfile}" in names:
+                manager, lock = mgr, True
+                break
+        runner = "vitest" if "vitest" in deps else "jest" if "jest" in deps else None
+        test_script = str(scripts.get("test", "")) if scripts else ""
+        if runner is None and test_script and "no test specified" not in test_script:
+            runner = "other"
+        profile.node.append(NodeProject(
+            path=directory, package_manager=manager, has_lockfile=lock,
+            scripts={str(k): str(v) for k, v in (scripts or {}).items()},
+            has_typescript="typescript" in deps,
+            has_tsconfig=f"{prefix}tsconfig.json" in names,
+            has_eslint="eslint" in deps,
+            test_runner=runner,
+        ))
+
+    py_dirs: dict[str, PythonProject] = {}
+    for p in paths:
+        name = Path(p).name
+        if name not in ("requirements.txt", "pyproject.toml") or len(Path(p).parts) > 3:
+            continue
+        directory = Path(p).parent.as_posix()
+        directory = "" if directory == "." else directory
+        proj = py_dirs.setdefault(directory, PythonProject(path=directory, manager="pip"))
+        if name == "requirements.txt":
+            proj.requirement_files.append(p)
+        else:
+            proj.has_pyproject = True
+            text = _read(root / p)
+            if "[tool.poetry" in text:
+                proj.manager = "poetry"
+            elif (root / directory / "uv.lock").exists():
+                proj.manager = "uv"
+    for proj in py_dirs.values():
+        prefix = f"{proj.path}/" if proj.path else ""
+        proj.has_tests = any(
+            q.startswith(prefix) and (Path(q).name.startswith("test_") or Path(q).name.endswith(
+                "_test.py")) and q.endswith(".py")
+            for q in paths
+        )
+    profile.python = sorted(py_dirs.values(), key=lambda x: x.path)
+    return profile

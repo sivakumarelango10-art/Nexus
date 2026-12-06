@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -47,10 +47,38 @@ class Settings:
     api_port: int
     http_timeout_s: float
     rate_limit_reserve: int
+    # --- execution sandbox ---
+    sandbox_cpus: float = 2.0
+    sandbox_memory: str = "4g"
+    sandbox_timeout_s: int = 900
+    max_repo_size_mb: int = 500
+    # --- autonomy policy ---
+    write_allowlist: tuple[str, ...] = ()
+    fixture_repo: str = "nexus-sandbox-fixture"
+    auto_merge: bool = True
+    new_repo_visibility: str = "private"
+    max_new_repos_per_week: int = 1
+    max_prs_per_day: int = 3
+    cloud_ai_allowed_repos: tuple[str, ...] = ()
+    api_token: str | None = field(default=None, repr=False)
+    # Raw merged environment (may contain API keys): never printed.
+    env: Mapping[str, str] = field(default_factory=dict, repr=False, compare=False)
 
     @property
     def log_dir(self) -> Path:
         return self.data_dir / "logs"
+
+    @property
+    def workspace_dir(self) -> Path:
+        return self.project_root / "workspace"
+
+    @property
+    def stop_file(self) -> Path:
+        return self.data_dir / "STOP"
+
+    @property
+    def fixture_full_name(self) -> str:
+        return f"{self.github_owner}/{self.fixture_repo}"
 
     @classmethod
     def load(cls, env: Mapping[str, str] | None = None, root: Path | None = None) -> Settings:
@@ -77,4 +105,34 @@ class Settings:
             api_port=int(merged.get("NEXUS_API_PORT") or 8765),
             http_timeout_s=float(merged.get("NEXUS_HTTP_TIMEOUT_S") or 20),
             rate_limit_reserve=int(merged.get("NEXUS_RATE_LIMIT_RESERVE") or 10),
+            sandbox_cpus=float(merged.get("NEXUS_SANDBOX_CPUS") or 2),
+            sandbox_memory=merged.get("NEXUS_SANDBOX_MEMORY") or "4g",
+            sandbox_timeout_s=int(merged.get("NEXUS_SANDBOX_TIMEOUT_S") or 900),
+            max_repo_size_mb=int(merged.get("NEXUS_MAX_REPO_SIZE_MB") or 500),
+            write_allowlist=_csv(merged.get("NEXUS_WRITE_ALLOWLIST")),
+            fixture_repo=merged.get("NEXUS_FIXTURE_REPO") or "nexus-sandbox-fixture",
+            auto_merge=_bool(merged.get("NEXUS_AUTO_MERGE"), True),
+            new_repo_visibility=_visibility(merged.get("NEXUS_NEW_REPO_VISIBILITY")),
+            max_new_repos_per_week=int(merged.get("NEXUS_MAX_NEW_REPOS_PER_WEEK") or 1),
+            max_prs_per_day=int(merged.get("NEXUS_MAX_PRS_PER_DAY") or 3),
+            cloud_ai_allowed_repos=_csv(merged.get("NEXUS_CLOUD_AI_ALLOWED_REPOS")),
+            api_token=(merged.get("NEXUS_API_TOKEN") or "").strip() or None,
+            env=dict(merged),
         )
+
+
+def _csv(value: str | None) -> tuple[str, ...]:
+    return tuple(v.strip() for v in (value or "").split(",") if v.strip())
+
+
+def _bool(value: str | None, default: bool) -> bool:
+    if value is None or not value.strip():
+        return default
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _visibility(value: str | None) -> str:
+    v = (value or "private").strip().lower()
+    if v not in ("private", "public"):
+        raise ValueError("NEXUS_NEW_REPO_VISIBILITY must be 'private' or 'public'")
+    return v

@@ -52,3 +52,26 @@ Weights: dependencies > language share (markup down-weighted, < 10 % ignored) > 
 with ≥ 5 points of dependency evidence; plain `three` alone does not qualify. Multi-stack repos keep
 secondary `category_tags`. Known limit: apps calling LLMs over raw HTTP (no SDK) are not detected
 as AI until the Phase 2 source scan.
+
+### ADR-013 · 2026-12-06 · Scanner toolchain, sandbox and partial scans
+- **Sandbox:** every repository command runs in a throwaway Docker container (uid 10001, `--cap-drop
+  ALL`, `no-new-privileges`, read-only root, cpu/memory/pids limits). The clone is copied into a named
+  volume and `.git` is removed; there is no host bind mount during execution. Only install steps get
+  network; package lifecycle scripts are disabled (`--ignore-scripts`). Analysis and test steps run
+  with `--network none`.
+- **Tools:** ruff (E9/F/B), bandit, pip-audit and pytest for Python; tsc, eslint, `npm audit` and the
+  project's own test/build scripts for Node. Secrets are found by a native host-side regex scan
+  that reports only locations, never values, instead of gitleaks. Dependency CVEs come from
+  pip-audit and npm audit instead of trivy. These tools ship with their ecosystems, so there are
+  fewer binaries to pin.
+- **Independent groups:** the scanner tools install separately from the project's dependencies, so a
+  slow or failing dependency install (seen live: Typing-Agent's PySide6/opencv build hit 900 s)
+  skips only the tests, not the static analysis.
+- **Coverage:** if any analysis step is skipped or times out, the scan is `partial` and records a
+  coverage ratio. A partial scan updates the health score but never closes old findings, so missing
+  data can never look like a fix.
+- **Confidence:** only `confirmed` and `probable` findings are eligible for automated repair. Smells
+  are shown in the UI and never auto-fixed.
+- **AI adapters:** Gemini, Groq and Ollama are called over plain REST with httpx, not vendor SDKs.
+  This keeps one timeout/redaction/rate-limit path and lets tests use `MockTransport`. The benchmark
+  judges model patches by parsing them with `ast`; model output is never executed on the host.

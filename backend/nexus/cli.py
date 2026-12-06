@@ -90,6 +90,73 @@ def _inventory(db: Database, as_json: bool) -> int:
     return 0
 
 
+def _keys(settings: Settings, action: str, name: str | None) -> int:
+    import getpass
+
+    from nexus.ai.keys import SLOTS, keyring_delete, keyring_set, load_slots
+
+    valid = {f"{p.upper()}_API_KEY_{i:02d}" for p, n in SLOTS.items() for i in range(1, n + 1)}
+    if action == "list":
+        configured = {s.env_name: s for s in load_slots(settings.env)}
+        for slot_name in sorted(valid):
+            slot = configured.get(slot_name)
+            state = f"set ({slot.source}, group={slot.quota_group})" if slot else "-"
+            print(f"{slot_name:<20} {state}")
+        return 0
+    if name not in valid:
+        print(f"name must be one of: {', '.join(sorted(valid))}", file=sys.stderr)
+        return 2
+    if action == "delete":
+        keyring_delete(name)
+        print(f"{name} removed from Windows Credential Manager")
+        return 0
+    value = getpass.getpass(f"{name} (input hidden): ").strip()
+    if not value:
+        print("empty value, nothing stored", file=sys.stderr)
+        return 2
+    keyring_set(name, value)
+    print(f"{name} stored in Windows Credential Manager")
+    return 0
+
+
+async def _ai(settings: Settings, db: Database, args: argparse.Namespace) -> int:
+    from nexus.ai.benchmark import run_benchmark, save_report
+    from nexus.ai.models import AIRequest
+    from nexus.ai.router import AIRouter
+
+    router = AIRouter(settings, db)
+    if args.action == "status":
+        print(json.dumps(await router.status(), indent=2))
+        return 0
+    if args.action == "ask":
+        if not args.prompt:
+            print("prompt required", file=sys.stderr)
+            return 2
+        resp = await router.generate(AIRequest(
+            "cli_ask", args.prompt, complexity=args.complexity,
+            privacy="public" if args.public else "private"))
+        print(f"[{resp.provider}/{resp.model} {resp.latency_ms} ms]")
+        print(resp.text)
+        return 0
+    results = []
+    for provider in router.providers["ollama"]:
+        for model in await provider.models():
+            if "embed" in model:
+                continue
+            results += await run_benchmark(provider, model)
+    report = settings.data_dir / "reports" / "ai_benchmark.json"
+    save_report(results, report)
+    for r in results:
+        print(f"{r.provider}/{r.model:<28} {r.task:<16} {'PASS' if r.passed else 'FAIL'} "
+              f"{r.latency_ms:>7} ms {r.error or ''}")
+    print(f"report: {report}")
+    return 0
+
+
+def _full(settings: Settings, repo: str) -> str:
+    return repo if "/" in repo else f"{settings.github_owner}/{repo}"
+
+
 def _audit_verify(db: Database) -> int:
     with db.session() as s:
         result = audit.verify(s)
@@ -111,6 +178,20 @@ def main(argv: list[str] | None = None) -> int:
     i = sub.add_parser("inventory", help="print the stored inventory")
     i.add_argument("--json", action="store_true")
     sub.add_parser("audit-verify", help="verify the audit hash chain")
+    sc = sub.add_parser("scan", help="clone + sandboxed scan of one repository (read-only)")
+    sc.add_argument("repo", help="owner/name or name")
+    sc.add_argument("--deep", action="store_true", help="also run builds")
+    keys = sub.add_parser("keys", help="manage API keys in Windows Credential Manager")
+    keys.add_argument("action", choices=["list", "set", "delete"])
+    keys.add_argument("name", nargs="?", help="e.g. GEMINI_API_KEY_01")
+    ai = sub.add_parser("ai", help="AI provider status / ask / benchmark")
+    ai.add_argument("action", choices=["status", "ask", "benchmark"])
+    ai.add_argument("prompt", nargs="?")
+    ai.add_argument("--complexity", choices=["low", "medium", "high"], default="medium")
+    ai.add_argument("--public", action="store_true", help="allow cloud providers")
+    fi = sub.add_parser("findings", help="open findings from the latest scan")
+    fi.add_argument("repo")
+    fi.add_argument("--all", action="store_true", help="include smells and info")
     srv = sub.add_parser("serve", help="run the local API")
     srv.add_argument("--port", type=int, default=None)
     args = parser.parse_args(argv)
@@ -128,6 +209,27 @@ def main(argv: list[str] | None = None) -> int:
             return _inventory(db, args.json)
         if args.command == "audit-verify":
             return _audit_verify(db)
+        if args.command == "scan":
+            from nexus.intelligence.scan_service import scan_repository
+
+            report = scan_repository(settings, db, _full(settings, args.repo), deep=args.deep)
+            print(json.dumps(report.to_dict(), indent=2, default=str))
+            return 0 if report.status == "succeeded" else 1
+        if args.command == "keys":
+            return _keys(settings, args.action, args.name)
+        if args.command == "ai":
+            return asyncio.run(_ai(settings, db, args))
+        if args.command == "findings":
+            from nexus.intelligence.scan_service import open_findings
+
+            rows = open_findings(db, _full(settings, args.repo),
+                                 "info" if args.all else "probable")
+            for f in rows:
+                loc = f"{f.path}:{f.line}" if f.line else (f.path or "-")
+                print(f"[{f.confidence:<9} {f.severity:<8}] {f.tool:<10} {f.rule:<24} {loc}")
+                print(f"    {f.message[:160]}")
+            print(f"{len(rows)} findings")
+            return 0
         if args.command == "serve":
             import uvicorn
 

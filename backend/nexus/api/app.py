@@ -17,7 +17,7 @@ from sqlalchemy import or_, select
 
 from nexus import __version__, audit
 from nexus.config import Settings
-from nexus.db.models import DiscoveryRun, Repository
+from nexus.db.models import DiscoveryRun, Repository, RepositoryScan
 from nexus.db.session import Database
 from nexus.github.auth import resolve_credential
 from nexus.github.client import GitHubClient
@@ -94,6 +94,37 @@ class RunOut(BaseModel):
     error: str | None
 
 
+class ScanOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    started_at: datetime
+    finished_at: datetime | None
+    status: str
+    head_sha: str | None
+    deep: bool
+    health_score: int | None
+    summary: dict[str, Any] | None
+    steps: list[dict[str, Any]] | None
+    error: str | None
+
+
+class FindingOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    tool: str
+    rule: str
+    severity: str
+    confidence: str
+    category: str
+    message: str
+    path: str | None
+    line: int | None
+    status: str
+    first_seen_at: datetime
+
+
 ClientFactory = Callable[[Settings], GitHubClient]
 
 
@@ -164,6 +195,33 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
             if repo is None:
                 raise HTTPException(404, "repository not in inventory")
             return repo
+
+    def _repo_id(owner: str, name: str) -> int:
+        with database.session() as s:
+            repo_id = s.scalars(select(Repository.id).where(
+                Repository.full_name == f"{owner}/{name}")).first()
+        if repo_id is None:
+            raise HTTPException(404, "repository not in inventory")
+        return repo_id
+
+    @app.get("/api/repositories/{owner}/{name}/scans", response_model=list[ScanOut])
+    def list_scans(owner: str, name: str,
+                   limit: int = Query(default=10, ge=1, le=100)) -> list[RepositoryScan]:
+        repo_id = _repo_id(owner, name)
+        with database.session() as s:
+            return list(s.scalars(select(RepositoryScan).where(
+                RepositoryScan.repository_id == repo_id
+            ).order_by(RepositoryScan.id.desc()).limit(limit)))
+
+    @app.get("/api/repositories/{owner}/{name}/findings", response_model=list[FindingOut])
+    def list_findings(owner: str, name: str,
+                      min_confidence: str = Query(default="probable",
+                                                  pattern="^(confirmed|probable|smell|info)$"),
+                      ) -> list[Any]:
+        from nexus.intelligence.scan_service import open_findings
+
+        _repo_id(owner, name)
+        return open_findings(database, f"{owner}/{name}", min_confidence)
 
     @app.get("/api/inventory/summary")
     def summary() -> dict[str, Any]:

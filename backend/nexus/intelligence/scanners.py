@@ -1,0 +1,320 @@
+"""Scanner registry: build sandbox steps for a profile and parse tool output into Findings.
+
+Tool choice follows the detected stack (docs/DECISION_LOG ADR-013):
+  Python  : ruff (E9,F,B) · bandit · pip-audit · pytest (when tests exist)
+  Node/TS : tsc --noEmit · eslint (when configured) · npm audit · test script · build (deep)
+  All     : nexus secret scan (host, read-only)
+Repository-controlled strings (directory names) are always shell-quoted.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shlex
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from nexus.execution.sandbox import NODE_IMAGE, PYTHON_IMAGE, StepResult
+from nexus.intelligence.findings import Finding
+from nexus.intelligence.profile import NodeProject, PythonProject
+from nexus.redaction import redact
+
+MAX_FINDINGS_PER_TOOL = 200
+Parser = Callable[[StepResult, str], list[Finding]]
+
+
+@dataclass
+class ScanStep:
+    name: str
+    image: str
+    script: str
+    network: bool
+    parser: Parser | None = None
+    timeout_s: int | None = None
+    required: bool = False  # if a required step fails, later steps of the same group are skipped
+    group: str = ""  # steps sharing a group depend on that group's required step
+    analysis: bool = True  # counts towards scan coverage (installs do not)
+
+
+def _msg(text: str, limit: int = 300) -> str:
+    return redact(" ".join(text.split()))[:limit]
+
+
+def _rel(path: str) -> str:
+    path = path.replace("\\", "/")
+    return path.split("/work/", 1)[1] if "/work/" in path else path.lstrip("./")
+
+
+def _tail(step: StepResult, lines: int = 12) -> str:
+    text = (step.stdout + "\n" + step.stderr).strip().splitlines()
+    return " | ".join(text[-lines:])
+
+
+# =============================================================================== Python
+VENV = "/work/.nexus/venv"
+
+
+def python_steps(project: PythonProject, run_tests: bool) -> list[ScanStep]:
+    label = project.path or "."
+    d = shlex.quote(label)
+    pip = f"{VENV}/bin/pip install -q --disable-pip-version-check"
+    tools_group, tests_group = f"py-tools:{label}", f"py-tests:{label}"
+    steps = [
+        # 1. Scanner tools only: small, fast, independent of the project's own dependencies.
+        ScanStep(f"python-tools:{label}", PYTHON_IMAGE,
+                 f"python -m venv {VENV} && {pip} ruff bandit pip-audit pytest",
+                 network=True, required=True, group=tools_group, analysis=False,
+                 parser=_deps_parser("python-tools"), timeout_s=300),
+        ScanStep(f"ruff:{label}", PYTHON_IMAGE,
+                 f"{VENV}/bin/ruff check {d} --no-cache --output-format json --exit-zero "
+                 "--select E9,F,B --extend-exclude .nexus,node_modules",
+                 network=False, parser=parse_ruff, group=tools_group),
+        ScanStep(f"bandit:{label}", PYTHON_IMAGE,
+                 f"{VENV}/bin/bandit -r {d} -f json -q -x ./.nexus,./node_modules,./tests,./test"
+                 " || true", network=False, parser=parse_bandit, group=tools_group),
+    ]
+    for req in project.requirement_files:
+        steps.append(ScanStep(
+            f"pip-audit:{req}", PYTHON_IMAGE,
+            f"{VENV}/bin/pip-audit -r {shlex.quote(req)} -f json --progress-spinner off || true",
+            network=True, parser=parse_pip_audit, timeout_s=600, group=tools_group))
+    if run_tests and project.has_tests:
+        # 2. Project dependencies: only needed by the test run; failure skips tests only.
+        installs = [f"{pip} -r {shlex.quote(req)}" for req in project.requirement_files]
+        if project.has_pyproject:
+            installs.append(f"(cd {d} && {pip} .)")
+        steps.append(ScanStep(
+            f"python-deps:{label}", PYTHON_IMAGE, " && ".join(installs) or "true",
+            network=True, required=True, group=tests_group, analysis=False,
+            parser=_deps_parser("pip"), timeout_s=900))
+        steps.append(ScanStep(
+            f"pytest:{label}", PYTHON_IMAGE,
+            f"cd {d} && {VENV}/bin/python -m pytest -q -p no:cacheprovider --no-header "
+            "--maxfail=20 2>&1", network=False, parser=parse_pytest, group=tests_group))
+    return steps
+
+
+_RUFF_CONFIRMED = re.compile(r"^E9")
+_RUFF_PROBABLE = {"F821", "F822", "F823", "F632", "F701", "F702", "F704", "F706", "F707",
+                  "B006", "B008", "B017", "B023", "B904"}
+
+
+def parse_ruff(step: StepResult, _project: str) -> list[Finding]:
+    try:
+        items = json.loads(step.stdout or "[]")
+    except ValueError:
+        return []
+    out: list[Finding] = []
+    for item in items[:MAX_FINDINGS_PER_TOOL]:
+        code = str(item.get("code") or "syntax")
+        if _RUFF_CONFIRMED.match(code) or code == "syntax":
+            sev, conf = "high", "confirmed"
+        elif code in _RUFF_PROBABLE:
+            sev, conf = "medium", "probable"
+        else:
+            sev, conf = "low", "smell"
+        loc = item.get("location") or {}
+        out.append(Finding("ruff", code, sev, conf, "lint", _msg(str(item.get("message", ""))),
+                           _rel(str(item.get("filename", ""))), loc.get("row")))
+    return out
+
+
+def parse_bandit(step: StepResult, _project: str) -> list[Finding]:
+    try:
+        data = json.loads(step.stdout or "{}")
+    except ValueError:
+        return []
+    out: list[Finding] = []
+    for item in (data.get("results") or [])[:MAX_FINDINGS_PER_TOOL]:
+        sev = str(item.get("issue_severity", "LOW")).lower()
+        conf_raw = str(item.get("issue_confidence", "LOW")).upper()
+        severity = {"high": "high", "medium": "medium"}.get(sev, "low")
+        confidence = "probable" if severity in ("high", "medium") and conf_raw == "HIGH" \
+            else "smell"
+        out.append(Finding("bandit", str(item.get("test_id", "B000")), severity, confidence,
+                           "security", _msg(str(item.get("issue_text", ""))),
+                           _rel(str(item.get("filename", ""))), item.get("line_number")))
+    return out
+
+
+def parse_pip_audit(step: StepResult, _project: str) -> list[Finding]:
+    start = step.stdout.find("{")
+    try:
+        data = json.loads(step.stdout[start:]) if start >= 0 else {}
+    except ValueError:
+        return []
+    out: list[Finding] = []
+    for dep in data.get("dependencies") or []:
+        for vuln in dep.get("vulns") or []:
+            fixes = ", ".join(vuln.get("fix_versions") or []) or "no fix released"
+            out.append(Finding(
+                "pip-audit", str(vuln.get("id", "VULN")), "medium", "probable", "dependency",
+                _msg(f"{dep.get('name')} {dep.get('version')} is vulnerable; fixed in {fixes}"),
+                step.name.split(":", 1)[-1], None))
+    return out[:MAX_FINDINGS_PER_TOOL]
+
+
+def parse_pytest(step: StepResult, project: str) -> list[Finding]:
+    if step.timed_out:
+        return [Finding("pytest", "timeout", "medium", "probable", "test",
+                        "test suite exceeded the sandbox time limit", project or None)]
+    if step.exit_code == 0 or step.exit_code == 5:  # 5 = no tests collected
+        return []
+    summary = _tail(step, 6)
+    if step.exit_code == 1:
+        failed = re.findall(r"^FAILED (\S+)", step.stdout, re.MULTILINE)
+        return [Finding("pytest", "test-failure", "high", "probable", "test",
+                        _msg(f"failing test {name}"), name.split("::")[0], None)
+                for name in failed[:50]] or [
+            Finding("pytest", "test-failure", "high", "probable", "test", _msg(summary),
+                    project or None)]
+    return [Finding("pytest", f"exit-{step.exit_code}", "medium", "probable", "test",
+                    _msg(f"pytest could not run the suite: {summary}"), project or None)]
+
+
+# ================================================================================= Node
+def _pm_install(project: NodeProject) -> str:
+    flags = "--ignore-scripts"
+    if project.package_manager == "pnpm":
+        return ("corepack enable --install-directory /work/.nexus/bin && "
+                f"/work/.nexus/bin/pnpm install {flags} "
+                + ("--frozen-lockfile" if project.has_lockfile else "--no-frozen-lockfile"))
+    if project.package_manager == "yarn":
+        return ("corepack enable --install-directory /work/.nexus/bin && "
+                f"/work/.nexus/bin/yarn install {flags}")
+    if project.has_lockfile:
+        return f"npm ci {flags} --no-audit --no-fund --loglevel=error"
+    return f"npm install {flags} --no-audit --no-fund --loglevel=error"
+
+
+def _run_script(project: NodeProject, script: str) -> str:
+    if project.package_manager in ("pnpm", "yarn"):
+        return f"/work/.nexus/bin/{project.package_manager} run {shlex.quote(script)}"
+    return f"npm run {shlex.quote(script)}"
+
+
+def node_steps(project: NodeProject, deep: bool) -> list[ScanStep]:
+    d = shlex.quote(project.path or ".")
+    label = project.path or "."
+    group = f"node:{label}"
+    steps = [ScanStep(f"node-install:{label}", NODE_IMAGE,
+                      f"cd {d} && {_pm_install(project)}", network=True, required=True,
+                      parser=_deps_parser("node"), timeout_s=1200, group=group,
+                      analysis=False)]
+    if project.package_manager == "npm" and project.has_lockfile:
+        steps.append(ScanStep(f"npm-audit:{label}", NODE_IMAGE,
+                              f"cd {d} && npm audit --json --omit=dev || true",
+                              network=True, parser=parse_npm_audit, timeout_s=300,
+                              group=group))
+    if project.has_typescript and project.has_tsconfig:
+        steps.append(ScanStep(f"tsc:{label}", NODE_IMAGE,
+                              f"cd {d} && ./node_modules/.bin/tsc --noEmit --pretty false "
+                              "-p tsconfig.json 2>&1", network=False, parser=parse_tsc,
+                              group=group))
+    if project.has_eslint:
+        steps.append(ScanStep(f"eslint:{label}", NODE_IMAGE,
+                              f"cd {d} && ./node_modules/.bin/eslint . -f json "
+                              "--no-error-on-unmatched-pattern 2>/dev/null || true",
+                              network=False, parser=parse_eslint, group=group))
+    if project.test_runner:
+        steps.append(ScanStep(f"node-test:{label}", NODE_IMAGE,
+                              f"cd {d} && {_run_script(project, 'test')} 2>&1",
+                              network=False, parser=parse_node_test, group=group))
+    if deep and "build" in project.scripts:
+        steps.append(ScanStep(f"node-build:{label}", NODE_IMAGE,
+                              f"cd {d} && {_run_script(project, 'build')} 2>&1",
+                              network=False, parser=parse_node_build, timeout_s=1200,
+                              group=group))
+    return steps
+
+
+_TSC_LINE = re.compile(r"^(?P<file>[^(\n]+)\((?P<line>\d+),\d+\): error (?P<code>TS\d+): "
+                       r"(?P<msg>.+)$", re.MULTILINE)
+
+
+def parse_tsc(step: StepResult, project: str) -> list[Finding]:
+    prefix = f"{project}/" if project else ""
+    out = [Finding("tsc", m["code"], "high", "confirmed", "type", _msg(m["msg"]),
+                   prefix + _rel(m["file"].strip()), int(m["line"]))
+           for m in _TSC_LINE.finditer(step.stdout)]
+    if not out and not step.ok and "error" in step.stdout.lower():
+        out.append(Finding("tsc", "tsc-failed", "medium", "probable", "type",
+                           _msg(_tail(step)), project or None))
+    return out[:MAX_FINDINGS_PER_TOOL]
+
+
+_ESLINT_BUG_RULES = {"no-undef", "no-unreachable", "no-dupe-keys", "no-dupe-args",
+                     "no-func-assign", "no-import-assign", "no-const-assign",
+                     "react-hooks/rules-of-hooks", "no-self-assign", "use-isnan",
+                     "valid-typeof", "no-unsafe-finally", "getter-return", "no-cond-assign"}
+
+
+def parse_eslint(step: StepResult, _project: str) -> list[Finding]:
+    start = step.stdout.find("[")
+    try:
+        files = json.loads(step.stdout[start:]) if start >= 0 else []
+    except ValueError:
+        return []
+    out: list[Finding] = []
+    for f in files:
+        for m in f.get("messages") or []:
+            rule = str(m.get("ruleId") or "parse-error")
+            if rule == "parse-error" and m.get("fatal"):
+                sev, conf = "high", "confirmed"
+            elif rule in _ESLINT_BUG_RULES and m.get("severity") == 2:
+                sev, conf = "medium", "probable"
+            else:
+                sev, conf = "low", "smell"
+            out.append(Finding("eslint", rule, sev, conf, "lint", _msg(str(m.get("message"))),
+                               _rel(str(f.get("filePath", ""))), m.get("line")))
+            if len(out) >= MAX_FINDINGS_PER_TOOL:
+                return out
+    return out
+
+
+def parse_npm_audit(step: StepResult, project: str) -> list[Finding]:
+    start = step.stdout.find("{")
+    try:
+        data = json.loads(step.stdout[start:]) if start >= 0 else {}
+    except ValueError:
+        return []
+    out: list[Finding] = []
+    for name, vuln in (data.get("vulnerabilities") or {}).items():
+        sev = {"critical": "critical", "high": "high", "moderate": "medium"}.get(
+            str(vuln.get("severity")), "low")
+        if sev == "low":
+            continue
+        fix = vuln.get("fixAvailable")
+        fix_text = "fix available" if fix else "no fix available"
+        out.append(Finding("npm-audit", f"vuln:{name}", sev, "probable", "dependency",
+                           _msg(f"{name} {vuln.get('range', '')} - {fix_text}"),
+                           f"{project}/package.json" if project else "package.json", None))
+    return out[:MAX_FINDINGS_PER_TOOL]
+
+
+def parse_node_test(step: StepResult, project: str) -> list[Finding]:
+    if step.ok:
+        return []
+    rule = "timeout" if step.timed_out else "test-failure"
+    return [Finding("node-test", rule, "high", "probable", "test",
+                    _msg(f"test script failed (offline sandbox): {_tail(step)}"),
+                    project or None)]
+
+
+def parse_node_build(step: StepResult, project: str) -> list[Finding]:
+    if step.ok:
+        return []
+    return [Finding("node-build", "build-failure", "high", "probable", "build",
+                    _msg(f"build failed in offline sandbox: {_tail(step)}"), project or None)]
+
+
+def _deps_parser(kind: str) -> Parser:
+    def parse(step: StepResult, project: str) -> list[Finding]:
+        text = step.stdout + step.stderr
+        if step.ok and "NEXUS_DEPS_FAILED" not in text:
+            return []
+        return [Finding(f"{kind}-install", "dependency-install-failed", "medium", "probable",
+                        "environment", _msg(f"dependency installation failed: {_tail(step)}"),
+                        project or None)]
+    return parse

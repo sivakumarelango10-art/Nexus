@@ -191,6 +191,27 @@ def test_api_endpoints(db, fake_portfolio, tmp_path) -> None:  # type: ignore[no
         assert http.get("/api/audit/verify").json()["ok"] is True
         assert http.delete("/api/repositories").status_code == 405
 
+        # scans + findings
+        from nexus.db.models import RepositoryScan, ScanFinding
+
+        with db.session() as s:
+            repo = s.scalars(select(Repository).where(Repository.name == "agent-sinc")).one()
+            scan = RepositoryScan(repository_id=repo.id, status="partial", health_score=88,
+                                  summary={"total": 2, "coverage": 0.5}, steps=[])
+            s.add(scan)
+            s.flush()
+            for conf, rule in (("confirmed", "TS2322"), ("smell", "F401")):
+                s.add(ScanFinding(scan_id=scan.id, repository_id=repo.id, tool="t", rule=rule,
+                                  severity="high", confidence=conf, category="type",
+                                  message="m", fingerprint=rule))
+        base = f"/api/repositories/{OWNER}/agent-sinc"
+        scans = http.get(f"{base}/scans").json()
+        assert scans[0]["status"] == "partial" and scans[0]["summary"]["coverage"] == 0.5
+        assert [f["rule"] for f in http.get(f"{base}/findings").json()] == ["TS2322"]
+        assert len(http.get(f"{base}/findings", params={"min_confidence": "info"}).json()) == 2
+        assert http.get(f"{base}/findings", params={"min_confidence": "x"}).status_code == 422
+        assert http.get(f"/api/repositories/{OWNER}/nope/scans").status_code == 404
+
 
 async def test_stack_scan_drives_categorisation(db, fake_portfolio) -> None:  # type: ignore[no-untyped-def]
     fake = fake_portfolio()
