@@ -82,6 +82,8 @@ class Settings:
     cycle_time: str = "02:00"
     cycle_grace_hours: float = 6.0
     cycle_stale_minutes: int = 20
+    cycle_auto_recover: bool = False
+    cycle_catchup_hours: float = 18.0
     api_token: str | None = field(default=None, repr=False)
     # Raw merged environment (may contain API keys): never printed.
     env: Mapping[str, str] = field(default_factory=dict, repr=False, compare=False)
@@ -158,6 +160,8 @@ class Settings:
             cycle_time=(merged.get("NEXUS_CYCLE_TIME") or "02:00").strip(),
             cycle_grace_hours=float(merged.get("NEXUS_CYCLE_GRACE_HOURS") or 6),
             cycle_stale_minutes=int(merged.get("NEXUS_CYCLE_STALE_MINUTES") or 20),
+            cycle_auto_recover=_bool(merged.get("NEXUS_CYCLE_AUTO_RECOVER"), False),
+            cycle_catchup_hours=float(merged.get("NEXUS_CYCLE_CATCHUP_HOURS") or 18),
             api_token=(merged.get("NEXUS_API_TOKEN") or "").strip() or None,
             env=dict(merged),
         )

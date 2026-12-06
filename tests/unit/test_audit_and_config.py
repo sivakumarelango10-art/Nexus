@@ -66,3 +66,15 @@ def test_invalid_auth_mode_rejected(tmp_path) -> None:  # type: ignore[no-untype
 
     with pytest.raises(ValueError):
         Settings.load(env={"GITHUB_AUTH_MODE": "root"}, root=tmp_path)
+
+
+def test_recovery_settings_defaults_and_overrides(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    default = Settings.load(env={}, root=tmp_path)
+    assert default.cycle_auto_recover is False
+    assert default.cycle_catchup_hours == 18.0
+    custom = Settings.load(
+        env={"NEXUS_CYCLE_AUTO_RECOVER": "true", "NEXUS_CYCLE_CATCHUP_HOURS": "12"},
+        root=tmp_path,
+    )
+    assert custom.cycle_auto_recover is True
+    assert custom.cycle_catchup_hours == 12.0

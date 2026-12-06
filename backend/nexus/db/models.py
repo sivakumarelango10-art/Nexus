@@ -334,7 +334,8 @@ class CycleRun(Base):
     __tablename__ = "cycle_runs"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    trigger: Mapped[str] = mapped_column(String(16), default="manual")  # scheduled|manual
+    trigger: Mapped[str] = mapped_column(String(16), default="manual")  # scheduled|manual|recovery
+    scheduled_slot: Mapped[str | None] = mapped_column(String(16), index=True)
     # running|succeeded|failed|interrupted|skipped
     status: Mapped[str] = mapped_column(String(16), default="running", index=True)
     pid: Mapped[int | None] = mapped_column(Integer)

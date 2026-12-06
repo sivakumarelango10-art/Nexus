@@ -50,8 +50,9 @@ When it runs (measured on this machine, 2026-12-06):
 - **Not on battery.** It won't start on battery, and a running cycle stops if the laptop is
   unplugged (Windows defaults).
 - **Docker Desktop must be running,** or scans fail. Enable "Start Docker Desktop when you sign in".
-- **Limits:** at most 6 hours per run, and one instance at a time.
-- **Remove it:** `Unregister-ScheduledTask -TaskName 'NEXUS AI daily cycle' -Confirm:$false`
+- **Limits:** at most 6 hours per run (`PT6H`), `MultipleInstances=IgnoreNew`, standard `InteractiveToken` (`Limited` run level, non-elevated).
+- **Health-check logon task:** `scripts/windows/register_daily_task.ps1 -HealthCheckAtLogon` registers **"NEXUS AI health check"** with a per-user `LogonTrigger` (`InteractiveToken`, `Limited` run level), `AllowStartIfOnBatteries=true`, `StopIfGoingOnBatteries=false`, `StartWhenAvailable=true`, `MultipleInstances=IgnoreNew`, and a 10-minute limit (`PT10M`). Its 60-second delay runs via `Start-Sleep -Seconds 60` inside the PowerShell action rather than `LogonTrigger.Delay`. Both scheduled tasks append to `data/logs/scheduler.log` (unrotated).
+- **Remove them:** `Unregister-ScheduledTask -TaskName 'NEXUS AI daily cycle' -Confirm:$false` and `Unregister-ScheduledTask -TaskName 'NEXUS AI health check' -Confirm:$false`
 
 ## 3c. Failure notifications
 NEXUS raises an alert for events that need you, not for every log line:
@@ -130,16 +131,21 @@ missed run stays quiet; a *new* event of the same kind alerts again.
 
 ### Missed and interrupted runs
 Every cycle writes a `cycle_runs` row (`running` → `succeeded` / `failed` / `interrupted` /
-`skipped`) with its process id and a 30-second heartbeat, and holds a database lock so two cycles
-never run together. `uv run nexus health-check` (also run by the API at start and every 5 minutes,
-and at the start of every cycle) then:
-- marks a `running` row whose process no longer exists as **interrupted** (never as succeeded),
-  releases its lock and alerts;
-- warns when the process exists but the heartbeat is older than `NEXUS_CYCLE_STALE_MINUTES`;
-- reports each scheduled slot (`NEXUS_CYCLE_TIME`, local time) with no cycle started within
-  `NEXUS_CYCLE_GRACE_HOURS` as **missed**, once per day. Only slots after monitoring began are
-  judged, and at most the last 7 days;
-- reports jobs whose worker lease expired.
+`skipped`) with its process id, optional `scheduled_slot`, and a 30-second heartbeat, and holds
+a database lock so two cycles never run together. `uv run nexus health-check` (also run by the API
+at start and every 5 minutes, and at the start of every cycle) distinguishes interrupted vs missed
+cycles:
+- **Interrupted (`cycle_interrupted`):** marks a `running` row whose process no longer exists as
+  `interrupted` (never as `succeeded`), releases its lock, raises a `cycle_interrupted` alert, and
+  reports it in `interrupted_runs`. A slot whose cycle started and was interrupted is not reported
+  as `cycle_missed`.
+- **Unresponsive (`cycle_unresponsive`):** warns when the process exists but the heartbeat is older
+  than `NEXUS_CYCLE_STALE_MINUTES`.
+- **Missed (`cycle_missed`):** reports each scheduled slot (`NEXUS_CYCLE_TIME`, local time) with no
+  non-skipped cycle starting in or overlapping `[slot - 5m, slot + grace]` (`NEXUS_CYCLE_GRACE_HOURS`)
+  as `missed`, once per day (`dedupe_key=cycle-missed:YYYY-MM-DD`). Only slots after monitoring
+  began are judged, and at most the last 7 days.
+- **Stalled worker jobs (`worker_crash`):** reports jobs whose worker lease expired.
 
 Sleep is detected too: a gap between heartbeats is recorded in the run's summary.
 After a Windows restart: register the sign-in check so it runs as soon as you log on:
@@ -147,8 +153,28 @@ After a Windows restart: register the sign-in check so it runs as soon as you lo
 scripts\windows\register_daily_task.ps1 -At 02:00 -HealthCheckAtLogon
 ```
 Without it, the check still runs with the next cycle (the catch-up run that `StartWhenAvailable`
-starts after sign-in) or whenever the API starts. To recover from a missed or interrupted run,
-run a cycle by hand; it re-queues anything left over:
+starts after sign-in) or whenever the API starts.
+
+#### Missed-cycle recovery design & safeguards
+`NEXUS_CYCLE_AUTO_RECOVER` defaults to **`false`**, so `nexus health-check` and the API health loop
+only diagnose and alert without automatically rerunning cycles until you explicitly opt in.
+When enabled (`NEXUS_CYCLE_AUTO_RECOVER=true`) or invoked manually (`uv run nexus health-check --recover`),
+`recover_missed_cycles` enforces all of the following safeguards:
+1. **Emergency stop:** blocked whenever `data/STOP` exists (`emergency_stop`).
+2. **Duplicate cycle prevention:** blocked if `cycle_lock` or any alive `running` cycle exists
+   (`cycle_already_running`), and guarded by an atomic per-slot `system_state` claim
+   (`cycle_recovery:YYYY-MM-DD`) so concurrent processes or retries never run two catch-up cycles
+   for the same slot (`already_attempted` / `duplicate_blocked`).
+3. **Never rerun completed cycles:** blocked if any `succeeded` `CycleRun` already completed for that
+   slot (`already_completed`, whether `scheduled`, `manual`, or `recovery`).
+4. **Configurable catch-up window:** only runs inside `(slot + NEXUS_CYCLE_GRACE_HOURS, slot + NEXUS_CYCLE_CATCHUP_HOURS]`
+   (default `18` hours from `NEXUS_CYCLE_TIME`; must exceed `NEXUS_CYCLE_GRACE_HOURS`), otherwise
+   blocked (`outside_catchup_window` or `catchup_window_disabled`).
+5. **Interrupted cycles kept separate:** interrupted runs appear in `interrupted_runs` (not
+   `missed_slots`); leftover jobs from an interrupted cycle are re-queued by expired-lease recovery
+   when you run `uv run nexus cycle` or `uv run nexus worker`.
+
+To recover manually at any time:
 ```powershell
 uv run nexus cycle
 ```
@@ -214,9 +240,20 @@ Remove-Item Env:NEXUS_DATA_DIR; Remove-Item -Recurse -Force $tmp
    Jobs that were running after the backup was taken are re-queued automatically when their
    lease expires.
 
-## 4. Dashboard
-- `scripts/windows/start_nexus.ps1` starts the API (`nexus serve`, port 8765) and the built
-  dashboard (`npm run start`, port 3000).
+## 4. Dashboard & Sign-In Startup
+- The API (`nexus serve`, port `8765`) and dashboard (`next start`, port `3000`) do **not**
+  auto-start at Windows sign-in by default; start them manually or opt in to a Startup shortcut.
+- `scripts/windows/start_nexus.ps1` acquires a per-user Windows mutex (`Local\NexusAiStartupLock`),
+  checks whether port `8765` (`/api/health` returning `status=ok`, `database=ok`) and port `3000`
+  (HTTP `200`) are already healthy before launching missing services, logs to `data/logs/api.log`,
+  `data/logs/dashboard.log`, and `data/logs/startup.log`, and exits non-zero if health checks fail.
+  Use `-NoBrowser` for background/sign-in runs or `-CheckOnly` for a read-only health check.
+- To enable automatic sign-in startup of the API and dashboard (creates a Startup-folder shortcut
+  `NEXUS AI.lnk` running `start_nexus.ps1 -NoBrowser`, avoiding Task Scheduler job-object teardown):
+  ```powershell
+  scripts\windows\register_startup_task.ps1
+  ```
+  Remove it with `scripts\windows\register_startup_task.ps1 -Unregister`.
 - The dashboard server reads `NEXUS_API_URL` (default `http://127.0.0.1:8765`) and
   `NEXUS_API_TOKEN` at runtime, so the browser never sees the token.
 - Rendering:

@@ -1,16 +1,151 @@
 <#
 .SYNOPSIS
-  Starts the NEXUS API (127.0.0.1:8765) and the command-center dashboard (localhost:3000).
+  Safely starts the NEXUS API (127.0.0.1:8765) and dashboard (localhost:3000) without duplicates.
+.DESCRIPTION
+  Acquires a per-user Windows mutex, checks whether the API and dashboard are already listening
+  and healthy, launches only missing services, and polls both health endpoints before exiting.
+  Use -NoBrowser for unattended/sign-in startup, or -CheckOnly to verify health without launching.
 #>
-param([string]$Root = (Resolve-Path "$PSScriptRoot\..\..").Path)
+param(
+    [string]$Root = (Resolve-Path "$PSScriptRoot\..\..").Path,
+    [switch]$NoBrowser,
+    [switch]$CheckOnly,
+    [int]$TimeoutSeconds = 30
+)
 $ErrorActionPreference = "Stop"
-Start-Process -WorkingDirectory $Root -WindowStyle Minimized powershell.exe `
-    -ArgumentList "-NoProfile", "-Command", "uv run nexus serve"
-$dash = Join-Path $Root "apps\dashboard"
-if (-not (Test-Path (Join-Path $dash ".next\BUILD_ID"))) {
-    Push-Location $dash; npm ci; npm run build; Pop-Location
+
+function Read-DotEnvValue([string]$EnvPath, [string]$Key, [string]$Default) {
+    $fromProcess = [Environment]::GetEnvironmentVariable($Key)
+    if (-not [string]::IsNullOrWhiteSpace($fromProcess)) { return $fromProcess.Trim() }
+    if (Test-Path -LiteralPath $EnvPath) {
+        foreach ($raw in [System.IO.File]::ReadAllLines($EnvPath, [System.Text.Encoding]::UTF8)) {
+            $line = $raw.Trim()
+            if (-not $line -or $line.StartsWith("#") -or -not $line.Contains("=")) { continue }
+            $parts = $line.Split("=", 2)
+            if ($parts[0].Trim() -eq $Key) {
+                $val = $parts[1].Trim().Trim("'`"")
+                if (-not [string]::IsNullOrWhiteSpace($val)) { return $val }
+            }
+        }
+    }
+    return $Default
 }
-Start-Process -WorkingDirectory $dash -WindowStyle Minimized powershell.exe `
-    -ArgumentList "-NoProfile", "-Command", "npm run start"
-Start-Sleep -Seconds 4
-Start-Process "http://localhost:3000"
+
+function Get-ListeningPid([int]$Port) {
+    $conn = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if ($null -ne $conn) { return [int]$conn.OwningProcess }
+    return $null
+}
+
+function Test-ApiHealth([string]$ApiHost, [int]$ApiPort) {
+    try {
+        $resp = Invoke-RestMethod -Uri "http://${ApiHost}:${ApiPort}/api/health" -TimeoutSec 2
+        return ($resp.status -eq "ok" -and $resp.database -eq "ok")
+    } catch {
+        return $false
+    }
+}
+
+function Test-DashboardHealth {
+    try {
+        $resp = Invoke-WebRequest -UseBasicParsing -Uri "http://localhost:3000" -TimeoutSec 2
+        return ($resp.StatusCode -eq 200)
+    } catch {
+        return $false
+    }
+}
+
+$envFile = Join-Path $Root ".env"
+$apiHost = Read-DotEnvValue $envFile "NEXUS_API_HOST" "127.0.0.1"
+$apiPort = [int](Read-DotEnvValue $envFile "NEXUS_API_PORT" "8765")
+$dashDir = Join-Path $Root "apps\dashboard"
+$logDir = Join-Path $Root "data\logs"
+New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+$startupLog = Join-Path $logDir "startup.log"
+
+if ($CheckOnly) {
+    $apiOk = Test-ApiHealth $apiHost $apiPort
+    $dashOk = Test-DashboardHealth
+    $out = [ordered]@{
+        mode = "check_only"
+        api = @{ host = $apiHost; port = $apiPort; pid = (Get-ListeningPid $apiPort); healthy = $apiOk }
+        dashboard = @{ port = 3000; pid = (Get-ListeningPid 3000); healthy = $dashOk }
+        healthy = ($apiOk -and $dashOk)
+    } | ConvertTo-Json -Depth 4
+    Write-Output $out
+    if (-not ($apiOk -and $dashOk)) { exit 1 }
+    exit 0
+}
+
+$mutex = New-Object System.Threading.Mutex($false, "Local\NexusAiStartupLock")
+$locked = $false
+try {
+    $locked = $mutex.WaitOne([TimeSpan]::FromSeconds(15))
+    if (-not $locked) {
+        throw "Another NEXUS startup instance holds Local\NexusAiStartupLock."
+    }
+
+    $apiAction = "already_running"
+    if (-not (Test-ApiHealth $apiHost $apiPort)) {
+        $existingApiPid = Get-ListeningPid $apiPort
+        if ($null -ne $existingApiPid) {
+            throw "Port $apiPort is already in use by PID $existingApiPid, but /api/health is unhealthy."
+        }
+        $uv = (Get-Command uv -ErrorAction Stop).Source
+        $apiLog = Join-Path $logDir "api.log"
+        $apiCmd = "Set-Location -LiteralPath '$Root'; & '$uv' run nexus serve *>> '$apiLog'"
+        Start-Process -WorkingDirectory $Root -WindowStyle Hidden powershell.exe `
+            -ArgumentList "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", $apiCmd | Out-Null
+        $apiAction = "started"
+    }
+
+    $dashAction = "already_running"
+    if (-not (Test-DashboardHealth)) {
+        $existingDashPid = Get-ListeningPid 3000
+        if ($null -ne $existingDashPid) {
+            throw "Port 3000 is already in use by PID $existingDashPid, but http://localhost:3000 is unhealthy."
+        }
+        if (-not (Test-Path (Join-Path $dashDir ".next\BUILD_ID"))) {
+            Push-Location $dashDir
+            try { npm ci; npm run build } finally { Pop-Location }
+        }
+        $npm = (Get-Command npm.cmd -ErrorAction Stop).Source
+        $dashLog = Join-Path $logDir "dashboard.log"
+        $dashCmd = "Set-Location -LiteralPath '$dashDir'; & '$npm' run start *>> '$dashLog'"
+        Start-Process -WorkingDirectory $dashDir -WindowStyle Hidden powershell.exe `
+            -ArgumentList "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", $dashCmd | Out-Null
+        $dashAction = "started"
+    }
+
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $apiOk = $false
+    $dashOk = $false
+    do {
+        if (-not $apiOk) { $apiOk = Test-ApiHealth $apiHost $apiPort }
+        if (-not $dashOk) { $dashOk = Test-DashboardHealth }
+        if ($apiOk -and $dashOk) { break }
+        Start-Sleep -Milliseconds 500
+    } while ((Get-Date) -lt $deadline)
+
+    $summary = [ordered]@{
+        timestamp = (Get-Date).ToString("o")
+        api = @{ action = $apiAction; host = $apiHost; port = $apiPort; pid = (Get-ListeningPid $apiPort); healthy = $apiOk }
+        dashboard = @{ action = $dashAction; port = 3000; pid = (Get-ListeningPid 3000); healthy = $dashOk }
+        healthy = ($apiOk -and $dashOk)
+    }
+    $json = $summary | ConvertTo-Json -Depth 4 -Compress
+    Add-Content -Path $startupLog -Value $json -Encoding UTF8
+    Write-Output ($summary | ConvertTo-Json -Depth 4)
+
+    if (-not ($apiOk -and $dashOk)) {
+        throw "NEXUS startup health check failed within ${TimeoutSeconds}s (api=$apiOk, dashboard=$dashOk)."
+    }
+
+    if (-not $NoBrowser) {
+        Start-Process "http://localhost:3000"
+    }
+} finally {
+    if ($locked) { $mutex.ReleaseMutex() }
+    $mutex.Dispose()
+}

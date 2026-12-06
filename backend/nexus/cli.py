@@ -299,10 +299,19 @@ def _notify_cmd(settings: Settings, db: Database, args: argparse.Namespace) -> i
         severity_of,
         to_dict,
     )
-    from nexus.orchestrator.cycle import check_cycle_health
+    from nexus.orchestrator.cycle import assess_recovery, check_cycle_health, recover_missed_cycles
 
     if args.command == "health-check":
-        print(json.dumps({"health": check_cycle_health(db, settings),
+        allow_recover = bool(getattr(args, "recover", False))
+        if settings.cycle_auto_recover or allow_recover:
+            rec = asyncio.run(recover_missed_cycles(db, settings, allow_disabled=allow_recover))
+            health = rec["health"]
+            recovery = {k: v for k, v in rec.items() if k not in ("health",)}
+        else:
+            health = check_cycle_health(db, settings)
+            recovery = {"action": "disabled", "recovered_slot": None, "exit_code": None,
+                        "plan": assess_recovery(db, settings)}
+        print(json.dumps({"health": health, "recovery": recovery,
                           "delivery": deliver_pending(db, settings)}))
         return 0
     if args.action == "list":
@@ -418,8 +427,10 @@ def main(argv: list[str] | None = None) -> int:
     nt.add_argument("--id", type=int, action="append", help="notification id(s) for ack")
     nt.add_argument("--all", action="store_true", help="ack: every unacknowledged alert")
     nt.add_argument("--severity", default="WARNING", help="test: INFO..CRITICAL")
-    sub.add_parser("health-check", help="detect missed/interrupted cycles and stalled jobs, "
-                                        "then deliver pending alerts")
+    hc = sub.add_parser("health-check", help="detect missed/interrupted cycles and stalled jobs, "
+                                             "then deliver pending alerts")
+    hc.add_argument("--recover", action="store_true",
+                    help="run missed-cycle catch-up if eligible inside the catch-up window")
     wk = sub.add_parser("worker", help="run queued jobs until the queue is empty")
     wk.add_argument("--max-jobs", type=int, default=None)
     jb = sub.add_parser("jobs", help="list recent jobs")
