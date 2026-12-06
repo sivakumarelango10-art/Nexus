@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import re
 from collections.abc import Callable
@@ -64,6 +65,8 @@ class FakeGitHub:
     requests: list[httpx.Request] = field(default_factory=list)
     fail_once: dict[str, int] = field(default_factory=dict)
     exhaust_on: str | None = None  # path at which the server suddenly reports 0 remaining
+    files: dict[str, dict[str, str]] = field(default_factory=dict)  # full_name -> path -> text
+    extra_paths: dict[str, list[str]] = field(default_factory=dict)  # tree-only paths
 
     def _resp(
         self, status: int, body: Any, headers: dict[str, str] | None = None
@@ -127,6 +130,19 @@ class FakeGitHub:
                 return self._resp(200, [{"name": "main"}], {"link": f'<{last}>; rel="last"'})
             if rest == "/pulls":
                 return self._resp(200, [{"number": 1}])
+            if rest.startswith("/git/trees/"):
+                if empty:
+                    return self._resp(409, {"message": "Git Repository is empty."})
+                files = self.files.get(full, {})
+                return self._resp(200, {"truncated": False, "tree": [
+                    {"path": p, "type": "blob"} for p in [*files, *self.extra_paths.get(full, [])]
+                ]})
+            if rest.startswith("/contents/"):
+                content = self.files.get(full, {}).get(rest.removeprefix("/contents/"))
+                if content is None:
+                    return self._resp(404, {"message": "Not Found"})
+                return self._resp(200, {"encoding": "base64", "size": len(content),
+                                        "content": base64.b64encode(content.encode()).decode()})
             if rest == "/actions/workflows":
                 return self._resp(200, {"total_count": 0 if empty else 2, "workflows": []})
         return self._resp(404, {"message": "Not Found"})
@@ -155,5 +171,15 @@ def fake_portfolio() -> Callable[[], FakeGitHub]:
             repo_json("old-site", rid=4, archived=True, language="HTML"),
             repo_json("forked-lib", rid=5, fork=True, language="Go"),
             repo_json("empty-repo", rid=6, language=None),
-        ], empty_repos={f"{OWNER}/empty-repo"})
+        ], empty_repos={f"{OWNER}/empty-repo"}, files={
+            f"{OWNER}/agent-sinc": {
+                "backend/requirements.txt": "fastapi==0.115\nopenai>=1.0\n",
+                "frontend/package.json": json.dumps(
+                    {"dependencies": {"next": "15", "react": "19"}}),
+            },
+            f"{OWNER}/storeside": {
+                "package.json": json.dumps({"dependencies": {"next": "15", "react": "19"},
+                                            "devDependencies": {"tailwindcss": "4"}}),
+            },
+        }, extra_paths={f"{OWNER}/storeside": ["node_modules/three/package.json"]})
     return make

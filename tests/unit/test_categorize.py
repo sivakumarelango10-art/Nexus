@@ -81,3 +81,96 @@ def test_operational_old_push_is_experimental() -> None:
 def test_operational_nexus_created_topic() -> None:
     s = replace(snap(), topics=["nexus-created"])
     assert classify_operational(s, OWNER, NOW).value == "nexus_created"
+
+
+# --- Regression cases modelled on the owner's real portfolio (no descriptions/topics) -----
+
+
+def test_camel_case_name_reveals_ai() -> None:
+    # MaamAI: Python 57 % + TypeScript 40 %, no description
+    c = categorize(snap(name="MaamAI", language="Python"), {"Python": 57, "TypeScript": 40})
+    assert c.value == "ai_application"
+    assert c.confidence <= 0.5  # name-only evidence stays low confidence
+
+
+def test_markup_does_not_drown_python_backend() -> None:
+    # StoreFlow-like: Python 74 %, TypeScript 25 %, a little HTML/CSS
+    c = categorize(snap(name="StoreFlow", language="Python"),
+                   {"Python": 74, "TypeScript": 25, "HTML": 1})
+    assert c.value != "web_application" or c.confidence < 0.5
+    c2 = categorize(snap(name="StoreFlow", language="Python"),
+                    {"Python": 74, "TypeScript": 25}, ["dep:fastapi", "dep:sqlalchemy"])
+    assert c2.value == "backend_system"
+
+
+def test_ai_dependency_outranks_nextjs_frontend() -> None:
+    signals = ["dep:next", "dep:react", "dep:tailwindcss", "dep:openai"]
+    c = categorize(snap(name="theervu", language="TypeScript"), {"TypeScript": 95}, signals)
+    assert c.value == "ai_application"
+    assert c.confidence >= 0.6
+    assert "dep:openai" in c.reasons
+
+
+def test_three_d_dependencies_win() -> None:
+    signals = ["dep:next", "dep:react", "dep:three", "dep:@react-three/fiber", "file:glb"]
+    c = categorize(snap(name="hydrotwin", language="TypeScript"), {"TypeScript": 92}, signals)
+    assert c.value == "three_d_application"
+
+
+def test_java_spring_is_backend() -> None:
+    c = categorize(snap(name="smart-travel", language="Java"),
+                   {"Java": 68, "TypeScript": 30}, ["dep:spring-boot", "dep:react"])
+    assert c.value == "backend_system"
+
+
+def test_plain_nextjs_site_stays_web() -> None:
+    c = categorize(snap(name="restaurant", language="TypeScript"), {"TypeScript": 94},
+                   ["dep:next", "dep:react", "dep:tailwindcss"])
+    assert c.value == "web_application"
+    assert c.confidence >= 0.6
+
+
+def test_static_html_site_is_web() -> None:
+    c = categorize(snap(name="tamizharasi", language="HTML"), {"HTML": 100})
+    assert c.value == "web_application"
+
+
+def test_name_with_3d_suffix() -> None:
+    c = categorize(snap(name="Hermes3D", language="TypeScript"), {"TypeScript": 93})
+    assert c.value == "three_d_application"
+
+
+def test_single_weak_ai_dependency_does_not_override() -> None:
+    # tiktoken alone (weight 3) is not enough specialised evidence to beat a clear web app
+    c = categorize(snap(name="shop", language="TypeScript"), {"TypeScript": 98},
+                   ["dep:next", "dep:react", "dep:tiktoken"])
+    assert c.value == "web_application"
+
+
+def test_single_plain_three_does_not_override_spring_backend() -> None:
+    # smart-travel: Spring Boot + React with a lone `three` dependency
+    c = categorize(snap(name="smart-travel", language="Java"), {"Java": 68, "TypeScript": 30},
+                   ["dep:spring-boot", "dep:react", "dep:vite", "dep:three"])
+    assert c.value == "backend_system"
+    assert "three_d_application" in c.tags
+
+
+def test_multi_stack_repo_gets_secondary_tags() -> None:
+    # AgentHQ: R3F frontend + FastAPI backend
+    c = categorize(snap(name="AgentHQ", language="Python"), {"Python": 82, "TypeScript": 9},
+                   ["dep:@react-three/fiber", "dep:@react-three/drei", "dep:three",
+                    "dep:fastapi", "dep:uvicorn", "dep:sqlalchemy", "dep:react"])
+    assert c.value == "three_d_application"
+    assert "backend_system" in c.tags
+
+
+def test_mcp_counts_as_ai_evidence() -> None:
+    c = categorize(snap(name="tooling", language="Python"), {"Python": 100},
+                   ["dep:@modelcontextprotocol/sdk"])
+    assert c.value == "ai_application"
+
+
+def test_tags_never_repeat_primary() -> None:
+    c = categorize(snap(name="restaurant", language="TypeScript"), {"TypeScript": 94},
+                   ["dep:next", "dep:react"])
+    assert c.value not in c.tags

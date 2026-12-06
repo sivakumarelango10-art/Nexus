@@ -1,6 +1,8 @@
 # NEXUS AI — Data Model
 
 Storage: SQLite at `data/database/nexus.db` (WAL mode), accessed through SQLAlchemy 2.0.
+Schema upgrades are additive only: new nullable columns are added automatically on start;
+anything else (drops, renames, NOT NULL) requires an explicit migration.
 Every mutating action also writes an `audit_logs` row.
 
 ## 1. Implemented in Phase 1
@@ -21,7 +23,9 @@ One row per repository ever seen. Never deleted — a repository that disappears
 | `last_commit_sha`, `last_commit_at`, `last_commit_message` | Tip of default branch |
 | `pushed_at`, `github_created_at`, `github_updated_at` | |
 | `can_push`, `can_admin` | NULL when unknown (anonymous mode) → treated as read-only |
-| `category`, `category_confidence`, `category_reasons` (JSON) | Deterministic rules |
+| `stack_signals` (JSON) | `dep:*`, `file:*`, `dir:*`, `manifest:*` from the file tree + up to 4 manifests; NULL = not scanned |
+| `category`, `category_confidence`, `category_reasons` (JSON) | Deterministic rules (dependencies > languages by share > name keywords) |
+| `category_tags` (JSON) | Secondary categories for multi-stack repos (e.g. 3D app with a FastAPI backend) |
 | `operational_class`, `operational_reasons` (JSON) | active_development, stable_production, experimental, archived, read_only, restricted, nexus_created |
 | `classification_override` | Owner override; wins over the computed class |
 | `access_status` | `accessible` or `missing` |

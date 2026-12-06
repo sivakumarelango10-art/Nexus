@@ -27,7 +27,7 @@ Pagination follows the `Link: rel="next"` header (100 per page, hard cap 50 page
 **Missing / revoked detection** only marks repositories missing *within the scope that was observed*:
 an anonymous run never marks a private repository missing just because it couldn't see it.
 
-## 3. Enrichment (per repository, 5 GET calls)
+## 3. Enrichment (per repository, 6 GET calls + up to 4 manifest reads)
 
 | Data | Call |
 |---|---|
@@ -36,12 +36,15 @@ an anonymous run never marks a private repository missing just because it couldn
 | Branch count | `GET /repos/:o/:r/branches?per_page=1` → `Link rel="last"` page number |
 | Open PR count | `GET /repos/:o/:r/pulls?state=open&per_page=1` → same technique |
 | Workflow count | `GET /repos/:o/:r/actions/workflows?per_page=1` → `total_count` |
+| File tree (stack markers) | `GET /repos/:o/:r/git/trees/:branch?recursive=1` |
+| Dependency manifests (≤ 4, ≤ 200 KB, depth ≤ 2, vendored dirs skipped) | `GET /repos/:o/:r/contents/:path?ref=:branch` |
 
 Empty repositories (404/409) are handled and recorded, not treated as failures.
 
 **Rate budget.** The client records `X-RateLimit-Remaining` on every response. Enrichment stops when
 remaining ≤ reserve (default 10) and leaves the rest `pending`; the next run continues with the
-stalest repositories first. Authenticated: 5,000/h ≫ 41 repos × 5 calls. Anonymous: ~11 repos per hour.
+stalest repositories first. Authenticated: 5,000/h ≫ 42 repos × ≤10 calls (measured: 306 calls for
+a full pass). Anonymous: ~5 repos per hour.
 
 ## 4. Error handling
 

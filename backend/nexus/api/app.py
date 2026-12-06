@@ -61,6 +61,8 @@ class RepositoryOut(BaseModel):
     category: str
     category_confidence: float
     category_reasons: list[str]
+    category_tags: list[str] | None
+    stack_signals: list[str] | None
     operational_class: str
     operational_reasons: list[str]
     classification_override: str | None

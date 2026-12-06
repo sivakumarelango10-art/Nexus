@@ -6,7 +6,7 @@ import logging
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 
 from nexus import audit
 from nexus.db.models import DiscoveryRun, Repository, RepositoryLanguage
@@ -18,7 +18,11 @@ from nexus.github.discovery import (
     enrich_repository,
     list_repositories,
 )
-from nexus.intelligence.categorize import categorize, classify_operational
+from nexus.intelligence.categorize import (
+    Classification,
+    categorize,
+    classify_operational,
+)
 
 log = logging.getLogger(__name__)
 ACTOR = "inventory"
@@ -84,14 +88,21 @@ def _apply_snapshot(repo: Repository, snap: RepoSnapshot, owner: str, now: datet
         repo.can_push = snap.can_push
         repo.can_admin = snap.can_admin
     effective = snap if snap.can_push is not None else _with_known_perms(snap, repo)
-    cat = categorize(snap, {lang.language: lang.bytes for lang in repo.languages})
-    repo.category, repo.category_confidence, repo.category_reasons = (
-        cat.value, cat.confidence, cat.reasons,
+    cat = categorize(
+        snap, {lang.language: lang.bytes for lang in repo.languages}, repo.stack_signals
     )
+    _set_category(repo, cat)
     op = classify_operational(effective, owner, now)
     repo.operational_class, repo.operational_reasons = op.value, op.reasons
     repo.access_status = "accessible"
     repo.last_seen_at = now
+
+
+def _set_category(repo: Repository, cat: Classification) -> None:
+    repo.category = cat.value
+    repo.category_confidence = cat.confidence
+    repo.category_reasons = cat.reasons
+    repo.category_tags = cat.tags
 
 
 def _with_known_perms(snap: RepoSnapshot, repo: Repository) -> RepoSnapshot:
@@ -147,7 +158,8 @@ async def run_discovery(
             s.scalars(
                 select(Repository.id).where(
                     Repository.access_status == "accessible",
-                    Repository.enrichment_status != "complete",
+                    or_(Repository.enrichment_status != "complete",
+                        Repository.stack_signals.is_(None)),
                 )
             ).all()
         )
@@ -226,7 +238,7 @@ async def _enrich(db: Database, client: GitHubClient, max_enrich: int | None, re
         )
         targets = [
             (r.id, RepoSnapshot.from_api(_snapshot_dict(r)))
-            for r in queue if r.enrichment_status != "complete"
+            for r in queue if needs_enrichment(r)
         ]
     if max_enrich is not None:
         targets = targets[:max_enrich]
@@ -258,19 +270,23 @@ async def _enrich(db: Database, client: GitHubClient, max_enrich: int | None, re
             repo.open_pr_count = data.open_pr_count
             repo.branch_count = data.branch_count
             repo.workflow_count = data.workflow_count
+            repo.stack_signals = data.stack_signals
             repo.default_branch_protected = data.default_branch_protected
             repo.last_commit_sha = data.last_commit_sha
             repo.last_commit_at = data.last_commit_at
             repo.last_commit_message = data.last_commit_message
             if data.open_pr_count is not None:
                 repo.open_issues = max(repo.raw_open_issues_count - data.open_pr_count, 0)
-            cat = categorize(snap, data.languages)
-            repo.category, repo.category_confidence, repo.category_reasons = (
-                cat.value, cat.confidence, cat.reasons,
-            )
+            cat = categorize(snap, data.languages, data.stack_signals)
+            _set_category(repo, cat)
             repo.enrichment_status = "complete"
             repo.enriched_at = datetime.now(UTC)
             counts["enriched"] += 1
+
+
+def needs_enrichment(repo: Repository) -> bool:
+    """Not complete, or complete from before stack scanning existed."""
+    return repo.enrichment_status != "complete" or repo.stack_signals is None
 
 
 def _snapshot_dict(r: Repository) -> dict[str, object]:

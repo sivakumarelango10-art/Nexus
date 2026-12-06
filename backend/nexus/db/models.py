@@ -76,9 +76,11 @@ class Repository(Base):
     can_push: Mapped[bool | None]
     can_admin: Mapped[bool | None]
 
+    stack_signals: Mapped[list[Any] | None] = mapped_column(JSON)  # NULL = not scanned yet
     category: Mapped[str] = mapped_column(String(32), default="unknown")
     category_confidence: Mapped[float] = mapped_column(default=0.0)
     category_reasons: Mapped[list[Any]] = mapped_column(default=list)
+    category_tags: Mapped[list[Any] | None] = mapped_column(JSON)
     operational_class: Mapped[str] = mapped_column(String(32), default="read_only")
     operational_reasons: Mapped[list[Any]] = mapped_column(default=list)
     classification_override: Mapped[str | None] = mapped_column(String(32))

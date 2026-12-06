@@ -42,3 +42,13 @@ Runtime: fastapi, uvicorn, httpx, sqlalchemy, pydantic. Dev: pytest, ruff, pyrig
 ### ADR-011 · 2026-12-06 · Motion/VFX standard is a release gate
 Owner requirement "perfect animation, transitions, VFX, no UI breaks or errors" is codified in
 `MOTION_VFX_STANDARD.md` and enforced by automated UI gates.
+
+### ADR-012 · 2026-12-06 · Categorise from dependency manifests, with secondary tags
+Measured on the real portfolio: none of the 42 repositories has a description or topics, and the
+language-presence rules labelled 34/42 as web apps. Categorisation now reads the file tree and up to
+four manifests per repo (read-only, size-capped, parsed with json/tomllib/regex, never executed).
+Weights: dependencies > language share (markup down-weighted, < 10 % ignored) > name keywords
+(CamelCase split). Specialised categories (AI, 3D, mobile, data) win over generic web/backend only
+with ≥ 5 points of dependency evidence; plain `three` alone does not qualify. Multi-stack repos keep
+secondary `category_tags`. Known limit: apps calling LLMs over raw HTTP (no SDK) are not detected
+as AI until the Phase 2 source scan.

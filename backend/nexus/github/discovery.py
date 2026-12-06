@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 from urllib.parse import quote
 
 from nexus.github.client import GitHubClient
+from nexus.intelligence.stack import (
+    MAX_MANIFEST_BYTES,
+    MAX_MANIFESTS,
+    build_signals,
+    select_manifests,
+)
 
-ENRICH_CALLS_PER_REPO = 5
+ENRICH_CALLS_PER_REPO = 6 + MAX_MANIFESTS  # worst case: 6 metadata calls + manifest reads
 
 
 def parse_ts(value: str | None) -> datetime | None:
@@ -89,6 +97,7 @@ class Enrichment:
     last_commit_sha: str | None = None
     last_commit_at: datetime | None = None
     last_commit_message: str | None = None
+    stack_signals: list[str] = field(default_factory=list)
     empty: bool = False
 
 
@@ -142,4 +151,36 @@ async def enrich_repository(client: GitHubClient, snap: RepoSnapshot) -> Enrichm
     )
     if isinstance(workflows, dict):
         result.workflow_count = int(workflows.get("total_count", 0))
+
+    if not result.empty and snap.default_branch:
+        result.stack_signals = await scan_stack(client, base, snap.default_branch)
     return result
+
+
+async def scan_stack(client: GitHubClient, base: str, ref: str) -> list[str]:
+    """Read the file tree and up to MAX_MANIFESTS dependency manifests (contents API, GET only)."""
+    tree = await client.get_json(
+        f"{base}/git/trees/{quote(ref, safe='')}", {"recursive": "1"}, allow=(404, 409)
+    )
+    if not isinstance(tree, dict):
+        return []
+    paths = [
+        str(item["path"]) for item in tree.get("tree", [])
+        if isinstance(item, dict) and item.get("type") == "blob" and "path" in item
+    ]
+    manifests: dict[str, str] = {}
+    for path in select_manifests(paths):
+        data = await client.get_json(
+            f"{base}/contents/{quote(path)}", {"ref": ref}, allow=(403, 404)
+        )
+        if not isinstance(data, dict) or data.get("encoding") != "base64":
+            continue
+        if int(data.get("size") or 0) > MAX_MANIFEST_BYTES:
+            continue
+        try:
+            manifests[path] = base64.b64decode(data.get("content", "")).decode(
+                "utf-8", errors="replace"
+            )
+        except (ValueError, binascii.Error):
+            continue
+    return build_signals(paths, manifests)

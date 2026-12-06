@@ -124,8 +124,9 @@ async def test_owner_mismatch_aborts_before_storing(db, fake_portfolio) -> None:
 
 async def test_rate_budget_defers_and_resumes(db, fake_portfolio) -> None:  # type: ignore[no-untyped-def]
     fake = fake_portfolio()
-    # /user + 3 listing pages = 4 calls -> 25 left; each repo costs 5; never dip below reserve 10
-    fake.remaining = 29
+    # /user + 3 listing pages = 4 calls -> 36 left; each repo is budgeted at up to 10 calls
+    # and the run never dips below reserve 10
+    fake.remaining = 40
     async with fake.client() as client:
         first = await run_discovery(db, client, OWNER, rate_reserve=10)
     assert first.status == "succeeded"
@@ -189,3 +190,55 @@ def test_api_endpoints(db, fake_portfolio, tmp_path) -> None:  # type: ignore[no
         assert http.get("/api/discovery/runs").json()[0]["repos_seen"] == 6
         assert http.get("/api/audit/verify").json()["ok"] is True
         assert http.delete("/api/repositories").status_code == 405
+
+
+async def test_stack_scan_drives_categorisation(db, fake_portfolio) -> None:  # type: ignore[no-untyped-def]
+    fake = fake_portfolio()
+    async with fake.client() as client:
+        await run_discovery(db, client, OWNER)
+    repos = repos_by_name(db)
+    agent = repos["agent-sinc"]
+    assert agent.stack_signals is not None
+    assert {"dep:fastapi", "dep:openai", "dep:next"} <= set(agent.stack_signals)
+    assert agent.category == "ai_application" and agent.category_confidence >= 0.6
+    store = repos["storeside"]
+    assert "dep:three" not in (store.stack_signals or [])  # node_modules ignored
+    assert store.category == "web_application"
+    assert repos["empty-repo"].stack_signals == []
+    # manifest reads are GET-only like everything else
+    assert {r.method for r in fake.requests} == {"GET"}
+
+
+async def test_old_rows_without_stack_scan_are_requeued(db, fake_portfolio) -> None:  # type: ignore[no-untyped-def]
+    fake = fake_portfolio()
+    async with fake.client() as client:
+        await run_discovery(db, client, OWNER)
+    with db.session() as s:  # simulate rows enriched before stack scanning existed
+        for r in s.scalars(select(Repository)):
+            r.stack_signals = None
+    async with fake.client() as client:
+        result = await run_discovery(db, client, OWNER)
+    assert result.repos_enriched == 6
+    assert result.repos_pending_enrichment == 0
+
+
+def test_additive_migration_adds_new_nullable_column(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    import sqlite3
+
+    from nexus.db.session import Database
+
+    path = tmp_path / "old.db"
+    db1 = Database(f"sqlite:///{path.as_posix()}")
+    db1.create_all()
+    db1.dispose()
+    con = sqlite3.connect(path)
+    con.execute("ALTER TABLE repositories DROP COLUMN stack_signals")
+    con.commit()
+    con.close()
+    db2 = Database(f"sqlite:///{path.as_posix()}")
+    db2.create_all()
+    db2.dispose()
+    con = sqlite3.connect(path)
+    cols = {row[1] for row in con.execute("PRAGMA table_info(repositories)")}
+    con.close()
+    assert "stack_signals" in cols
