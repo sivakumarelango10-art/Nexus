@@ -72,6 +72,7 @@ npm run e2e:perf                                                     # frame-tim
 | Doc | Purpose |
 |---|---|
 | [OPERATIONS](docs/OPERATIONS.md) | Setup, keys, scheduler, dashboard, backups and restore, troubleshooting |
+| [AUTONOMY](docs/AUTONOMY.md) | Autonomy modes 1–5, repository policies, approvals, kill switch |
 | [REPOSITORY_SCANNING](docs/REPOSITORY_SCANNING.md) | Scan results, coverage, health cap, evidence, false-positive triage |
 | [MASTER_SYSTEM_AUDIT](docs/MASTER_SYSTEM_AUDIT.md) | 2026-12-06 audit findings and fixes |
 | [PRODUCTION_READINESS](docs/PRODUCTION_READINESS.md) | Release decision and gates |

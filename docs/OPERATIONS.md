@@ -27,9 +27,13 @@ signed in (`gh auth login`), and optionally Ollama with `qwen3:4b` for local AI.
 | Resume | `uv run nexus resume` |
 | Repair one finding (no writes) | `uv run nexus repair --finding N --dry-run` |
 | Merge PRs whose checks finished | `uv run nexus merge-pending` |
-| Ideas / create a project | `uv run nexus ideas generate`, `uv run nexus create` |
+| Ideas / create a project | `uv run nexus ideas generate`, `uv run nexus create` (asks for approval first) |
 | Prove the full loop on the fixture | `uv run nexus fixture e2e` |
 | Verify the audit hash chain | `uv run nexus audit-verify` |
+| Autonomy: modes, effective policy | `uv run nexus autonomy modes`, `uv run nexus autonomy show [repo]` |
+| Autonomy: change (reason required) | `uv run nexus autonomy set-global …`, `uv run nexus autonomy set REPO …` |
+| Actions waiting for you | `uv run nexus approvals`, `… approve ID --reason …`, `… reject ID --reason …` |
+| Kill switch | `uv run nexus autonomy kill --reason …` |
 | Back up the database now | `uv run nexus backup [--keep N]` |
 
 ## 3a. Scheduled daily cycle

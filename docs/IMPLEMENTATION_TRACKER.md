@@ -43,7 +43,10 @@ the "Next step" line whenever work lands. Status: ✅ done and verified · 🟡 
 | 13 | Reliability: backup + restore test | ✅ | `nexus backup --verify-restore`; real drill passed |
 | 14 | Hybrid operation | 🟡 | `docs/HYBRID_DEPLOYMENT.md` (design); not exercised |
 | 15 | QA workflows A–I | 🟡 | unit + e2e suites; no scripted A–I walkthrough yet |
-| 16 | Autonomy modes 1–5, per-repository policies | ⬜ | today: allowlist + fixture + auto-merge flags |
+| 16 | Autonomy modes 1–5, global + per-repository + per-operation policy, risk/size/PR limits, rollback policy | ✅ | `core/policy/autonomy.py`; `docs/AUTONOMY.md`; `tests/unit/test_autonomy.py` |
+| 16 | Approval workflow (pinned to diff hash / head SHA / repo name), enforced again in the GitHub writer | ✅ | `autonomy/approvals.py`, `github/writer.py`; CLI `nexus approvals`, API, dashboard (e2e round-trip) |
+| 16 | Kill switch (stop + mode 1 + cancel queued + cancel running) and audit history | ✅ | `autonomy/control.py`; CLI, API, dashboard (e2e) |
+| 16 | Approved action executed against real GitHub | 🟡 | proven against the fake GitHub in tests; first real run will be the fixture with `NEXUS_AUTONOMY_MODE=3` |
 | 17 | Docs: README, ARCHITECTURE, OPERATIONS, SECURITY_MODEL, DECISION_LOG, AI_PROVIDER_STRATEGY, REPOSITORY_SCANNING, CHANGELOG | ✅ | `docs/`, `CHANGELOG.md` |
 | 17 | Docs: INSTALLATION, CONFIGURATION, RECOVERY, BACKUP_RESTORE, TROUBLESHOOTING | 🟡 | content exists in OPERATIONS.md §1–2, §3a–3c, §6 (restore drill added); not yet split into separate files |
 | 17 | Docs: AUTONOMOUS_REPAIR, USER_GUIDE | ⬜ | repair flow is described in ARCHITECTURE/SECURITY_MODEL only |
@@ -82,6 +85,7 @@ Scanner bugs found and fixed by this rescan:
 
 1. After 2026-12-07 02:00, confirm the first scheduled cycle in Notifications → Nightly cycle runs
    (Stage 18). The daily cycle will gradually rescan the other 33 repositories with the fixed scanner.
-2. Design autonomy modes 1–5 with per-repository policies (Stage 16) on top of `WritePolicy`.
+2. Prove an approval end to end on real GitHub: fixture in mode 3, `nexus fixture e2e`, approve
+   the PR and the merge from the Autonomy page (Stage 16).
 3. Multi-agent orchestration (Stage 4), then memory (Stage 10).
 4. Split OPERATIONS.md into the remaining handover documents (Stage 17).

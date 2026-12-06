@@ -2,6 +2,28 @@
 
 All notable changes to NEXUS AI. Dates are commit dates (UTC).
 
+## Unreleased: autonomy modes (2026-12-06)
+
+### Added
+- Autonomy modes 1–5 (observe, analyze, assist, controlled, full) with a global limit, a default
+  mode for repositories, per-repository policies and per-operation overrides that can only
+  tighten; hard rules no setting can loosen (`docs/AUTONOMY.md`).
+- Repository policy limits: auto-repair categories, risk ceiling, files/lines per change, PRs per
+  day, rollback (`delete_branch` / `keep_branch`).
+- Approval workflow (`open_pr`, `merge`, `create_repo`) pinned to the diff hash, head SHA or
+  repository name; checked again by the GitHub writer before any request; expiry, no duplicate
+  requests, rejected fixes not re-proposed for 30 days.
+- Kill switch: emergency stop + global mode 1 + cancel queued + cancel running.
+- CLI `nexus autonomy …`, `nexus approvals …`; API `/api/autonomy*`, `/api/approvals*`;
+  dashboard page **Autonomy & approvals** with a pending-approval badge.
+
+### Changed
+- Repairs run where the policy allows patch preparation (not only in the write scope); a verified
+  patch for a repository without write authorisation stays a local proposal.
+- High-risk patches are verified and then wait for approval (critical stays blocked).
+- The project creator asks for approval before creating a repository.
+- `NEXUS_AUTO_MERGE=false` now means "merges need approval" rather than "never merge".
+
 ## Unreleased: master audit (2026-12-06)
 
 ### Added

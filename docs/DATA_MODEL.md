@@ -44,6 +44,18 @@ api_calls, rate_limit_remaining, error`.
 `id, created_at, actor, action, target, details (JSON, redacted), prev_hash, hash`.
 `hash = sha256(prev_hash ‖ canonical_json(created_at, actor, action, target, details))`.
 
+## 1a. Autonomy (implemented)
+
+| Table | Purpose |
+|---|---|
+| `repository_policies` | per-repository autonomy policy: mode, operation overrides (deny/approval), auto-repair categories, risk and size limits, PRs per day, rollback; every field nullable = inherit |
+| `approvals` | kind (`open_pr`/`merge`/`create_repo`), repository, subject id/key, **pin** (diff hash, head SHA or repository name), risk, status (pending/approved/rejected/expired/executed/failed), decision, reason, expiry, result |
+| `repair_jobs.patch` | verified file contents so an approved proposal is published exactly as verified |
+| `system_state` keys `autonomy.*` | global limit, default mode, global overrides, mode before the kill switch |
+
+New tables are created on start-up and the new column is added by the additive upgrade in
+`db/session.py`; nothing existing is rewritten. See `docs/AUTONOMY.md`.
+
 ## 2. Planned (by phase)
 
 | Phase | Tables |

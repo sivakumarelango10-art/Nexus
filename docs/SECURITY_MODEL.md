@@ -24,9 +24,9 @@ untrusted input and can never change policy.
 | Read repositories / metadata | Automatic | `github.client` (Phase 1: **GET/HEAD only**) |
 | Clone repositories | Automatic | Phase 2 clone manager |
 | Run scanners / tests | Automatic, sandboxed | Phase 2 `execution.sandbox` |
-| Create feature branches, commit, open PR | Automatic | Phase 5 `github.write` + policy |
-| Create new repositories (private) | Automatic | Phase 7 + policy |
-| Merge eligible low-risk PR | Automatic after safeguards | Phase 6 merge gate |
+| Create feature branches, commit, open PR | By autonomy mode: automatic in modes 4–5 for approved categories within limits, otherwise a person's approval pinned to the diff hash; only for the fixture and `NEXUS_WRITE_ALLOWLIST` | `core/policy/autonomy.py`, checked again in `github/writer.py` |
+| Create new repositories (private) | Always a person's approval (pinned to the name), except the fixture | `core/policy/autonomy.py`, `github/writer.py` |
+| Merge eligible PR | Automatic only for the fixture in mode 5 (low risk); every real repository needs a person's approval pinned to the head SHA | merge gate + `github/writer.py` |
 | Modify production secrets | Blocked | policy |
 | Delete repositories | Prohibited (no code path exists) | — |
 | Force-push protected branches | Prohibited | git wrapper |
@@ -67,6 +67,13 @@ no Docker socket, no host credential mounts, wall-clock timeout, container remov
 
 Creating `F:\Nexus\data\STOP` halts the scheduler before the next side effect; running jobs roll back
 to their last checkpoint. A dashboard button (Phase 8) writes the same file.
+
+### Kill switch and autonomy modes
+
+`nexus autonomy kill` (or the Autonomy page) engages the stop, drops the global autonomy limit to
+mode 1 (observe), cancels queued jobs and asks running jobs to stop at their next safe point.
+Resuming clears only the stop. Modes, repository policies, hard rules and approvals are described
+in `docs/AUTONOMY.md`; a mode or policy can only tighten what the hard rules allow, never loosen it.
 
 ## 7. Self-improvement restrictions
 
