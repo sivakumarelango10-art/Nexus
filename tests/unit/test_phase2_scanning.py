@@ -431,3 +431,26 @@ def test_prisma_cli_and_client_major_mismatch_is_a_finding_not_a_broken_step(
     node.prisma_versions["prisma"] = "^7.2.0"
     assert static_node_findings(node) == []
     assert "prisma-generate:." in [s.name for s in node_steps(node, deep=False)]
+
+
+def test_workspace_setup_steps_run_before_any_check(tmp_path: Path) -> None:
+    from nexus.intelligence.scan_service import plan_steps
+
+    (tmp_path / "pnpm-workspace.yaml").write_text("packages: ['apps/*', 'packages/*']",
+                                                  encoding="utf-8")
+    (tmp_path / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'", encoding="utf-8")
+    (tmp_path / "package.json").write_text("{}", encoding="utf-8")
+    worker, database = tmp_path / "apps" / "worker", tmp_path / "packages" / "database"
+    for d in (worker, database):
+        d.mkdir(parents=True)
+    (worker / "package.json").write_text('{"devDependencies": {"typescript": "5"}}',
+                                         encoding="utf-8")
+    (worker / "tsconfig.json").write_text("{}", encoding="utf-8")
+    (database / "prisma").mkdir()
+    (database / "prisma" / "schema.prisma").write_text("", encoding="utf-8")
+    (database / "package.json").write_text(
+        '{"dependencies": {"@prisma/client": "^6.2.1"}, "devDependencies": {"prisma": "^6.2.1"}}',
+        encoding="utf-8")
+    names = [st.name for st in plan_steps([], build_profile(tmp_path).node, deep=False)]
+    assert names.index("node-install:.") < names.index("prisma-generate:packages/database")
+    assert names.index("prisma-generate:packages/database") < names.index("tsc:apps/worker")

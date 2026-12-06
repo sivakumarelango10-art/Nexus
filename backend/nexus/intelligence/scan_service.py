@@ -130,7 +130,10 @@ def plan_steps(
         steps += python_steps(py, run_tests=True)
     for node in profile_node:
         steps += node_steps(node, deep=deep)
-    return steps
+    # Every setup step (installs, Prisma client generation) before any check: in a workspace
+    # apps/* may import a client that packages/database generates, and checks run in path order.
+    # The sort is stable, so each project's own setup order is kept.
+    return sorted(steps, key=lambda st: st.analysis)
 
 
 def _is_empty_repository(exc: Exception, size_kb: int | None) -> bool:
