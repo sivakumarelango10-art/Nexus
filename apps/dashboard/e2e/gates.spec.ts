@@ -207,3 +207,48 @@ test("missed-run recovery: plan, confirm step, one request only", async ({ page,
   const noToken = await request.post(`${API}/api/cycles/recover`);
   expect(noToken.status()).toBe(401);
 });
+
+test("repository scan coverage: complete vs partial is explicit", async ({ page, consoleErrors }) => {
+  void consoleErrors;
+  await page.goto("/repositories");
+  await ready(page);
+  const panel = page.locator("[data-panel='repo-health']");
+  await page.getByRole("button", { name: "nexus-sandbox-fixture" }).click();
+  await expect(panel.locator("[data-scan-result]")).toHaveAttribute("data-scan-result", "clean");
+  await expect(panel.getByText("100% coverage")).toBeVisible();
+  await expect(panel.getByText("20 of 20 checks completed")).toBeVisible();
+  await page.getByRole("button", { name: "hydra-3d" }).click();
+  await expect(panel.locator("[data-scan-result]")).toHaveAttribute("data-scan-result", "partial");
+  await expect(panel.getByText("95% coverage")).toBeVisible();
+  await expect(panel.getByText("confidence medium")).toBeVisible();
+  await expect(panel.getByRole("list", { name: "Checks by category" })).toContainText("skipped");
+});
+
+test("finding triage: reason required, dismissed finding leaves the open list", async ({
+  page, consoleErrors }) => {
+  void consoleErrors;
+  await page.goto("/repositories");
+  await ready(page);
+  const panel = page.locator("[data-panel='repo-health']");
+  await page.getByRole("button", { name: "orbit-api" }).click();
+  await expect(panel.locator(".row.finding")).toHaveCount(1);
+  await panel.getByRole("button", { name: /^Dismiss finding F821/ }).click();
+  const form = panel.getByRole("group", { name: "Dismiss F821" });
+  await expect(form.getByRole("button", { name: "Confirm" })).toBeDisabled(); // no reason yet
+  await form.getByLabel("Dismiss as").selectOption("accepted_risk");
+  await form.getByLabel("Reason").fill("legacy module, scheduled for removal");
+  await form.getByRole("button", { name: "Confirm" }).click();
+  await expect(panel.getByRole("status")).toContainText("an accepted risk");
+  await expect(panel.locator(".row.finding")).toHaveCount(0);
+});
+
+test("finding triage is refused from another origin and validated", async ({ request }) => {
+  const cross = await request.post("/control/findings", {
+    headers: { Origin: "http://evil.example" }, data: { id: 1, status: "false_positive" } });
+  expect(cross.status()).toBe(403);
+  const bad = await request.post("/control/findings", { data: { id: 1, status: "deleted" } });
+  expect(bad.status()).toBe(400);
+  const direct = await request.post(`${API}/api/findings/1/triage`,
+    { data: { status: "false_positive", reason: "no token here" } });
+  expect(direct.status()).toBe(401);
+});

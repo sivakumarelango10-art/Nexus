@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import logging
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
 
 from nexus import audit
 from nexus.config import Settings
 from nexus.db.models import Repository, RepositoryScan, ScanFinding
 from nexus.db.session import Database
 from nexus.execution.sandbox import DockerSandbox, SandboxError, SandboxLimits
+from nexus.intelligence.coverage import capped_health, coverage_of, coverage_report
 from nexus.intelligence.findings import SEVERITIES, Finding, health_score
 from nexus.intelligence.profile import NodeProject, PythonProject, build_profile
 from nexus.intelligence.scanners import ScanStep, node_steps, python_steps
@@ -40,6 +43,8 @@ class ScanReport:
     steps: list[dict[str, object]]
     coverage: float = 1.0
     error: str | None = None
+    result: str = ""  # clean | findings | partial | empty | failed
+    confidence: str = ""  # high | medium | low | none
 
     def to_dict(self) -> dict[str, object]:
         return self.__dict__.copy()
@@ -63,14 +68,12 @@ def dedupe(findings: list[Finding]) -> list[Finding]:
     return list(unique.values())
 
 
-def coverage_of(step_log: list[dict[str, object]]) -> float:
-    analysis_steps = [x for x in step_log if x.get("analysis", True)]
-    executed = [x for x in analysis_steps if "skipped" not in x and not x.get("timed_out")]
-    return round(len(executed) / len(analysis_steps), 2) if analysis_steps else 1.0
+PhaseHook = Callable[[str], None]
 
 
 def analyze_tree(settings: Settings, root: Path, deep: bool,
-                 sandbox: DockerSandbox | None = None) -> Analysis:
+                 sandbox: DockerSandbox | None = None,
+                 on_phase: PhaseHook | None = None) -> Analysis:
     """Profile + secret scan + sandboxed scanners for a working tree. Raises SandboxError."""
     profile = build_profile(root)
     findings = list(scan_secrets(root))
@@ -90,6 +93,8 @@ def analyze_tree(settings: Settings, root: Path, deep: bool,
                     step_log.append({"name": st.name, "skipped": "prerequisite failed",
                                      "analysis": st.analysis})
                     continue
+                if on_phase:
+                    on_phase("installing" if not st.analysis else "scanning")
                 result = session.step(st.name, st.image, st.script, network=st.network,
                                       timeout_s=st.timeout_s)
                 step_log.append({**result.summary(), "analysis": st.analysis})
@@ -129,6 +134,7 @@ def scan_repository(settings: Settings, db: Database, full_name: str, *, deep: b
         if repo.access_status != "accessible" or not repo.default_branch:
             raise ScanError(f"{full_name} is not accessible or is empty")
         repo_id, branch, size_kb = repo.id, repo.default_branch, repo.size_kb
+        suppressed = suppressed_fingerprints(s, repo_id)
         scan = RepositoryScan(repository_id=repo_id, deep=deep)
         s.add(scan)
         s.flush()
@@ -141,11 +147,17 @@ def scan_repository(settings: Settings, db: Database, full_name: str, *, deep: b
     error: str | None = None
     status = "succeeded"
     profile_dict: dict[str, object] = {}
+
+    def phase(name: str) -> None:
+        set_phase(db, scan_id, name)
+
     try:
+        phase("cloning")
         clone = ensure_clone(settings.workspace_dir, full_name, branch, size_kb,
                              settings.max_repo_size_mb)
         head_sha = clone.head_sha
-        analysis = analyze_tree(settings, clone.path, deep, sandbox)
+        phase("scanning")
+        analysis = analyze_tree(settings, clone.path, deep, sandbox, phase)
         findings, step_log, profile_dict = analysis.findings, analysis.steps, analysis.profile
     except (CloneError, SandboxError) as exc:
         if _is_empty_repository(exc, size_kb):
@@ -159,7 +171,11 @@ def scan_repository(settings: Settings, db: Database, full_name: str, *, deep: b
     coverage = coverage_of(step_log)
     if status == "succeeded" and coverage < 1.0:
         status = "partial"  # some analysis did not run: never report a clean bill of health
-    score = health_score(findings) if status in ("succeeded", "partial") else None
+    # findings a person marked false positive / accepted risk stay recorded but never score
+    scored = [f for f in findings if f.fingerprint not in suppressed]
+    raw_score = health_score(scored) if status in ("succeeded", "partial") else None
+    score = capped_health(raw_score, status, coverage)
+    report = coverage_report(step_log, status, scored)
     counts = dict(Counter(f"{f.confidence}:{f.severity}" for f in findings))
 
     with db.session() as s:
@@ -172,7 +188,8 @@ def scan_repository(settings: Settings, db: Database, full_name: str, *, deep: b
         scan_row.head_sha = head_sha
         scan_row.profile = profile_dict
         scan_row.steps = step_log
-        scan_row.summary = {"counts": counts, "total": len(findings), "coverage": coverage}
+        scan_row.summary = {"counts": counts, "total": len(findings), "coverage": coverage,
+                            "raw_health": raw_score, **report}
         scan_row.health_score = score
         scan_row.error = error
         previous = {
@@ -184,10 +201,12 @@ def scan_repository(settings: Settings, db: Database, full_name: str, *, deep: b
         for f in findings:
             first_seen = previous[f.fingerprint].first_seen_at if f.fingerprint in previous \
                 else datetime.now(UTC)
-            status_value = previous[f.fingerprint].status if f.fingerprint in previous else "open"
+            status_value = suppressed.get(f.fingerprint) or (
+                previous[f.fingerprint].status if f.fingerprint in previous else "open")
             s.add(ScanFinding(scan_id=scan_id, repository_id=repo_id, tool=f.tool, rule=f.rule,
                               severity=f.severity, confidence=f.confidence, category=f.category,
                               message=f.message, path=f.path, line=f.line,
+                              evidence=f.evidence or None,
                               fingerprint=f.fingerprint, first_seen_at=first_seen,
                               status=status_value))
             seen.add(f.fingerprint)
@@ -203,10 +222,54 @@ def scan_repository(settings: Settings, db: Database, full_name: str, *, deep: b
             repo_row.last_scanned_at = datetime.now(UTC)
         audit.append(s, ACTOR, "scan.finished", full_name,
                      {"scan_id": scan_id, "status": status, "health": score, "counts": counts,
-                      "coverage": coverage,
+                      "coverage": coverage, "result": report["result"],
+                      "confidence": report["confidence"],
                       "head_sha": head_sha, "error": error})
     return ScanReport(scan_id, full_name, status, head_sha, score, counts, step_log,
-                      coverage, error)
+                      coverage, error, report["result"], report["confidence"])
+
+
+SUPPRESSED = ("false_positive", "accepted_risk")
+
+
+def suppressed_fingerprints(s: Session, repo_id: int) -> dict[str, str]:
+    """fingerprint -> status for findings whose latest triage is a dismissal."""
+    latest: dict[str, str] = {}
+    for fp, status in s.execute(select(ScanFinding.fingerprint, ScanFinding.status).where(
+            ScanFinding.repository_id == repo_id).order_by(ScanFinding.id)):
+        latest[fp] = status
+    return {fp: st for fp, st in latest.items() if st in SUPPRESSED}
+
+
+def set_phase(db: Database, scan_id: int, phase: str) -> None:
+    """Live progress for a running scan (cloning, installing, scanning); best effort."""
+    try:
+        with db.session() as s:
+            row = s.get(RepositoryScan, scan_id)
+            if row is not None and row.status == "running":
+                row.summary = {**(row.summary or {}), "phase": phase}
+    except Exception:  # noqa: BLE001 - progress display must never break a scan
+        log.debug("could not record scan phase", exc_info=True)
+
+
+def recover_interrupted_scans(db: Database, running_targets: set[str]) -> int:
+    """Scans still marked running whose repository has no running job were cut off (worker
+    closed, crash, reboot). Mark them failed; they never count as a result."""
+    fixed = 0
+    with db.session() as s:
+        rows = s.execute(select(RepositoryScan, Repository.full_name).join(
+            Repository, Repository.id == RepositoryScan.repository_id).where(
+            RepositoryScan.status == "running")).all()
+        for scan, name in rows:
+            if name in running_targets:
+                continue
+            scan.status = "failed"
+            scan.finished_at = datetime.now(UTC)
+            scan.error = "interrupted: the worker stopped before this scan finished"
+            scan.summary = {**(scan.summary or {}), "result": "failed", "confidence": "none"}
+            audit.append(s, ACTOR, "scan.interrupted", name, {"scan_id": scan.id})
+            fixed += 1
+    return fixed
 
 
 def open_findings(
@@ -230,3 +293,32 @@ def open_findings(
         )))
     rank = {sev: i for i, sev in enumerate(SEVERITIES)}
     return sorted(rows, key=lambda f: (order.index(f.confidence), rank.get(f.severity, 9), f.id))
+
+
+def reassess_partial_scans(db: Database) -> list[dict[str, object]]:
+    """Apply the coverage cap to each repository's latest partial scan recorded before the
+    explicit coverage model existed. The original score is kept as summary["raw_health"];
+    nothing else is changed and each correction is audit-logged."""
+    changed: list[dict[str, object]] = []
+    with db.session() as s:
+        latest_ids = [i for (i,) in s.execute(select(func.max(RepositoryScan.id)).group_by(
+            RepositoryScan.repository_id))]
+        for scan in s.scalars(select(RepositoryScan).where(
+                RepositoryScan.id.in_(latest_ids), RepositoryScan.status == "partial")):
+            summary = dict(scan.summary or {})
+            if "result" in summary:
+                continue  # already produced by the coverage model
+            coverage = float(summary.get("coverage", 0.0))
+            raw = summary.get("raw_health", scan.health_score)
+            capped = capped_health(raw if isinstance(raw, int) else None, "partial", coverage)
+            summary.update(raw_health=raw, **coverage_report(scan.steps or [], "partial"))
+            scan.summary = summary
+            scan.health_score = capped
+            repo = s.get(Repository, scan.repository_id)
+            if repo is not None:
+                repo.health_score = capped
+            entry = {"scan_id": scan.id, "repository": repo.full_name if repo else None,
+                     "coverage": coverage, "health_before": raw, "health_after": capped}
+            audit.append(s, ACTOR, "scan.reassessed", entry["repository"], entry)  # type: ignore[arg-type]
+            changed.append(entry)
+    return changed

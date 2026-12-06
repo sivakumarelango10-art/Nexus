@@ -53,8 +53,8 @@ class FakeAI:
         return httpx.Response(404)
 
 
-def router(fake: FakeAI, slots: list[KeySlot], allowed: str = "") -> AIRouter:
-    settings = Settings.load(env={"NEXUS_CLOUD_AI_ALLOWED_REPOS": allowed}, root=ISOLATED)
+def router(fake: FakeAI, slots: list[KeySlot], allowed: str = "", **env: str) -> AIRouter:
+    settings = Settings.load(env={"NEXUS_CLOUD_AI_ALLOWED_REPOS": allowed, **env}, root=ISOLATED)
     return AIRouter(settings, None, httpx.MockTransport(fake.handler), slots=slots)
 
 
@@ -62,6 +62,7 @@ GEM = KeySlot("gemini", 1, "proj-a", "env", "AIza" + "x" * 35)
 GEM_SAME_PROJECT = KeySlot("gemini", 2, "proj-a", "env", "AIza" + "y" * 35)
 GROQ = KeySlot("groq", 1, "org-1", "env", "gsk_" + "z" * 40)
 GROQ_SAME_ORG = KeySlot("groq", 2, "org-1", "env", "gsk_" + "w" * 40)
+GROQ_OTHER_ORG = KeySlot("groq", 3, "org-2", "env", "gsk_" + "v" * 40)
 
 
 async def test_private_request_stays_local() -> None:
@@ -87,11 +88,34 @@ async def test_429_cools_down_whole_quota_group_no_key_rotation() -> None:
     assert resp.provider == "gemini"
     groq_posts = [b for h, p, b in fake.calls if h == "api.groq.com" and p.endswith("completions")]
     assert len(groq_posts) == 1  # the sibling key in the same org was NOT tried
-    assert "org-1" in r.quota.cooldowns()
+    assert "provider:groq" in r.quota.cooldowns()
     # next request skips groq entirely while cooling down
     fake.calls.clear()
     await r.generate(AIRequest("t", "x", complexity="medium", privacy="public"))
     assert not any(h == "api.groq.com" for h, _, _ in fake.calls)
+
+
+async def test_429_never_rotates_to_another_project_or_account_by_default() -> None:
+    fake = FakeAI()
+    fake.groq_429 = True
+    r = router(fake, [GROQ, GROQ_OTHER_ORG, GEM])
+    assert len(r.providers["groq"]) == 2  # two declared groups...
+    resp = await r.generate(AIRequest("t", "x", complexity="medium", privacy="public"))
+    assert resp.provider == "gemini"  # ...but the rate limit moves us to another provider
+    groq_posts = [b for h, p, b in fake.calls if h == "api.groq.com" and p.endswith("completions")]
+    assert len(groq_posts) == 1
+    assert all(row.get("cooldown_s") for row in await r.status() if row["provider"] == "groq")
+
+
+async def test_group_scope_is_an_explicit_opt_in() -> None:
+    fake = FakeAI()
+    fake.groq_429 = True
+    r = router(fake, [GROQ, GROQ_OTHER_ORG], NEXUS_AI_QUOTA_SCOPE="group")
+    assert r.quota_scope == "group"
+    await r.generate(AIRequest("t", "x", complexity="medium", privacy="public"))
+    groq_posts = [b for h, p, b in fake.calls if h == "api.groq.com" and p.endswith("completions")]
+    assert len(groq_posts) == 2  # separately entitled org tried; same-org keys never are
+    assert set(r.quota.cooldowns()) == {"org-1", "org-2"}
 
 
 async def test_same_project_keys_collapse_to_one_provider() -> None:

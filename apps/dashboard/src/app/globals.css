@@ -259,6 +259,19 @@ code { font-family: "Cascadia Code", "JetBrains Mono", ui-monospace, monospace; 
 .facts dt { color: var(--muted); }
 .facts dd { margin: 0; overflow-wrap: anywhere; }
 .note { margin-top: 12px; font-size: 12px; }
+.scan-coverage { margin-bottom: 12px; }
+.triage-open { justify-self: start; margin-top: 4px; }
+.triage-form { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 6px; }
+.triage-form .search { flex: 1 1 180px; min-width: 0; }
+.scan-verdict { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; font-size: 12px; }
+.scan-coverage .note { margin-top: 6px; }
+.check-grid { list-style: none; margin: 8px 0 0; padding: 0; display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 4px 12px; font-size: 12px; }
+.check-grid li { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.pill-clean, .pill-passed { color: var(--good); border-color: rgba(52, 211, 153, 0.4); }
+.pill-partial, .pill-findings, .pill-timed_out, .pill-skipped, .pill-cloning, .pill-installing,
+.pill-scanning { color: var(--warn); border-color: rgba(245, 158, 11, 0.4); }
+.pill-not_applicable, .pill-empty { color: var(--muted); }
 
 /* ---------------------------------------------------------------- responsive */
 @media (max-width: 1100px) {

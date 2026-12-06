@@ -3,9 +3,12 @@
 Policy (deterministic, see docs/AI_PROVIDER_STRATEGY.md):
   * private content → Ollama only, unless the repository is in NEXUS_CLOUD_AI_ALLOWED_REPOS
   * every prompt is secret-redacted before it is sent anywhere
-  * a 429 cools down the whole *quota group* (project/org) — sibling keys of the same group are
-    never tried to evade the limit; a different provider or a different, legitimately separate
-    group may serve the request instead
+  * a 429 cools down the whole *provider* by default (NEXUS_AI_QUOTA_SCOPE=provider): no other
+    key, project or account of that provider is tried to get around the limit; a different
+    provider (or local Ollama) serves the request instead. Extra quota groups are standby for
+    outages (5xx, network), never for rate limits. NEXUS_AI_QUOTA_SCOPE=group is an explicit
+    opt-in for groups that are genuinely separate entitlements (e.g. separately billed
+    organisations); it is the operator's responsibility that this complies with provider terms
   * models are discovered at runtime; configured names are preferences, not assumptions
 """
 
@@ -90,6 +93,8 @@ class AIRouter:
         self.settings = settings
         self.quota = QuotaManager(db)
         env = settings.env
+        scope = (env.get("NEXUS_AI_QUOTA_SCOPE") or "provider").strip().lower()
+        self.quota_scope = scope if scope in ("provider", "group") else "provider"
         self.preferred = {
             ("gemini", "deep"): env.get("GEMINI_MODEL_DEEP") or "gemini-2.5-pro",
             ("gemini", "fast"): env.get("GEMINI_MODEL_FAST") or "gemini-2.5-flash",
@@ -112,6 +117,18 @@ class AIRouter:
         self.providers["ollama"].append(OllamaProvider(
             env.get("OLLAMA_BASE_URL") or "http://127.0.0.1:11434", transport))
 
+    # ---------------------------------------------------------------- quota
+    def usable(self, provider: Provider) -> bool:
+        return (self.quota.available(provider.quota_group)
+                and self.quota.available(f"provider:{provider.name}"))
+
+    def rate_limited(self, provider: Provider, seconds: float) -> None:
+        """A 429 is the provider saying "slow down": honour it for every key we hold there."""
+        if self.quota_scope == "provider":
+            self.quota.cooldown(f"provider:{provider.name}", seconds)
+        else:
+            self.quota.cooldown(provider.quota_group, seconds)
+
     # ---------------------------------------------------------------- planning
     def cloud_allowed(self, request: AIRequest, repo: str | None) -> bool:
         if request.privacy == "public":
@@ -126,7 +143,7 @@ class AIRouter:
             if provider_name != "ollama" and not allow_cloud:
                 continue
             for provider in self.providers[provider_name]:
-                if self.quota.available(provider.quota_group):
+                if self.usable(provider):
                     out.append(Candidate(provider, tier))
         if not any(c.provider.name == "ollama" for c in out):
             out += [Candidate(p, "local") for p in self.providers["ollama"]]
@@ -149,7 +166,7 @@ class AIRouter:
         tried: set[tuple[str, str]] = set()
         for cand in self.candidates(safe, repo):
             provider = cand.provider
-            if not self.quota.available(provider.quota_group):
+            if not self.usable(provider):
                 continue
             model = await self.resolve_model(provider, cand.tier)
             if model is None or (provider.quota_group, model) in tried:
@@ -163,7 +180,7 @@ class AIRouter:
                 self.quota.record(provider.name, model, provider.quota_group, request.task,
                                   False, error=exc)
                 if exc.status == 429:
-                    self.quota.cooldown(provider.quota_group, exc.retry_after_s or 60)
+                    self.rate_limited(provider, exc.retry_after_s or 60)
                 elif exc.status in (401, 403):
                     self.quota.cooldown(provider.quota_group, 3600)
                 continue
@@ -190,7 +207,10 @@ class AIRouter:
                 rows.append({
                     "provider": name, "configured": True, "quota_group": p.quota_group,
                     "healthy": healthy, "models": len(models),
-                    "cooldown_s": self.quota.cooldowns().get(p.quota_group),
+                    "cooldown_s": max((v for k, v in self.quota.cooldowns().items()
+                                       if k in (p.quota_group, f"provider:{name}")),
+                                      default=None),
+                    "quota_scope": self.quota_scope,
                     "resolved": {tier: pick_model(models, self.preferred[(name, tier)],
                                                   MODEL_HINTS[(name, tier)])
                                  for (pn, tier) in MODEL_HINTS if pn == name},

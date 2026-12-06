@@ -270,8 +270,11 @@ async def _ops(settings: Settings, db: Database, args: argparse.Namespace) -> in
         print(json.dumps(JobQueue(db).counts()))
         return 0
     if args.command == "backup":
-        from nexus.db.backup import backup_database
+        from nexus.db.backup import backup_database, verify_restore
 
+        if args.verify_restore:
+            print(json.dumps(verify_restore(settings, db)))
+            return 0
         result = backup_database(settings, db, keep=args.keep)
         print(json.dumps(result.to_dict()))
         return 0
@@ -416,8 +419,10 @@ def main(argv: list[str] | None = None) -> int:
     i.add_argument("--json", action="store_true")
     sub.add_parser("audit-verify", help="verify the audit hash chain")
     sc = sub.add_parser("scan", help="clone + sandboxed scan of one repository (read-only)")
-    sc.add_argument("repo", help="owner/name or name")
+    sc.add_argument("repo", nargs="?", help="owner/name or name")
     sc.add_argument("--deep", action="store_true", help="also run builds")
+    sc.add_argument("--reassess", action="store_true",
+                    help="apply the coverage cap to older partial scans (no rescan)")
     keys = sub.add_parser("keys", help="manage API keys in Windows Credential Manager")
     keys.add_argument("action", choices=["list", "set", "delete"])
     keys.add_argument("name", nargs="?", help="e.g. GEMINI_API_KEY_01")
@@ -429,6 +434,11 @@ def main(argv: list[str] | None = None) -> int:
     fi = sub.add_parser("findings", help="open findings from the latest scan")
     fi.add_argument("repo")
     fi.add_argument("--all", action="store_true", help="include smells and info")
+    fi.add_argument("--triage", type=int, metavar="ID",
+                    help="finding id to mark (see --as and --reason)")
+    fi.add_argument("--as", dest="triage_as", default="false_positive",
+                    choices=["false_positive", "accepted_risk", "open"])
+    fi.add_argument("--reason", default="", help="why (kept in the audit log)")
     rp = sub.add_parser("repair", help="fix one confirmed/probable finding (policy-gated)")
     rp.add_argument("repo")
     rp.add_argument("--finding", type=int, default=None, help="finding id (default: top one)")
@@ -457,6 +467,8 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("resume", help="clear the emergency stop")
     bk = sub.add_parser("backup", help="consistent, rotated backup of the database")
     bk.add_argument("--keep", type=int, default=None, help="backups to keep (default 14)")
+    bk.add_argument("--verify-restore", action="store_true",
+                    help="restore drill: check the newest backup in a scratch copy")
     idp = sub.add_parser("ideas", help="project ideas: list | generate")
     idp.add_argument("action", choices=["list", "generate"], nargs="?", default="list")
     idp.add_argument("--count", type=int, default=5)
@@ -480,8 +492,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "audit-verify":
             return _audit_verify(db)
         if args.command == "scan":
-            from nexus.intelligence.scan_service import scan_repository
+            from nexus.intelligence.scan_service import reassess_partial_scans, scan_repository
 
+            if args.reassess:
+                print(json.dumps(reassess_partial_scans(db), indent=2))
+                return 0
+            if not args.repo:
+                print("error: give a repository, or --reassess", file=sys.stderr)
+                return 2
             report = scan_repository(settings, db, _full(settings, args.repo), deep=args.deep)
             print(json.dumps(report.to_dict(), indent=2, default=str))
             return 0 if report.status == "succeeded" else 1
@@ -489,6 +507,17 @@ def main(argv: list[str] | None = None) -> int:
             return _keys(settings, args.action, args.name)
         if args.command == "ai":
             return asyncio.run(_ai(settings, db, args))
+        if args.command == "findings" and args.triage is not None:
+            from nexus.intelligence.triage import TriageError, triage_finding
+
+            try:
+                done = triage_finding(db, args.triage, args.triage_as, args.reason, actor="cli")
+            except TriageError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 2
+            print(f"finding {done['id']}: {done['from']} -> {done['status']} "
+                  f"({done['rows']} row(s)); repository health now {done['health']}")
+            return 0
         if args.command == "findings":
             from nexus.intelligence.scan_service import open_findings
 
@@ -497,7 +526,9 @@ def main(argv: list[str] | None = None) -> int:
             for f in rows:
                 loc = f"{f.path}:{f.line}" if f.line else (f.path or "-")
                 print(f"[{f.confidence:<9} {f.severity:<8}] {f.tool:<10} {f.rule:<24} {loc}")
-                print(f"    {f.message[:160]}")
+                print(f"    #{f.id} {f.message[:150]}")
+                if f.evidence:
+                    print(f"    evidence: {f.evidence[:150]}")
             print(f"{len(rows)} findings")
             return 0
         if args.command in ("notify", "health-check"):

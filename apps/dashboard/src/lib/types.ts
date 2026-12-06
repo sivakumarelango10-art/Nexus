@@ -130,6 +130,30 @@ export interface Repository {
   html_url: string;
 }
 
+export type CheckState = "passed" | "failed" | "timed_out" | "skipped" | "not_applicable";
+
+export interface ScanSummary {
+  phase?: string;
+  result?: "clean" | "findings" | "partial" | "empty" | "failed";
+  coverage?: number;
+  confidence?: "high" | "medium" | "low" | "none";
+  total?: number;
+  raw_health?: number | null;
+  checks?: { applicable: number; completed: number; skipped: number; timed_out: number;
+    failed_prerequisites: string[] };
+  categories?: Record<string, CheckState>;
+}
+
+export interface ScanRow {
+  id: number;
+  started_at: string;
+  finished_at: string | null;
+  status: string;
+  health_score: number | null;
+  summary: ScanSummary | null;
+  error: string | null;
+}
+
 export interface Finding {
   id: number;
   tool: string;
@@ -139,6 +163,7 @@ export interface Finding {
   message: string;
   path: string | null;
   line: number | null;
+  evidence?: string | null;
 }
 
 export interface ProviderStatus {

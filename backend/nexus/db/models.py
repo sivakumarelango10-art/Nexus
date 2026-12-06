@@ -185,7 +185,10 @@ class ScanFinding(Base):
     line: Mapped[int | None] = mapped_column(Integer)
     fingerprint: Mapped[str] = mapped_column(String(32), index=True)
     first_seen_at: Mapped[datetime] = mapped_column(default=utcnow)
-    status: Mapped[str] = mapped_column(String(16), default="open")  # open|fixing|fixed|ignored
+    # open | fixing | fixed | false_positive | accepted_risk (the last two are set by a person
+    # and carried to later scans of the same fingerprint)
+    status: Mapped[str] = mapped_column(String(16), default="open")
+    evidence: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class AIUsage(Base):

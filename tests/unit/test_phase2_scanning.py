@@ -344,3 +344,62 @@ def test_clone_failure_of_a_non_empty_repository_is_still_a_failure(
     with db.session() as s:
         repo = s.get(Repository, 7)
         assert repo is not None and repo.last_scanned_at is None
+
+
+def test_install_network_timeout_is_environment_info_with_the_real_error() -> None:
+    from nexus.intelligence.scanners import _deps_parser
+
+    noisy = "\n".join(["Progress: resolved 460, reused 0, downloaded 456, added 456"] * 50
+                      + ["[WARN] Request took 27207ms: https://registry.npmjs.org/react",
+                         "[23] The operation was aborted due to timeout"])
+    found = _deps_parser("node")(step(noisy, exit_code=1, name="node-install:."), "")
+    assert [(f.rule, f.confidence) for f in found] == [("dependency-install-network", "info")]
+    assert "aborted due to timeout" in found[0].evidence and "Progress:" not in found[0].evidence
+    real = _deps_parser("node")(step("ERR_PNPM_OUTDATED_LOCKFILE  lockfile is stale",
+                                     exit_code=1, name="node-install:."), "")
+    assert [(f.rule, f.confidence) for f in real] == [("dependency-install-failed", "probable")]
+    assert "OUTDATED_LOCKFILE" in real[0].evidence
+
+
+def test_installs_tolerate_slow_registries() -> None:
+    from nexus.intelligence.profile import NodeProject
+    from nexus.intelligence.scanners import _pm_install
+
+    for pm in ("pnpm", "npm"):
+        cmd = _pm_install(NodeProject(path="", package_manager=pm, has_lockfile=True))
+        assert "--fetch-timeout=600000" in cmd and "--ignore-scripts" in cmd
+
+
+def test_pnpm_workspace_members_are_installed_by_the_root(tmp_path: Path) -> None:
+    from nexus.intelligence.scan_service import plan_steps
+
+    (tmp_path / "pnpm-workspace.yaml").write_text("packages:\n  - apps/*\n", encoding="utf-8")
+    (tmp_path / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
+    (tmp_path / "package.json").write_text('{"scripts": {"test": "pnpm -r test"}}',
+                                           encoding="utf-8")
+    (tmp_path / "apps" / "web").mkdir(parents=True)
+    (tmp_path / "apps" / "web" / "package.json").write_text(
+        '{"dependencies": {"shared": "workspace:*"}, "devDependencies": {"typescript": "5",'
+        ' "eslint": "9"}}', encoding="utf-8")
+    (tmp_path / "apps" / "web" / "tsconfig.json").write_text("{}", encoding="utf-8")
+    profile = build_profile(tmp_path)
+    root, web = profile.node
+    assert (root.path, root.workspace_member) == ("", False)
+    assert (web.path, web.workspace_member, web.package_manager) == ("apps/web", True, "pnpm")
+    steps = plan_steps([], profile.node, deep=False)
+    names = [st.name for st in steps]
+    assert names[0] == "node-install:." and "node-install:apps/web" not in names
+    member = [st for st in steps if st.name.endswith(":apps/web")]
+    assert member and all(st.group == "node:." for st in member)  # root install gates them
+    test_step = next(st for st in steps if st.name == "node-test:.")
+    assert "/work/.nexus/bin" in test_step.script  # `pnpm` inside package scripts resolves
+    eslint = next(st for st in steps if st.name == "eslint:apps/web")
+    assert "--ignore-pattern '.nexus/**'" in eslint.script
+
+
+def test_standalone_subprojects_still_install_themselves(tmp_path: Path) -> None:
+    (tmp_path / "package.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "web").mkdir()
+    (tmp_path / "web" / "package.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "web" / "package-lock.json").write_text("{}", encoding="utf-8")
+    assert [n.workspace_member for n in build_profile(tmp_path).node] == [False, False]

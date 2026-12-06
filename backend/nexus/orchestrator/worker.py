@@ -95,7 +95,8 @@ async def h_scan(sv: Services, job: ClaimedJob) -> dict[str, Any]:
             dedupe_minutes=60 * 24))
     else:
         _alert_critical_findings(sv, job, report.scan_id)
-    return {"status": report.status, "health": report.health_score, "coverage": report.coverage}
+    return {"status": report.status, "result": report.result, "health": report.health_score,
+            "coverage": report.coverage, "confidence": report.confidence}
 
 
 def _alert_critical_findings(sv: Services, job: ClaimedJob, scan_id: int) -> None:
@@ -193,6 +194,11 @@ async def run_worker(settings: Settings, db: Database, *, max_jobs: int | None =
             f"{recovered} job(s) were still marked running after their lease expired, so a "
             "previous worker crashed or was closed. They were re-queued.", source="worker",
             dedupe_key="worker-recovered", dedupe_minutes=60))
+    from nexus.intelligence.scan_service import recover_interrupted_scans
+
+    interrupted = recover_interrupted_scans(db, queue.running_targets())
+    if interrupted:
+        log.warning("%s scan(s) were cut off by a stopped worker; marked failed", interrupted)
     try:
         while max_jobs is None or sum(stats.values()) < max_jobs:
             if settings.stop_file.exists():
@@ -206,7 +212,7 @@ async def run_worker(settings: Settings, db: Database, *, max_jobs: int | None =
             try:
                 if handler is None:
                     raise ValueError(f"unknown job kind {job.kind}")
-                result = await handler(sv, job)
+                result = await _with_heartbeat(queue, job.id, handler(sv, job))
                 queue.complete(job.id, result)
                 stats["succeeded"] += 1
             except Exception as exc:  # noqa: BLE001 - every failure is recorded on the job
@@ -223,6 +229,26 @@ async def run_worker(settings: Settings, db: Database, *, max_jobs: int | None =
     with db.session() as s:
         audit.append(s, ACTOR, "worker.finished", None, dict(stats))
     return stats
+
+
+async def _with_heartbeat(queue: JobQueue, job_id: int,
+                          work: Awaitable[dict[str, Any]]) -> dict[str, Any]:
+    """Keep the job's lease alive while a long scan runs, so no second worker re-claims it."""
+    interval = max(5.0, queue.lease_s / 4)
+
+    async def beat() -> None:
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                await asyncio.to_thread(queue.heartbeat, job_id)
+            except Exception:  # noqa: BLE001 - a missed beat is retried next interval
+                log.debug("lease heartbeat failed", exc_info=True)
+
+    pulse = asyncio.create_task(beat())
+    try:
+        return await work
+    finally:
+        pulse.cancel()
 
 
 def _alert_failure(settings: Settings, db: Database, job: ClaimedJob, exc: Exception,

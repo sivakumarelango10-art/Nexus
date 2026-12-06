@@ -89,6 +89,31 @@ class JobQueue:
                 job.checkpoint = {**(job.checkpoint or {}), **data}
                 job.lease_expires_at = datetime.now(UTC) + timedelta(seconds=self.lease_s)
 
+    def heartbeat(self, job_id: int) -> bool:
+        """Extend a running job's lease while its handler is still working. False when the job
+        is no longer this worker's to run (it was requeued or finished elsewhere)."""
+        with self.db.session() as s:
+            job = s.get(Job, job_id)
+            if job is None or job.status != "running":
+                return False
+            job.lease_expires_at = datetime.now(UTC) + timedelta(seconds=self.lease_s)
+            return True
+
+    def running_targets(self) -> set[str]:
+        with self.db.session() as s:
+            return {t for t in s.scalars(select(Job.target).where(Job.status == "running"))
+                    if t}
+
+    def cancel(self, job_id: int) -> bool:
+        """Cancel one queued job. A running job is never killed mid-step; stop it with the
+        emergency stop, which halts the worker before its next job."""
+        with self.db.session() as s:
+            job = s.get(Job, job_id)
+            if job is None or job.status != "queued":
+                return False
+            job.status, job.finished_at = "cancelled", datetime.now(UTC)
+            return True
+
     def complete(self, job_id: int, result: dict[str, Any]) -> None:
         with self.db.session() as s:
             job = s.get(Job, job_id)

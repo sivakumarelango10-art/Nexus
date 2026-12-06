@@ -136,6 +136,12 @@ class FindingOut(BaseModel):
     line: int | None
     status: str
     first_seen_at: datetime
+    evidence: str | None = None
+
+
+class TriageIn(BaseModel):
+    status: str
+    reason: str = ""
 
 
 AGENT_STATES = {"discover": "discovering", "scan": "scanning", "repair": "repairing",
@@ -348,6 +354,19 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
             raise HTTPException(503, "control endpoints are disabled: set NEXUS_API_TOKEN")
         if not token or not hmac.compare_digest(token.encode(), expected.encode()):
             raise HTTPException(401, "missing or invalid X-Nexus-Token")
+
+    @app.post("/api/findings/{finding_id}/triage")
+    def triage(finding_id: int, body: TriageIn,
+               x_nexus_token: str | None = Header(default=None)) -> dict[str, Any]:
+        """Mark a finding false_positive / accepted_risk (with a reason) or reopen it."""
+        from nexus.intelligence.triage import TriageError, triage_finding
+
+        require_token(x_nexus_token)
+        try:
+            return triage_finding(database, finding_id, body.status, body.reason,
+                                  actor="dashboard")
+        except TriageError as exc:
+            raise HTTPException(404 if "does not exist" in str(exc) else 400, str(exc)) from None
 
     @app.post("/api/discovery/runs")
     async def trigger_discovery(enrich: bool = True,

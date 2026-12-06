@@ -36,6 +36,8 @@ class NodeProject:
     has_eslint: bool = False
     test_runner: str | None = None  # vitest | jest | other | None
     prisma_schema: str | None = None  # schema path relative to the project, if Prisma is used
+    # member of the root's pnpm/yarn/npm workspace: installed by the root, never on its own
+    workspace_member: bool = False
 
 
 @dataclass
@@ -96,8 +98,18 @@ def build_profile(root: Path) -> TechProfile:
     profile.java = any(Path(p).name in ("pom.xml", "build.gradle", "build.gradle.kts")
                        for p in paths)
 
-    for pkg in sorted(p for p in paths if Path(p).name == "package.json"
-                      and len(Path(p).parts) <= 3):
+    root_pkg: dict[str, object] = {}
+    if "package.json" in names:
+        try:
+            loaded = json.loads(_read(root / "package.json"))
+            root_pkg = loaded if isinstance(loaded, dict) else {}
+        except ValueError:
+            root_pkg = {}
+    is_workspace = "pnpm-workspace.yaml" in names or bool(root_pkg.get("workspaces"))
+    root_manager: tuple[str, bool] | None = None
+    # root first: a workspace's members depend on the root install
+    for pkg in sorted((p for p in paths if Path(p).name == "package.json"
+                       and len(Path(p).parts) <= 3), key=lambda x: (len(Path(x).parts), x)):
         directory = Path(pkg).parent.as_posix()
         directory = "" if directory == "." else directory
         prefix = f"{directory}/" if directory else ""
@@ -119,6 +131,11 @@ def build_profile(root: Path) -> TechProfile:
             if f"{prefix}{lockfile}" in names:
                 manager, lock = mgr, True
                 break
+        member = bool(directory) and is_workspace and not lock and root_manager is not None
+        if not directory:
+            root_manager = (manager, lock)
+        elif member and root_manager is not None:
+            manager, lock = root_manager
         runner = "vitest" if "vitest" in deps else "jest" if "jest" in deps else None
         test_script = str(scripts.get("test", "")) if scripts else ""
         if runner is None and test_script and "no test specified" not in test_script:
@@ -141,6 +158,7 @@ def build_profile(root: Path) -> TechProfile:
             has_eslint="eslint" in deps,
             test_runner=runner,
             prisma_schema=prisma_schema,
+            workspace_member=member,
         ))
 
     py_dirs: dict[str, PythonProject] = {}

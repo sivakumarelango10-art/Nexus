@@ -102,3 +102,40 @@ def test_cycle_continues_when_backup_raises_a_database_error(
     assert asyncio.run(_run_cycle(settings, db)) == 0
     assert ran == ["plan", "worker"]
     db.dispose()
+
+
+def test_restore_drill_checks_the_newest_backup_without_touching_it(tmp_path: Path) -> None:
+    from nexus.db.backup import verify_restore
+
+    db, settings = make_db(tmp_path)
+    with pytest.raises(BackupError, match="no backup"):
+        verify_restore(settings, db)
+    with db.session() as s:
+        s.add(Job(kind="scan", target="o/a", status="queued"))
+    made = backup_database(settings, db, keep=3)
+    before = made.path.read_bytes()
+    result = verify_restore(settings, db)
+    assert result["ok"] is True and result["integrity"] == "ok"
+    assert result["audit_chain_ok"] is True and result["live_tables_smaller_than_backup"] == []
+    assert made.path.read_bytes() == before  # the backup itself is never opened for writing
+    with db.session() as s:
+        assert s.scalars(select(AuditLog.action).where(
+            AuditLog.action == "db.restore_verified")).first()
+        s.query(Job).delete()  # simulate data loss after the backup
+    assert verify_restore(settings, db)["live_tables_smaller_than_backup"] == ["jobs"]
+    db.dispose()
+
+
+def test_restore_drill_detects_a_tampered_audit_chain(tmp_path: Path) -> None:
+    from nexus.db.backup import verify_restore
+
+    db, settings = make_db(tmp_path)
+    backup_database(settings, db, keep=3)  # leaves one audit entry in the live database
+    made = backup_database(settings, db, keep=3, now=datetime.now(UTC) + timedelta(seconds=5))
+    con = sqlite3.connect(made.path)
+    assert con.execute("UPDATE audit_logs SET actor = 'mallory'").rowcount
+    con.commit()
+    con.close()
+    with pytest.raises(BackupError, match="restore drill failed"):
+        verify_restore(settings, db, made.path)
+    db.dispose()

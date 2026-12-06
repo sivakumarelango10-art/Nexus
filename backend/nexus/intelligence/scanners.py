@@ -46,8 +46,17 @@ def _rel(path: str) -> str:
     return path.split("/work/", 1)[1] if "/work/" in path else path.lstrip("./")
 
 
+_NOISE = re.compile(r"^\s*(Progress:|Packages:|\[WARN\] (Request took|Tarball download)|[+\-]{3,}"
+                    r"|npm (WARN|notice)|Downloading |Already up to date)")
+_NETWORK = re.compile(r"ETIMEDOUT|ECONNRESET|EAI_AGAIN|ENOTFOUND|socket hang up|aborted due to "
+                      r"timeout|ERR_PNPM_META_FETCH_FAIL|ERR_PNPM_FETCH_|network timeout|"
+                      r"Read timed out|Temporary failure in name resolution", re.IGNORECASE)
+
+
 def _tail(step: StepResult, lines: int = 12) -> str:
-    text = (step.stdout + "\n" + step.stderr).strip().splitlines()
+    """The end of a step's output without progress/warning chatter, newest last."""
+    text = [ln for ln in (step.stdout + "\n" + step.stderr).strip().splitlines()
+            if ln.strip() and not _NOISE.match(ln)]
     return " | ".join(text[-lines:])
 
 
@@ -180,15 +189,17 @@ _COREPACK = "mkdir -p /work/.nexus/bin && corepack enable --install-directory /w
 
 def _pm_install(project: NodeProject) -> str:
     flags = "--ignore-scripts"
+    # slow links: large tarballs (next, typescript, swc) need minutes, not pnpm's default 60 s
+    net = "--fetch-timeout=600000 --fetch-retries=5"
     if project.package_manager == "pnpm":
         return (_COREPACK +
-                f"/work/.nexus/bin/pnpm install {flags} "
+                f"/work/.nexus/bin/pnpm install {flags} {net} --network-concurrency=8 "
                 + ("--frozen-lockfile" if project.has_lockfile else "--no-frozen-lockfile"))
     if project.package_manager == "yarn":
         return _COREPACK + f"/work/.nexus/bin/yarn install {flags}"
     if project.has_lockfile:
-        return f"npm ci {flags} --no-audit --no-fund --loglevel=error"
-    return f"npm install {flags} --no-audit --no-fund --loglevel=error"
+        return f"npm ci {flags} {net} --no-audit --no-fund --loglevel=error"
+    return f"npm install {flags} {net} --no-audit --no-fund --loglevel=error"
 
 
 def _run_script(project: NodeProject, script: str) -> str:
@@ -197,44 +208,57 @@ def _run_script(project: NodeProject, script: str) -> str:
     return f"npm run {shlex.quote(script)}"
 
 
+def _in(d: str) -> str:
+    """Enter a project directory with its own, the workspace root's and corepack's binaries on
+    PATH, so hoisted workspace tools and `pnpm`/`yarn` inside package scripts resolve."""
+    return (f'cd {d} && export PATH="$PWD/node_modules/.bin:/work/node_modules/.bin:'
+            f'/work/.nexus/bin:$PATH"')
+
+
 def node_steps(project: NodeProject, deep: bool) -> list[ScanStep]:
     d = shlex.quote(project.path or ".")
     label = project.path or "."
-    group = f"node:{label}"
-    steps = [ScanStep(f"node-install:{label}", NODE_IMAGE,
-                      f"cd {d} && {_pm_install(project)}", network=True, required=True,
-                      parser=_deps_parser("node"), timeout_s=1200, group=group,
-                      analysis=False)]
+    # a workspace member is installed by the root install; if that fails, its checks skip too
+    group = "node:." if project.workspace_member else f"node:{label}"
+    steps: list[ScanStep] = []
+    if not project.workspace_member:
+        steps.append(ScanStep(f"node-install:{label}", NODE_IMAGE,
+                              f"cd {d} && {_pm_install(project)}", network=True, required=True,
+                              parser=_deps_parser("node"), timeout_s=1200, group=group,
+                              analysis=False))
     if project.prisma_schema:
         # Installs run with --ignore-scripts, so Prisma's postinstall never generates the client;
         # without it every query is typed `any` and tsc/tests report false failures.
         steps.append(ScanStep(f"prisma-generate:{label}", NODE_IMAGE,
-                              f"cd {d} && ./node_modules/.bin/prisma generate "
+                              f"{_in(d)} && prisma generate "
                               f"--schema {shlex.quote(project.prisma_schema)} 2>&1",
                               network=True, required=True, parser=_deps_parser("node"),
                               timeout_s=300, group=group, analysis=False))
-    if project.package_manager == "npm" and project.has_lockfile:
+    if (project.package_manager == "npm" and project.has_lockfile
+            and not project.workspace_member):
         steps.append(ScanStep(f"npm-audit:{label}", NODE_IMAGE,
                               f"cd {d} && npm audit --json --omit=dev || true",
                               network=True, parser=parse_npm_audit, timeout_s=300,
                               group=group))
     if project.has_typescript and project.has_tsconfig:
         steps.append(ScanStep(f"tsc:{label}", NODE_IMAGE,
-                              f"cd {d} && ./node_modules/.bin/tsc --noEmit --pretty false "
+                              f"{_in(d)} && tsc --noEmit --pretty false "
                               "-p tsconfig.json 2>&1", network=False, parser=parse_tsc,
                               group=group))
     if project.has_eslint:
+        # .nexus/ holds NEXUS's own venv/corepack cache inside the sandbox copy: never the
+        # repository's code
         steps.append(ScanStep(f"eslint:{label}", NODE_IMAGE,
-                              f"cd {d} && ./node_modules/.bin/eslint . -f json "
+                              f"{_in(d)} && eslint . -f json --ignore-pattern '.nexus/**' "
                               "--no-error-on-unmatched-pattern 2>/dev/null || true",
                               network=False, parser=parse_eslint, group=group))
     if project.test_runner:
         steps.append(ScanStep(f"node-test:{label}", NODE_IMAGE,
-                              f"cd {d} && {_run_script(project, 'test')} 2>&1",
+                              f"{_in(d)} && {_run_script(project, 'test')} 2>&1",
                               network=False, parser=parse_node_test, group=group))
     if deep and "build" in project.scripts:
         steps.append(ScanStep(f"node-build:{label}", NODE_IMAGE,
-                              f"cd {d} && {_run_script(project, 'build')} 2>&1",
+                              f"{_in(d)} && {_run_script(project, 'build')} 2>&1",
                               network=False, parser=parse_node_build, timeout_s=1200,
                               group=group))
     return steps
@@ -338,7 +362,14 @@ def _deps_parser(kind: str) -> Parser:
         text = step.stdout + step.stderr
         if step.ok and "NEXUS_DEPS_FAILED" not in text:
             return []
+        tail = _tail(step)
+        if step.timed_out or _NETWORK.search(text):
+            # the registry was slow or unreachable: an environment problem, not a code defect
+            return [Finding(f"{kind}-install", "dependency-install-network", "low", "info",
+                            "environment", "dependency download timed out or the package "
+                            "registry was unreachable", project or None,
+                            evidence=_msg(tail[-280:]))]
         return [Finding(f"{kind}-install", "dependency-install-failed", "medium", "probable",
-                        "environment", _msg(f"dependency installation failed: {_tail(step)}"),
-                        project or None)]
+                        "environment", "dependency installation failed", project or None,
+                        evidence=_msg(tail[-280:]))]
     return parse

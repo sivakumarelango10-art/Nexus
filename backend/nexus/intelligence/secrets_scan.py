@@ -49,6 +49,54 @@ def _is_placeholder(rule: str, value: str) -> bool:
     return False
 
 
+_TEST_PATH = re.compile(r"(^|/)(tests?|__tests__|e2e|spec|fixtures?)/"
+                        r"|(^|/)(test_[^/]*|conftest)\.py$|\.(test|spec)\.[cm]?[jt]sx?$")
+_DOC_PATH = re.compile(r"(^|/)docs?/|\.(md|mdx|rst|txt|adoc)$", re.IGNORECASE)
+_CI_PATH = re.compile(r"(^|/)\.github/workflows/|(^|/)(docker-)?compose[^/]*\.ya?ml$")
+# hosts that only mean "this machine / the compose service": matched in text, never bound
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "::1",  # noqa: S104
+                "db", "postgres", "database", "host.docker.internal", "pg"}
+_KEY_BODY = re.compile(r"^[\s\"'`]*[A-Za-z0-9+/]{40,}={0,2}[\s\"'`,]*$")
+
+
+def path_context(rel: str) -> str:
+    """Where a match sits: test, docs, example, ci or source. Context lowers confidence; it
+    never hides a match."""
+    if _ENV_TEMPLATE.search(rel):
+        return "example"
+    if _TEST_PATH.search(rel):
+        return "test"
+    if _DOC_PATH.search(rel):
+        return "docs"
+    if _CI_PATH.search(rel):
+        return "ci"
+    return "source"
+
+
+def classify(rule: str, value: str, rel: str, following: list[str]) -> tuple[str, str]:
+    """(confidence, evidence) for one match. Only a match in application source with real
+    material is "confirmed"; fixtures, docs and local development values are downgraded and
+    say why, so they can be reviewed or dismissed instead of drowning real leaks."""
+    context = path_context(rel)
+    if rule == "private-key":
+        if not any(_KEY_BODY.match(line) for line in following[:3]):
+            return "smell", f"key header only, no key material follows ({context} file)"
+        if context != "source":
+            return "probable", f"key material in a {context} file"
+        return "confirmed", "key header followed by key material"
+    if rule == "postgres-url-with-password":
+        m = _DB_URL.search(value)
+        host = (m["host"].lower() if m else "")
+        if host in _LOCAL_HOSTS:
+            return "smell", f"local development database ({host}) in a {context} file"
+        if context != "source":
+            return "probable", f"database URL with a password in a {context} file"
+        return "confirmed", "database URL with a password for a non-local host"
+    if context != "source":
+        return "probable", f"token-shaped value in a {context} file"
+    return "confirmed", "token-shaped value in application source"
+
+
 def scan_secrets(root: Path, max_findings: int = 200) -> list[Finding]:
     findings: list[Finding] = []
     for dirpath, dirnames, filenames in os.walk(root):
@@ -69,16 +117,20 @@ def scan_secrets(root: Path, max_findings: int = 200) -> list[Finding]:
             if b"\x00" in data[:4096]:
                 continue  # binary
             text = data.decode("utf-8", errors="ignore")
-            for lineno, line in enumerate(text.splitlines(), start=1):
+            lines = text.splitlines()
+            for lineno, line in enumerate(lines, start=1):
                 if len(line) > 4000:
                     continue
                 for rule, pattern, severity in RULES:
                     match = pattern.search(line)
                     if not match or _is_placeholder(rule, match.group(0)):
                         continue
+                    confidence, evidence = classify(rule, match.group(0), rel,
+                                                    lines[lineno:lineno + 3])
                     findings.append(Finding(
-                        "nexus-secrets", rule, severity, "confirmed", "secret",
-                        f"possible {rule.replace('-', ' ')} (value not shown)", rel, lineno))
+                        "nexus-secrets", rule, severity, confidence, "secret",
+                        f"possible {rule.replace('-', ' ')} (value not shown)", rel, lineno,
+                        evidence))
                     if len(findings) >= max_findings:
                         return findings
     return findings

@@ -35,6 +35,17 @@ export async function notificationAction(body: NotificationAction): Promise<unkn
   return response.json();
 }
 
+export type TriageStatus = "false_positive" | "accepted_risk" | "open";
+
+export async function triageFinding(id: number, status: TriageStatus, reason: string): Promise<unknown> {
+  const response = await fetch("/control/findings", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id, status, reason }),
+  });
+  if (!response.ok) throw new ApiError(response.status, `triage ${status} failed`);
+  return response.json();
+}
+
 export function relativeTime(iso: string | null, now = Date.now()): string {
   if (!iso) return "—";
   const t = Date.parse(iso.endsWith("Z") || iso.includes("+") ? iso : `${iso}Z`);

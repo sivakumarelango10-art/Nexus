@@ -25,6 +25,16 @@ usage per *quota owner* (project/org), not per key. If several keys share an own
 budget. On 429 the router backs off or falls back to another *provider* — it never cycles keys to evade
 a limit. This is enforced in code and covered by tests in Phase 3.
 
+**Correction (2026-12-06, master audit).** Until this date the code cooled down only the *quota group*
+that returned 429 and then tried the provider's next declared group. With 10 Gemini and 5 Groq groups
+declared in `.env`, that amounted to rotating projects/accounts on a rate limit, contradicting the rule
+above. The default is now `NEXUS_AI_QUOTA_SCOPE=provider`: a 429 pauses **every** key of that provider
+for the `Retry-After` period and the request moves to the next provider or local Ollama. Additional
+groups remain useful only as standby for outages (5xx, network errors, a revoked key). Setting
+`NEXUS_AI_QUOTA_SCOPE=group` is an explicit operator opt-in for genuinely separate entitlements
+(for example separately billed organisations), and complying with each provider's terms is then the
+operator's responsibility. Tests: `tests/unit/test_ai_router.py`.
+
 ## 3. Router design (Phase 3)
 
 ```

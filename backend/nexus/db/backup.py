@@ -8,7 +8,9 @@ backup name pattern are ever rotated away.
 from __future__ import annotations
 
 import re
+import shutil
 import sqlite3
+import tempfile
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -80,3 +82,58 @@ def backup_database(settings: Settings, db: Database, keep: int | None = None,
     with db.session() as s:
         audit.append(s, "backup", "db.backup", None, out.to_dict())
     return out
+
+
+def latest_backup(settings: Settings) -> Path | None:
+    folder = backup_dir(settings)
+    if not folder.exists():
+        return None
+    found = sorted(p for p in folder.iterdir() if p.is_file() and _NAME.match(p.name))
+    return found[-1] if found else None
+
+
+def verify_restore(settings: Settings, db: Database, backup: Path | None = None
+                   ) -> dict[str, object]:
+    """Restore drill: copy a backup to a scratch file, open it as a NEXUS database, run the
+    integrity check and the audit-chain verification, and compare table sizes with the live
+    database. The live database and the backup file are never modified."""
+    from sqlalchemy import func, select
+
+    from nexus.db.models import Base
+
+    backup = backup or latest_backup(settings)
+    if backup is None or not backup.exists():
+        raise BackupError("no backup to verify; run `nexus backup` first")
+    with tempfile.TemporaryDirectory(prefix="nexus-restore-") as tmp:
+        scratch = Path(tmp) / "restored.db"
+        shutil.copy2(backup, scratch)
+        conn = sqlite3.connect(scratch)
+        try:
+            integrity = conn.execute("PRAGMA integrity_check").fetchone()
+        finally:
+            conn.close()
+        restored = Database(f"sqlite:///{scratch.as_posix()}")
+        try:
+            with restored.session() as s:
+                chain = audit.verify(s)
+                restored_counts = {t.name: int(s.scalar(select(func.count()).select_from(t)) or 0)
+                                   for t in Base.metadata.sorted_tables
+                                   if restored.engine.dialect.has_table(s.connection(), t.name)}
+        finally:
+            restored.engine.dispose()
+    with db.session() as s:
+        live_counts = {t: int(s.scalar(select(func.count()).select_from(
+            Base.metadata.tables[t])) or 0) for t in restored_counts}
+    # the live database only grows after a backup: fewer live rows means data was lost
+    shrunk = sorted(t for t, n in restored_counts.items() if live_counts.get(t, 0) < n
+                    and t not in ("system_state",))
+    ok = bool(integrity) and integrity[0] == "ok" and chain.ok
+    result = {"backup": backup.name, "integrity": integrity[0] if integrity else None,
+              "audit_chain_ok": chain.ok, "audit_entries": chain.entries,
+              "tables": len(restored_counts), "rows": sum(restored_counts.values()),
+              "live_tables_smaller_than_backup": shrunk, "ok": ok}
+    with db.session() as s:
+        audit.append(s, "backup", "db.restore_verified", None, result)
+    if not ok:
+        raise BackupError(f"restore drill failed: {result}")
+    return result

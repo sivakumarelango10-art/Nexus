@@ -24,6 +24,7 @@ class Finding:
     message: str
     path: str | None = None
     line: int | None = None
+    evidence: str = ""  # why this confidence was chosen; not part of the fingerprint
 
     def __post_init__(self) -> None:
         if self.severity not in SEVERITIES:

@@ -46,6 +46,19 @@ REPOS = [
 E2E_TOKEN = "nexus-e2e-token"  # noqa: S105
 
 
+def _scan_summary(health: int, partial: bool) -> dict[str, object]:
+    categories = {"install": "passed", "lint": "passed", "typecheck": "passed",
+                  "test": "skipped" if partial else "passed", "build": "not_applicable",
+                  "security": "passed"}
+    return {"counts": {}, "total": 0 if health == 100 else 1, "raw_health": health,
+            "result": "partial" if partial else "clean" if health == 100 else "findings",
+            "coverage": 0.95 if partial else 1.0, "confidence": "medium" if partial else "high",
+            "checks": {"applicable": 20, "completed": 19 if partial else 20,
+                       "skipped": 1 if partial else 0, "timed_out": 0,
+                       "failed_prerequisites": []},
+            "categories": categories}
+
+
 def seed(settings: Settings, db: Database) -> None:
     now = datetime.now(UTC)
     with db.session() as s:
@@ -60,9 +73,11 @@ def seed(settings: Settings, db: Database) -> None:
             s.flush()
             if health is None:
                 continue
-            scan = RepositoryScan(repository_id=repo.id, status="succeeded", head_sha="a" * 40,
-                                  health_score=health, summary={"coverage": 1.0},
-                                  finished_at=now)
+            partial = name == "hydra-3d"  # one incomplete scan: shown as partial, not clean
+            scan = RepositoryScan(repository_id=repo.id,
+                                  status="partial" if partial else "succeeded",
+                                  head_sha="a" * 40, health_score=health,
+                                  summary=_scan_summary(health, partial), finished_at=now)
             s.add(scan)
             s.flush()
             if health < 100:
