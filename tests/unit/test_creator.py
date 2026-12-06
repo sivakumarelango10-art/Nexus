@@ -8,12 +8,14 @@ from pathlib import Path
 
 import pytest
 
+from nexus.autonomy import approvals
 from nexus.core.policy import PolicyViolation
 from nexus.creator.service import (
     CreatorError,
     best_idea,
     create_project,
     generate_ideas,
+    request_creation,
     score_idea,
 )
 from nexus.creator.templates import TEMPLATES, IdeaText, render
@@ -75,6 +77,13 @@ async def test_generate_and_create_private_project(tmp_path: Path, db: Database)
     remote = FakeRemote()
     settings = settings_for(tmp_path)
     async with writer_for(remote, settings, db) as w, reader_for(remote) as r:
+        # a new repository is never created without a person's approval
+        with pytest.raises(PolicyViolation, match="approval"):
+            await create_project(db, best, writer=w, reader=r)
+        assert remote.writes() == []
+        approval_id = request_creation(db, settings, best)
+        assert request_creation(db, settings, best) == approval_id  # no duplicate requests
+        approvals.decide(db, approval_id, "approve", "test", "looks useful")
         full = await create_project(db, best, writer=w, reader=r)
         assert full == f"{OWNER}/habit-forge"
         files = remote.files_at(full, "main")

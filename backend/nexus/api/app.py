@@ -23,6 +23,8 @@ from sqlalchemy import or_, select
 from nexus import __version__, audit
 from nexus.config import Settings
 from nexus.db.models import (
+    Approval,
+    AuditLog,
     DiscoveryRun,
     Job,
     ProjectIdea,
@@ -144,8 +146,40 @@ class TriageIn(BaseModel):
     reason: str = ""
 
 
+class ReasonIn(BaseModel):
+    reason: str = ""
+
+
+class GlobalAutonomyIn(BaseModel):
+    reason: str = ""
+    mode: int | None = None
+    default_mode: int | None = None
+    operations: dict[str, str] | None = None
+
+
+class RepoPolicyIn(BaseModel):
+    """Only the fields present in the request change; an explicit null resets one to inherit."""
+
+    reason: str = ""
+    mode: int | None = None
+    operations: dict[str, str] | None = None
+    repair_categories: list[str] | None = None
+    max_risk: str | None = None
+    max_files: int | None = None
+    max_lines: int | None = None
+    max_prs_per_day: int | None = None
+    rollback: str | None = None
+    note: str | None = None
+
+
+class DecisionIn(BaseModel):
+    decision: str
+    reason: str = ""
+
+
 AGENT_STATES = {"discover": "discovering", "scan": "scanning", "repair": "repairing",
-                "merge_pending": "reviewing", "create_project": "creating"}
+                "merge_pending": "reviewing", "create_project": "creating",
+                "approval": "repairing"}
 
 
 def build_state(settings: Settings, database: Database) -> dict[str, Any]:
@@ -186,7 +220,18 @@ def build_state(settings: Settings, database: Database) -> dict[str, Any]:
                 "by_category": dict(Counter(r.category for r in repos).most_common()),
             },
             "notifications": notify_summary(database),
+            "autonomy": _autonomy_brief(settings, database),
         }
+
+
+def _autonomy_brief(settings: Settings, database: Database) -> dict[str, Any]:
+    from nexus.core.policy import AutonomyPolicy
+
+    g = AutonomyPolicy(settings, database).global_settings()
+    with database.session() as s:
+        pending = len(list(s.scalars(select(Approval.id).where(Approval.status == "pending"))))
+    return {"mode": g["mode"], "mode_name": g["mode_name"], "default_mode": g["default_mode"],
+            "pending_approvals": pending}
 
 
 log = logging.getLogger(__name__)
@@ -205,7 +250,9 @@ RECOVERY_COOLDOWN = timedelta(minutes=2)
 def create_app(settings: Settings | None = None, db: Database | None = None,
                client_factory: ClientFactory = default_client_factory,
                health_interval_s: float = 300,
-               recovery_launcher: Callable[[Settings], int] | None = None) -> FastAPI:
+               recovery_launcher: Callable[[Settings], int] | None = None,
+               worker_launcher: Callable[[Settings, Database], int | None] | None = None
+               ) -> FastAPI:
     settings = settings or Settings.load()
     database = db or Database(settings.database_url)
     discovery_lock = asyncio.Lock()
@@ -464,6 +511,131 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         }
 
     ai_cache: dict[str, Any] = {}
+
+    # ------------------------------------------------------------------ autonomy
+    from nexus.autonomy import approvals as approval_store
+    from nexus.core.policy import AutonomyError, AutonomyPolicy
+    from nexus.core.policy import autonomy as autonomy_rules
+
+    def autonomy() -> AutonomyPolicy:
+        return AutonomyPolicy(settings, database)
+
+    def repo_name(owner: str, name: str) -> str:
+        full = f"{owner}/{name}"
+        if not all(part and len(part) <= 100 and all(c.isalnum() or c in "-_." for c in part)
+                   for part in (owner, name)):
+            raise HTTPException(400, "invalid repository name")
+        return full
+
+    @app.get("/api/autonomy")
+    def autonomy_overview() -> dict[str, Any]:
+        pol = autonomy()
+        return {
+            "global": pol.global_settings(),
+            "create_repo": pol.global_operation("create_repo").to_dict(),
+            "modes": [{"mode": m, "name": n, "summary": autonomy_rules.MODE_SUMMARY[m],
+                       "operations": autonomy_rules.MODE_DEFAULTS[m]}
+                      for m, n in autonomy_rules.MODES.items()],
+            "operations": list(autonomy_rules.OPERATIONS),
+            "categories": list(autonomy_rules.REPAIR_CATEGORIES),
+            "defaults": {**autonomy_rules.DEFAULT_LIMITS,
+                         "repair_categories": list(autonomy_rules.DEFAULT_REPAIR_CATEGORIES)},
+            "repositories": [e.to_dict() for e in pol.effective_all()],
+        }
+
+    @app.get("/api/autonomy/repositories/{owner}/{name}")
+    def autonomy_repo(owner: str, name: str) -> dict[str, Any]:
+        return autonomy().effective(repo_name(owner, name)).to_dict()
+
+    @app.post("/api/autonomy/global")
+    def autonomy_global(body: GlobalAutonomyIn,
+                        x_nexus_token: str | None = Header(default=None)) -> dict[str, Any]:
+        require_token(x_nexus_token)
+        try:
+            return autonomy().set_global("dashboard", body.reason, mode=body.mode,
+                                         default_mode=body.default_mode,
+                                         operations=body.operations)
+        except AutonomyError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    @app.post("/api/autonomy/repositories/{owner}/{name}")
+    def autonomy_set_repo(owner: str, name: str, body: RepoPolicyIn,
+                          x_nexus_token: str | None = Header(default=None)) -> dict[str, Any]:
+        require_token(x_nexus_token)
+        fields = {k: getattr(body, k) for k in body.model_fields_set if k != "reason"}
+        try:
+            return autonomy().set_repository(repo_name(owner, name), "dashboard", body.reason,
+                                             fields=fields)
+        except AutonomyError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    @app.post("/api/autonomy/repositories/{owner}/{name}/reset")
+    def autonomy_reset_repo(owner: str, name: str, body: ReasonIn,
+                            x_nexus_token: str | None = Header(default=None)) -> dict[str, Any]:
+        require_token(x_nexus_token)
+        full = repo_name(owner, name)
+        try:
+            removed = autonomy().reset_repository(full, "dashboard", body.reason)
+        except AutonomyError as exc:
+            raise HTTPException(400, str(exc)) from None
+        return {"removed": removed, "effective": autonomy().effective(full).to_dict()}
+
+    @app.post("/api/autonomy/kill")
+    def autonomy_kill(body: ReasonIn,
+                      x_nexus_token: str | None = Header(default=None)) -> dict[str, Any]:
+        from nexus.autonomy.control import kill_switch
+
+        require_token(x_nexus_token)
+        if len(body.reason.strip()) < autonomy_rules.MIN_REASON:
+            raise HTTPException(400, "a reason of at least 5 characters is required")
+        try:
+            return kill_switch(settings, database, "dashboard", body.reason.strip())
+        except AutonomyError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    @app.get("/api/approvals")
+    def list_approvals(status: str | None = Query(default=None, max_length=10),
+                       limit: int = Query(default=50, ge=1, le=200)) -> list[dict[str, Any]]:
+        rows = approval_store.list_approvals(database, status, limit)
+        jobs = [r["subject_id"] for r in rows if r["kind"] in ("open_pr", "merge")
+                and r["subject_id"]]
+        with database.session() as s:
+            diffs = {j.id: (j.diff or "")[:20_000] for j in s.scalars(
+                select(RepairJob).where(RepairJob.id.in_(jobs)))} if jobs else {}
+        for r in rows:
+            r["diff"] = diffs.get(r["subject_id"]) if r["kind"] != "create_repo" else None
+        return rows
+
+    @app.post("/api/approvals/{approval_id}/decide")
+    def decide_approval(approval_id: int, body: DecisionIn,
+                        x_nexus_token: str | None = Header(default=None)) -> dict[str, Any]:
+        from nexus.autonomy.control import spawn_worker
+        from nexus.orchestrator.queue import JobQueue
+
+        require_token(x_nexus_token)
+        try:
+            row = approval_store.decide(database, approval_id, body.decision, "dashboard",
+                                        body.reason)
+        except approval_store.ApprovalError as exc:
+            text = str(exc)
+            code = 404 if "does not exist" in text else 409 if (
+                "already" in text or "expired" in text) else 400
+            raise HTTPException(code, text) from None
+        job_id = worker_pid = None
+        if row["status"] == "approved":
+            job_id = JobQueue(database).enqueue("approval", f"approval#{approval_id}",
+                                                {"approval_id": approval_id}, priority=5)
+            worker_pid = (worker_launcher or spawn_worker)(settings, database)
+        return {"approval": row, "job_id": job_id, "worker_started": worker_pid is not None}
+
+    @app.get("/api/autonomy/history")
+    def autonomy_history(limit: int = Query(default=50, ge=1, le=500)) -> list[dict[str, Any]]:
+        with database.session() as s:
+            rows = s.scalars(select(AuditLog).where(or_(
+                AuditLog.action.like("autonomy.%"), AuditLog.action.like("approval.%"),
+                AuditLog.action.like("emergency.%"))).order_by(AuditLog.id.desc()).limit(limit))
+            return [{"id": a.id, "at": a.created_at, "actor": a.actor, "action": a.action,
+                     "target": a.target, "details": a.details} for a in rows]
 
     @app.get("/api/ai/status")
     async def ai_status() -> dict[str, Any]:

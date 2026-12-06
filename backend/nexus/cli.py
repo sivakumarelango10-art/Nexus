@@ -395,11 +395,139 @@ async def _creator(settings: Settings, db: Database, args: argparse.Namespace) -
         if idea is None:
             print("no proposed idea above the score threshold", file=sys.stderr)
             return 1
+        from nexus.autonomy import approvals
+        from nexus.creator.service import request_creation
+
+        approval_id = request_creation(db, settings, idea)
+        row = approvals.get(db, approval_id) or {}
+        if row.get("status") != "approved":
+            print(f"approval #{approval_id} is {row.get('status')}: a new repository needs your "
+                  f"approval first (`nexus approvals approve {approval_id} --reason ...`)")
+            return 3
         full = await create_project(db, idea, writer=await sv.writer(), reader=await sv.reader())
+        approvals.mark_executed(db, approval_id, {"repository": full})
         print(f"created private repository {full}")
         return 0
     finally:
         await sv.aclose()
+
+
+def _autonomy_cmd(settings: Settings, db: Database, args: argparse.Namespace) -> int:
+    from nexus.autonomy import approvals
+    from nexus.autonomy.control import kill_switch
+    from nexus.core.policy import MODES, AutonomyError, AutonomyPolicy
+
+    policy = AutonomyPolicy(settings, db)
+
+    def show(full_name: str) -> None:
+        eff = policy.effective(full_name)
+        print(f"{eff.full_name}: mode {eff.mode} ({eff.mode_name}, from {eff.source}); "
+              f"writes {'authorised' if eff.write_authorized else 'not authorised'}")
+        for op, d in eff.operations.items():
+            print(f"  {op:<14} {d.permission:<9} {d.reasons[-1]}")
+        print(f"  auto-repair categories: {', '.join(eff.repair_categories) or 'none'}; "
+              f"max risk {eff.max_risk}; limits {eff.max_files} files / {eff.max_lines} lines / "
+              f"{eff.max_prs_per_day} PR per day; rollback {eff.rollback}")
+
+    def parse_ops(items: list[str] | None) -> dict[str, str] | None:
+        if not items:
+            return None
+        out: dict[str, str] = {}
+        for item in items:
+            op, _, perm = item.partition("=")
+            out[op.strip()] = perm.strip()
+        return out
+
+    try:
+        if args.command == "approvals":
+            if args.action in ("approve", "reject"):
+                if args.id is None:
+                    print("error: give the approval id", file=sys.stderr)
+                    return 2
+                row = approvals.decide(db, args.id, args.action, "cli", args.reason)
+                print(f"approval #{row['id']} {row['status']}: {row['title']}")
+                if row["status"] == "approved":
+                    from nexus.orchestrator.queue import JobQueue
+
+                    JobQueue(db).enqueue("approval", f"approval#{row['id']}",
+                                         {"approval_id": row["id"]}, priority=5)
+                    print("queued; it runs with the next `nexus worker` or daily cycle")
+                return 0
+            if args.action == "show":
+                row = approvals.get(db, args.id or 0)
+                if row is None:
+                    print("no such approval", file=sys.stderr)
+                    return 1
+                print(json.dumps(row, indent=2, default=str))
+                return 0
+            for row in approvals.list_approvals(db, None if args.all else "pending"):
+                print(f"#{row['id']:<4} {row['status']:<9} {row['kind']:<11} "
+                      f"{row['risk_tier'] or '-':<8} {row['repository']:<40} {row['title'][:60]}")
+            return 0
+        if args.action == "show":
+            g = policy.global_settings()
+            print(f"global limit: mode {g['mode']} ({g['mode_name']}); default for repositories: "
+                  f"mode {g['default_mode']} ({g['default_mode_name']}); overrides: "
+                  f"{g['operations'] or 'none'}; emergency stop: {'ON' if g['stop'] else 'off'}")
+            if args.repo:
+                show(_full(settings, args.repo))
+            else:
+                for eff in policy.effective_all():
+                    ops = " ".join(f"{op}={d.permission}" for op, d in eff.operations.items()
+                                   if op != "scan")
+                    print(f"  {eff.mode} {eff.mode_name:<10} {eff.source:<10} "
+                          f"{eff.full_name:<45} {ops}")
+            return 0
+        if args.action == "modes":
+            from nexus.core.policy.autonomy import MODE_DEFAULTS, MODE_SUMMARY
+
+            for mode, name in MODES.items():
+                print(f"{mode} {name:<10} {MODE_SUMMARY[mode]}")
+                print("    " + " ".join(f"{op}={perm}" for op, perm in MODE_DEFAULTS[mode].items()))
+            return 0
+        if args.action == "set-global":
+            g = policy.set_global("cli", args.reason, mode=args.mode,
+                                  default_mode=args.default_mode,
+                                  operations=parse_ops(args.op))
+            print(f"global limit mode {g['mode']} ({g['mode_name']}), default mode "
+                  f"{g['default_mode']}, overrides {g['operations'] or 'none'}")
+            return 0
+        if args.action == "set":
+            if not args.repo:
+                print("error: give a repository", file=sys.stderr)
+                return 2
+            fields: dict[str, object] = {}
+            if args.mode is not None:
+                fields["mode"] = None if args.mode == 0 else args.mode
+            if args.op:
+                current = policy.effective(_full(settings, args.repo)).stored or {}
+                ops = dict(current.get("operations") or {})
+                ops.update(parse_ops(args.op) or {})
+                fields["operations"] = ops
+            if args.categories is not None:
+                fields["repair_categories"] = [c for c in args.categories.split(",") if c]
+            for name in ("max_risk", "max_files", "max_lines", "max_prs_per_day", "rollback"):
+                value = getattr(args, name)
+                if value is not None:
+                    fields[name] = value
+            policy.set_repository(_full(settings, args.repo), "cli", args.reason, fields=fields)
+            show(_full(settings, args.repo))
+            return 0
+        if args.action == "reset":
+            done = policy.reset_repository(_full(settings, args.repo or ""), "cli", args.reason)
+            print("policy removed; the repository inherits the defaults" if done
+                  else "no policy stored for that repository")
+            return 0
+        if args.action == "kill":
+            result = kill_switch(settings, db, "cli", args.reason)
+            print(f"KILL SWITCH: emergency stop on, global limit mode 1 (observe) (was "
+                  f"{result['mode_before']}); {result['cancelled']} queued jobs cancelled, "
+                  f"{len(result['cancel_requested'])} running jobs asked to stop")
+            return 0
+    except (AutonomyError, approvals.ApprovalError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    return 1
 
 
 def _full(settings: Settings, repo: str) -> str:
@@ -485,6 +613,31 @@ def main(argv: list[str] | None = None) -> int:
     idp.add_argument("--count", type=int, default=5)
     cr = sub.add_parser("create", help="create a private starter repo from the best idea")
     cr.add_argument("idea", type=int, nargs="?", default=None)
+    au = sub.add_parser("autonomy", help="autonomy modes and repository policies: show | modes | "
+                                         "set-global | set | reset | kill")
+    au.add_argument("action", choices=["show", "modes", "set-global", "set", "reset", "kill"])
+    au.add_argument("repo", nargs="?", default=None)
+    au.add_argument("--mode", type=int, choices=[0, 1, 2, 3, 4, 5], default=None,
+                    help="1 observe .. 5 full (set: 0 = inherit the default)")
+    au.add_argument("--default-mode", type=int, choices=[1, 2, 3, 4, 5], default=None,
+                    help="set-global: mode for repositories without a policy")
+    au.add_argument("--op", action="append", metavar="OP=PERM",
+                    help="operation override: deny | approval | inherit (repeatable)")
+    au.add_argument("--categories", default=None,
+                    help="set: finding categories repaired automatically (comma separated)")
+    au.add_argument("--max-risk", choices=["low", "medium"], default=None)
+    au.add_argument("--max-files", type=int, default=None)
+    au.add_argument("--max-lines", type=int, default=None)
+    au.add_argument("--max-prs-per-day", type=int, default=None)
+    au.add_argument("--rollback", choices=["delete_branch", "keep_branch"], default=None)
+    au.add_argument("--reason", default="", help="why (required for changes; audited)")
+    ap = sub.add_parser("approvals", help="actions waiting for your approval: list | show | "
+                                          "approve | reject")
+    ap.add_argument("action", choices=["list", "show", "approve", "reject"], nargs="?",
+                    default="list")
+    ap.add_argument("id", type=int, nargs="?", default=None)
+    ap.add_argument("--all", action="store_true", help="list: include decided approvals")
+    ap.add_argument("--reason", default="", help="why (required; audited)")
     srv = sub.add_parser("serve", help="run the local API")
     srv.add_argument("--port", type=int, default=None)
     args = parser.parse_args(argv)
@@ -546,6 +699,8 @@ def main(argv: list[str] | None = None) -> int:
             return _notify_cmd(settings, db, args)
         if args.command in ("cycle", "worker", "jobs", "stop", "resume", "backup"):
             return asyncio.run(_ops(settings, db, args))
+        if args.command in ("autonomy", "approvals"):
+            return _autonomy_cmd(settings, db, args)
         if args.command in ("ideas", "create"):
             return asyncio.run(_creator(settings, db, args))
         if args.command in ("repair", "merge-pending", "fixture"):

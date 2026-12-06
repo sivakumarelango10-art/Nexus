@@ -69,9 +69,10 @@ def test_pr_and_repo_budgets(tmp_path: Path, db: Database) -> None:
 
 
 def test_auto_merge_switch(tmp_path: Path, db: Database) -> None:
-    with pytest.raises(PolicyViolation, match="disabled"):
+    # NEXUS_AUTO_MERGE=false turns every automatic merge into one that needs an approval
+    with pytest.raises(PolicyViolation, match="approval"):
         make(tmp_path, db, NEXUS_AUTO_MERGE="false").check_merge_allowed(
-            f"{OWNER}/nexus-sandbox-fixture")
+            f"{OWNER}/nexus-sandbox-fixture", "a" * 40)
 
 
 def test_risk_tiers() -> None:

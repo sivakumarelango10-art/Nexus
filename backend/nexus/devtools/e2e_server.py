@@ -17,6 +17,7 @@ from nexus import audit
 from nexus.api.app import create_app
 from nexus.config import Settings
 from nexus.db.models import (
+    Approval,
     CycleRun,
     Job,
     Notification,
@@ -24,6 +25,7 @@ from nexus.db.models import (
     ProjectIdea,
     RepairJob,
     Repository,
+    RepositoryPolicy,
     RepositoryScan,
     ScanFinding,
     SystemState,
@@ -107,6 +109,40 @@ def seed(settings: Settings, db: Database) -> None:
         s.add(ProjectIdea(name="habit-forge", title="Habit Forge", template="python-cli",
                           score=4.3, score_reasons=["usefulness 5, novelty 4, fit 4"],
                           roadmap=["MVP tracker", "Reminders"], payload={}))
+        # Autonomy: one repository policy and approvals in each state the page shows.
+        s.add(RepositoryPolicy(full_name=f"{OWNER}/lumen-ai", mode=3, operations={},
+                               updated_by="e2e"))
+        waiting = RepairJob(repository_id=1, status="awaiting_approval", risk_tier="medium",
+                            risk_reasons=["dependency manifest: package.json"],
+                            explanation="Pin the vulnerable dependency to a patched version.",
+                            diff="--- a/package.json\n+++ b/package.json\n@@ -4 +4 @@\n"
+                                 '-    "next": "15.0.0"\n+    "next": "15.0.4"\n',
+                            diff_hash="c" * 64, base_sha="a" * 40,
+                            patch={"package.json": "{}"}, verification={"passed": True})
+        s.add(waiting)
+        s.flush()
+        expires = now + timedelta(days=7)
+        s.add(Approval(kind="open_pr", repository=f"{OWNER}/atlas-web", subject_id=waiting.id,
+                       subject_key="fp1", pin="c" * 64, risk_tier="medium",
+                       title="Open a PR fixing npm-audit vuln:next in package.json",
+                       details={"category": "dependency", "files": 1, "lines": 2,
+                                "why": ["mode 4 (controlled): allow",
+                                        "risk medium is above the automatic limit (low)"]},
+                       requested_by="repair", expires_at=expires,
+                       created_at=now - timedelta(minutes=5)))
+        s.add(Approval(kind="create_repo", repository=f"{OWNER}/habit-forge", subject_id=1,
+                       subject_key="idea:1", pin="habit-forge",
+                       title="Create private repository habit-forge",
+                       details={"title": "Habit Forge", "template": "python-cli",
+                                "score": 4.3, "visibility": "private"},
+                       requested_by="creator", expires_at=expires,
+                       created_at=now - timedelta(minutes=4)))
+        s.add(Approval(kind="merge", repository=f"{OWNER}/nexus-sandbox-fixture",
+                       subject_id=1, pin="d" * 40, risk_tier="low",
+                       title="Merge NEXUS PR #1 in nexus-sandbox-fixture", details={},
+                       status="rejected", requested_by="repair", decided_by="e2e",
+                       decided_at=now - timedelta(minutes=2), reason="wait for the release",
+                       expires_at=expires, created_at=now - timedelta(minutes=3)))
         audit.append(s, "e2e", "seeded", None, {"repos": len(REPOS)})
         s.add(CycleRun(trigger="scheduled", status="succeeded", pid=1,
                        started_at=now - timedelta(hours=10), heartbeat_at=now - timedelta(hours=9),
@@ -160,6 +196,7 @@ def main() -> None:
     settings = Settings.load(env={"NEXUS_DATA_DIR": str(data_dir), "NEXUS_GITHUB_OWNER": OWNER,
                                   "OLLAMA_BASE_URL": "http://127.0.0.1:9",
                                   "NEXUS_API_TOKEN": E2E_TOKEN,
+                                  "NEXUS_WRITE_ALLOWLIST": "atlas-web",
                                   "NEXUS_CYCLE_TIME": f"{slot_local:%H:%M}",
                                   "NEXUS_CYCLE_GRACE_HOURS": "6",
                                   "NEXUS_CYCLE_CATCHUP_HOURS": "18"},
@@ -176,7 +213,12 @@ def main() -> None:
 
     # No background health loop: it would add missed-run alerts at a time that depends on the
     # clock, and the dashboard tests assert exact counts.
-    uvicorn.run(create_app(settings, db, health_interval_s=0, recovery_launcher=fake_recovery),
+    def fake_worker(_settings: Settings, _db: Database) -> int:
+        """E2E never starts a real worker: an approved action stays queued."""
+        return 4343
+
+    uvicorn.run(create_app(settings, db, health_interval_s=0, recovery_launcher=fake_recovery,
+                           worker_launcher=fake_worker),
                 host="127.0.0.1", port=args.port, log_level="warning")
 
 

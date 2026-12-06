@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import func, select
 
 from nexus.config import Settings
+from nexus.core.policy.autonomy import AutonomyPolicy, OperationDecision, write_scope
 from nexus.db.models import AuditLog
 from nexus.db.session import Database
 
@@ -26,12 +27,17 @@ class WritePolicy:
 
     # ------------------------------------------------------------------ scope
     def write_scope(self) -> frozenset[str]:
-        owner = self.settings.github_owner
-        names = {self.settings.fixture_full_name.lower()}
-        for entry in self.settings.write_allowlist:
-            full = entry if "/" in entry else f"{owner}/{entry}"
-            names.add(full.lower())
-        return frozenset(names)
+        return write_scope(self.settings)
+
+    @property
+    def autonomy(self) -> AutonomyPolicy:
+        return AutonomyPolicy(self.settings, self.db)
+
+    def check_operation(self, op: str, full_name: str,
+                        pin: str | None = None) -> OperationDecision:
+        """Autonomy mode / repository policy / approval check for one side effect."""
+        self.check_stop()
+        return self.autonomy.require(op, full_name, pin)
 
     def check_stop(self) -> None:
         if self.settings.stop_file.exists():
@@ -75,7 +81,8 @@ class WritePolicy:
             cap = self.settings.max_new_repos_per_week
             raise PolicyViolation(f"weekly new-repository cap reached ({used}/{cap})")
 
-    def check_merge_allowed(self, full_name: str) -> None:
+    def check_merge_allowed(self, full_name: str, head_sha: str | None = None) -> None:
+        """Merging needs write scope plus the autonomy policy: automatic only where the mode
+        and hard rules allow it, otherwise an approval pinned to this exact head SHA."""
         self.check_repo(full_name)
-        if not self.settings.auto_merge:
-            raise PolicyViolation("automatic merge is disabled (NEXUS_AUTO_MERGE=false)")
+        self.check_operation("merge", full_name, head_sha)

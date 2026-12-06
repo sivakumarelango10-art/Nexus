@@ -222,8 +222,8 @@ class RepairJob(Base):
     )
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow)
-    # generating|verifying|failed|proposed|pr_opened|merged|rolled_back|blocked
-    status: Mapped[str] = mapped_column(String(16), default="generating", index=True)
+    # generating|verifying|failed|proposed|awaiting_approval|pr_opened|merged|rolled_back|blocked
+    status: Mapped[str] = mapped_column(String(20), default="generating", index=True)
     base_sha: Mapped[str | None] = mapped_column(String(64))
     risk_tier: Mapped[str | None] = mapped_column(String(16))
     risk_reasons: Mapped[list[Any]] = mapped_column(default=list)
@@ -241,6 +241,57 @@ class RepairJob(Base):
     merge_sha: Mapped[str | None] = mapped_column(String(64))
     gate: Mapped[dict[str, Any]] = mapped_column(default=dict)
     error: Mapped[str | None] = mapped_column(Text)
+    # Verified file contents ({path: text | None for delete}) kept so an approved proposal can be
+    # published later without regenerating it; pinned by `diff_hash`.
+    patch: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+
+
+class RepositoryPolicy(Base):
+    """Per-repository autonomy policy. Every field is optional: unset means "inherit". A policy
+    can only make a repository stricter than the global limit and the hard rules allow."""
+
+    __tablename__ = "repository_policies"
+
+    full_name: Mapped[str] = mapped_column(String(255), primary_key=True)  # lower-case
+    mode: Mapped[int | None] = mapped_column(Integer, nullable=True)  # 1..5, None = default
+    operations: Mapped[dict[str, Any]] = mapped_column(default=dict)  # op -> deny|approval
+    repair_categories: Mapped[list[Any] | None] = mapped_column(JSON, nullable=True)
+    max_risk: Mapped[str | None] = mapped_column(String(8), nullable=True)  # low|medium
+    max_files: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_lines: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_prs_per_day: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    rollback: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    note: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow)
+    updated_by: Mapped[str] = mapped_column(String(32), default="owner")
+
+
+class Approval(Base):
+    """A side effect NEXUS may perform only after a person says yes. Pinned to exactly what was
+    reviewed (`pin`: diff hash, head SHA or repository name); a different change needs a new
+    approval. pending -> approved|rejected|expired; approved -> executed|failed."""
+
+    __tablename__ = "approvals"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow, index=True)
+    kind: Mapped[str] = mapped_column(String(16), index=True)  # open_pr|merge|create_repo
+    repository: Mapped[str] = mapped_column(String(255), index=True)  # lower-case full name
+    subject_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    subject_key: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    pin: Mapped[str] = mapped_column(String(128))
+    risk_tier: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    title: Mapped[str] = mapped_column(String(200))
+    details: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    status: Mapped[str] = mapped_column(String(10), default="pending", index=True)
+    requested_by: Mapped[str] = mapped_column(String(32))
+    expires_at: Mapped[datetime]
+    decided_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    decided_at: Mapped[datetime | None] = mapped_column(nullable=True)
+    reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    executed_at: Mapped[datetime | None] = mapped_column(nullable=True)
+    result: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class ProjectIdea(Base):

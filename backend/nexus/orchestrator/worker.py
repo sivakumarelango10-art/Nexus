@@ -20,7 +20,7 @@ from sqlalchemy import select
 from nexus import audit
 from nexus.config import Settings
 from nexus.core.policy import PolicyViolation, WritePolicy
-from nexus.db.models import AuditLog, RepairJob, Repository
+from nexus.db.models import Approval, AuditLog, RepairJob, Repository
 from nexus.db.session import Database
 from nexus.github.auth import resolve_credential
 from nexus.github.client import GitHubClient
@@ -133,12 +133,15 @@ async def h_repair(sv: Services, job: ClaimedJob) -> dict[str, Any]:
 
     if not job.target:
         raise ValueError("repair job needs a target")
-    WritePolicy(sv.settings, sv.db).check_repo(job.target)  # never repair outside write scope
+    # the autonomy policy decides whether NEXUS may even prepare a patch for this repository
+    WritePolicy(sv.settings, sv.db).check_operation("propose_patch", job.target)
     finding = job.params.get("finding_id") or next_fixable(sv.db, job.target)
     if finding is None:
         return {"status": "nothing_to_fix"}
+    authorized = job.target.lower() in WritePolicy(sv.settings, sv.db).write_scope()
     out = await repair_finding(sv.settings, sv.db, int(finding), router=sv.router(),
-                               writer=await sv.writer(), reader=await sv.reader())
+                               writer=await sv.writer() if authorized else None,
+                               reader=await sv.reader() if authorized else None)
     if out.status == "blocked":
         notify(sv.db, sv.settings, Event(
             Category.APPROVAL_REQUIRED, Severity.WARNING,
@@ -151,36 +154,87 @@ async def h_repair(sv: Services, job: ClaimedJob) -> dict[str, Any]:
 
 
 async def h_merge_pending(sv: Services, _job: ClaimedJob) -> dict[str, Any]:
-    from nexus.repair.service import try_merge
+    from nexus.repair.service import RepairError, try_merge
 
     with sv.db.session() as s:
         ids = list(s.scalars(select(RepairJob.id).where(RepairJob.status == "pr_opened")))
     results = []
     for job_id in ids:
-        out = await try_merge(sv.settings, sv.db, job_id, writer=await sv.writer(),
-                              reader=await sv.reader())
-        results.append({"job": job_id, "status": out.status})
+        try:
+            out = await try_merge(sv.settings, sv.db, job_id, writer=await sv.writer(),
+                                  reader=await sv.reader())
+        except (RepairError, PolicyViolation) as exc:
+            results.append({"job": job_id, "status": "skipped", "reason": str(exc)[:200]})
+            continue
+        results.append({"job": job_id, "status": out.status, "reasons": out.reasons[:2]})
     return {"evaluated": results}
 
 
 async def h_create_project(sv: Services, _job: ClaimedJob) -> dict[str, Any]:
-    from nexus.creator.service import best_idea, create_project, generate_ideas
+    from nexus.creator.service import best_idea, generate_ideas, request_creation
 
     policy = WritePolicy(sv.settings, sv.db)
+    if policy.autonomy.global_operation("create_repo").permission == "deny":
+        return {"status": "skipped", "reason": "project creation is not permitted in this mode"}
     policy.check_new_repo("weekly-budget-probe", private=True)  # cap check before AI spend
     idea = best_idea(sv.db, sv.settings.min_idea_score)
     if idea is None:
+        if policy.autonomy.global_operation("ai_analysis").permission != "allow":
+            return {"status": "skipped", "reason": "AI analysis is not permitted in this mode"}
         await generate_ideas(sv.router(), sv.db)
         idea = best_idea(sv.db, sv.settings.min_idea_score)
     if idea is None:
         return {"status": "no idea above the score threshold"}
-    full = await create_project(sv.db, idea, writer=await sv.writer(), reader=await sv.reader())
-    return {"status": "created", "repository": full}
+    # a new repository always needs a person's approval; the approved job creates it
+    approval_id = request_creation(sv.db, sv.settings, idea)
+    return {"status": "awaiting_approval", "approval_id": approval_id, "idea_id": idea}
+
+
+async def h_approval(sv: Services, job: ClaimedJob) -> dict[str, Any]:
+    """Carry out one action a person approved. Every policy is checked again now, and the
+    GitHub writer checks the approval's pin before sending anything."""
+    from nexus.autonomy import approvals
+    from nexus.creator.service import create_project
+    from nexus.repair.service import publish, try_merge
+
+    approval_id = int(job.params.get("approval_id") or 0)
+    row = approvals.get(sv.db, approval_id)
+    if row is None:
+        raise ValueError(f"approval {approval_id} does not exist")
+    if row["status"] != "approved":
+        return {"status": "skipped", "reason": f"approval is {row['status']}"}
+    try:
+        if row["kind"] == "open_pr":
+            out = await publish(sv.settings, sv.db, int(row["subject_id"]),
+                                writer=await sv.writer(), reader=await sv.reader())
+            result: dict[str, Any] = out.to_dict()
+            ok = out.status in ("pr_opened", "merged")
+        elif row["kind"] == "merge":
+            out = await try_merge(sv.settings, sv.db, int(row["subject_id"]),
+                                  writer=await sv.writer(), reader=await sv.reader())
+            result, ok = out.to_dict(), out.status == "merged"
+            if not ok and out.status == "pr_opened" and any(
+                    "still running" in r or "not reported" in r or "mergeability" in r
+                    for r in out.reasons):
+                return {"status": "waiting", "reasons": out.reasons}  # retried next cycle
+        elif row["kind"] == "create_repo":
+            full = await create_project(sv.db, int(row["subject_id"]),
+                                        writer=await sv.writer(), reader=await sv.reader())
+            result, ok = {"repository": full}, True
+        else:
+            raise ValueError(f"unknown approval kind {row['kind']}")
+    except PolicyViolation as exc:
+        approvals.mark_executed(sv.db, approval_id, error=f"refused by policy: {exc}")
+        raise
+    approvals.mark_executed(sv.db, approval_id, result,
+                            None if ok else "; ".join(result.get("reasons", []) or ["failed"]))
+    return {"approval_id": approval_id, "kind": row["kind"], "ok": ok, **result}
 
 
 HANDLERS: dict[str, Handler] = {
     "discover": h_discover, "scan": h_scan, "repair": h_repair,
     "merge_pending": h_merge_pending, "create_project": h_create_project,
+    "approval": h_approval,
 }
 NON_RETRYABLE = (PolicyViolation, ValueError)
 
@@ -305,10 +359,14 @@ def _alert_failure(settings: Settings, db: Database, job: ClaimedJob, exc: Excep
 
 def plan_daily_cycle(settings: Settings, db: Database) -> list[int]:
     """Enqueue today's work. Idempotent: duplicates of active jobs are skipped."""
+    from nexus.autonomy.approvals import expire_stale
+
     queue = JobQueue(db)
+    expired = expire_stale(db)
     ids: list[int | None] = [queue.enqueue("discover", priority=10)]
     policy = WritePolicy(settings, db)
     scope = policy.write_scope()
+    effective = {p.full_name: p for p in policy.autonomy.effective_all()}
     with db.session() as s:
         repos = list(s.scalars(select(Repository).where(
             Repository.access_status == "accessible", Repository.is_archived.is_(False),
@@ -317,15 +375,34 @@ def plan_daily_cycle(settings: Settings, db: Database) -> list[int]:
                                           r.last_scanned_at or datetime.min.replace(tzinfo=UTC)))
     for repo in oldest[: settings.daily_scan_limit]:
         ids.append(queue.enqueue("scan", repo.full_name, priority=50))
+    repairing = []
     for repo in repos:
-        if repo.full_name.lower() in scope:
+        pol = effective.get(repo.full_name.lower())
+        if pol is not None and pol.permission("propose_patch") == "allow":
+            repairing.append(repo.full_name)
             ids.append(queue.enqueue("repair", repo.full_name, priority=60, delay_s=1))
     ids.append(queue.enqueue("merge_pending", priority=70))
-    if settings.auto_create_projects and _week_since_last_creation(db):
+    with db.session() as s:
+        approved = list(s.scalars(select(Approval.id).where(Approval.status == "approved")))
+    for approval_id in approved:  # approved earlier but not carried out yet (e.g. worker off)
+        ids.append(queue.enqueue("approval", f"approval#{approval_id}",
+                                   {"approval_id": approval_id}, priority=65))
+    if settings.auto_create_projects and _week_since_last_creation(db) and \
+            policy.autonomy.global_operation("create_repo").permission != "deny" and \
+            not _creation_pending(db):
         ids.append(queue.enqueue("create_project", priority=90, max_attempts=1))
     with db.session() as s:
-        audit.append(s, ACTOR, "cycle.planned", None, {"jobs": len([i for i in ids if i])})
+        audit.append(s, ACTOR, "cycle.planned", None, {
+            "jobs": len([i for i in ids if i]), "repair_candidates": len(repairing),
+            "approvals_expired": expired, "approved_waiting": len(approved)})
     return [i for i in ids if i]
+
+
+def _creation_pending(db: Database) -> bool:
+    with db.session() as s:
+        return s.scalars(select(Approval.id).where(
+            Approval.kind == "create_repo",
+            Approval.status.in_(("pending", "approved")))).first() is not None
 
 
 def _week_since_last_creation(db: Database) -> bool:

@@ -13,6 +13,7 @@ from nexus import audit
 from nexus.ai.models import AIRequest
 from nexus.ai.router import AIRouter
 from nexus.ai.structured import generate_json
+from nexus.config import Settings
 from nexus.core.policy import PolicyViolation, WritePolicy
 from nexus.creator.templates import TEMPLATES, IdeaText, render
 from nexus.db.models import ProjectIdea, Repository
@@ -129,6 +130,32 @@ async def name_available(reader: GitHubClient, db: Database, owner: str, name: s
     if taken is not None:
         return False
     return await reader.get_json(f"/repos/{owner}/{name}", allow=(404,)) is None
+
+
+def request_creation(db: Database, settings: Settings, idea_id: int) -> int:
+    """Ask the owner to approve creating a repository for this idea (pinned to its name)."""
+    from nexus.autonomy import approvals
+    from nexus.notify import Category, Event, Severity, notify
+
+    with db.session() as s:
+        row = s.get(ProjectIdea, idea_id)
+        if row is None or row.status != "proposed":
+            raise CreatorError(f"idea {idea_id} is not a proposed idea")
+        name, title, template = row.name, row.title, row.template
+        score, reasons = row.score, list(row.score_reasons or [])
+    full = f"{settings.github_owner}/{name}"
+    approval_id, created = approvals.request(db, approvals.ApprovalRequest(
+        kind="create_repo", repository=full, pin=name, subject_id=idea_id,
+        subject_key=f"idea:{idea_id}", title=f"Create private repository {name}",
+        details={"title": title, "template": template, "score": score,
+                 "score_reasons": reasons[:5], "visibility": "private"}), ACTOR)
+    if created:
+        notify(db, settings, Event(
+            Category.APPROVAL_REQUIRED, Severity.INFO, f"Approval needed: new project {name}",
+            f"Approval #{approval_id}: create the private repository {full} ({title}).",
+            source="creator", repository=full, dedupe_key=f"approval:{approval_id}",
+            dedupe_minutes=60 * 24 * 30))
+    return approval_id
 
 
 def best_idea(db: Database, min_score: float = 3.0) -> int | None:

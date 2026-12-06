@@ -1,6 +1,7 @@
 """Merge gate (Phase 6). Every condition must hold; any doubt means "do not merge".
 
-Conditions: policy allows auto-merge for the repository; risk tier is `low`; the sandbox
+Conditions: the autonomy policy allows the merge (automatically only for `low` risk where the
+mode and hard rules permit it; otherwise a person's approval pinned to this head SHA); the sandbox
 verification passed; the PR is open, not a draft, authored by NEXUS, targets the default branch
 from the expected `nexus/*` branch; its head SHA equals the SHA NEXUS verified and pushed (content
 pinning: a git SHA covers the whole tree); its file list and line counts equal the recorded
@@ -56,10 +57,19 @@ async def evaluate(client: GitHubClient, policy: WritePolicy, gi: GateInput,
         return d
 
     try:
-        policy.check_merge_allowed(gi.full_name)
+        policy.check_merge_allowed(gi.full_name, gi.head_sha)
     except PolicyViolation as exc:
         return fail(f"policy: {exc}")
-    if gi.risk_tier != "low":
+    merge = policy.autonomy.decide_merge(gi.full_name, gi.risk_tier)
+    d.checks["merge_permission"] = merge.permission
+    if merge.permission == "deny":
+        return fail("policy: merge is not permitted: " + "; ".join(merge.reasons[-2:]))
+    if merge.permission == "approval":
+        if policy.autonomy.approved("merge", gi.full_name, gi.head_sha) is None:
+            return fail(f"risk {gi.risk_tier}: waiting for a person's approval of this exact "
+                        "head SHA")
+        d.checks["approved"] = True
+    elif gi.risk_tier != "low":
         return fail(f"risk tier is {gi.risk_tier}; only low-risk changes merge automatically")
     if not gi.verified:
         return fail("sandbox verification did not pass")

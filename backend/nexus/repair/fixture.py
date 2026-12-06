@@ -74,10 +74,30 @@ async def seed_defect(writer: GitHubWriter, settings: Settings, branch: str = "m
 
 
 def next_fixable(db: Database, full_name: str) -> int | None:
+    """The most important open finding worth a repair attempt now. Skips findings that already
+    have a change in flight, a proposal or a block for the same commit, two failed attempts on
+    the same commit, or a recent rejection by the owner (no duplicate fixes, no nagging)."""
+    from nexus.autonomy.approvals import recently_rejected
+    from nexus.db.models import RepairJob, RepositoryScan
     from nexus.intelligence.scan_service import open_findings
 
-    rows = open_findings(db, full_name, "probable")
-    return rows[0].id if rows else None
+    for row in open_findings(db, full_name, "probable"):
+        if row.status != "open":
+            continue
+        if recently_rejected(db, "open_pr", full_name, row.fingerprint):
+            continue
+        with db.session() as s:
+            head = s.scalar(select(RepositoryScan.head_sha).where(
+                RepositoryScan.id == row.scan_id))
+            jobs = list(s.scalars(select(RepairJob.status).join(
+                ScanFinding, RepairJob.finding_id == ScanFinding.id).where(
+                ScanFinding.repository_id == row.repository_id,
+                ScanFinding.fingerprint == row.fingerprint, RepairJob.base_sha == head)))
+        if any(j in ("proposed", "awaiting_approval", "pr_opened", "blocked") for j in jobs) \
+                or sum(j in ("failed", "rolled_back") for j in jobs) >= 2:
+            continue
+        return row.id
+    return None
 
 
 def fixture_in_inventory(db: Database, full_name: str) -> bool:

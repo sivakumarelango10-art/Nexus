@@ -7,6 +7,9 @@ Design rules (SECURITY_MODEL §2):
 - Ref updates are always `force: false`. The default branch is never written, except for the initial
   content of a repository this writer created itself, and for the dedicated sandbox fixture.
 - Branch deletion is limited to `nexus/*` branches (rollback / post-merge cleanup).
+- Opening a PR, merging and creating a repository also pass the autonomy policy
+  (core/policy/autonomy.py): where it asks for a person, an approval pinned to exactly this
+  patch, head SHA or repository name must exist, whoever the caller is.
 - There is no code path that deletes a repository, rewrites history or edits branch protection.
 """
 
@@ -107,6 +110,9 @@ class GitHubWriter:
     async def create_private_repository(self, name: str, description: str) -> dict[str, Any]:
         self.policy.check_new_repo(name, private=True)
         full_name = f"{self.policy.settings.github_owner}/{name}"
+        if name != self.policy.settings.fixture_repo:
+            # a new repository always needs a person's approval pinned to this exact name
+            self.policy.check_operation("create_repo", full_name, name)
         data = await self._call("POST", "/user/repos", {
             "name": name, "description": description[:300], "private": True,
             "auto_init": True, "has_wiki": False})
@@ -134,9 +140,10 @@ class GitHubWriter:
         self.policy.check_branch(branch, default_branch)
 
     async def create_branch(self, full_name: str, branch: str, from_sha: str,
-                            default_branch: str) -> None:
+                            default_branch: str, pin: str | None = None) -> None:
         self.policy.check_repo(full_name)
         self.policy.check_branch(branch, default_branch)
+        self.policy.check_operation("open_pr", full_name, pin)
         await self._call("POST", f"{self._repo(full_name)}/git/refs",
                          {"ref": f"refs/heads/{branch}", "sha": from_sha})
         self._audit("github.branch_created", full_name, {"branch": branch, "from": from_sha})
@@ -186,9 +193,12 @@ class GitHubWriter:
 
     # ------------------------------------------------------------------ pull requests
     async def open_pull_request(self, full_name: str, head: str, base: str, title: str,
-                                body: str) -> dict[str, Any]:
+                                body: str, pin: str | None = None) -> dict[str, Any]:
+        """`pin` is the diff hash of the verified patch: where the autonomy policy asks for a
+        person's approval, one pinned to exactly this patch must exist."""
         self.policy.check_repo(full_name)
         self.policy.check_branch(head, base)
+        self.policy.check_operation("open_pr", full_name, pin)
         self.policy.check_pr_budget()
         pr = await self._call("POST", f"{self._repo(full_name)}/pulls", {
             "title": title[:240], "head": head, "base": base, "body": body[:60_000],
@@ -204,7 +214,7 @@ class GitHubWriter:
     async def merge_pull_request(self, full_name: str, number: int, expected_head_sha: str,
                                  title: str) -> str:
         """Squash-merge, pinned to the verified head SHA (GitHub refuses if it changed)."""
-        self.policy.check_merge_allowed(full_name)
+        self.policy.check_merge_allowed(full_name, expected_head_sha)
         data = await self._call("PUT", f"{self._repo(full_name)}/pulls/{number}/merge", {
             "merge_method": "squash", "sha": expected_head_sha, "commit_title": title[:240]})
         if not data.get("merged"):

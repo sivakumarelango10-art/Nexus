@@ -16,14 +16,22 @@ from nexus import audit
 from nexus.ai.models import RoutingFailure
 from nexus.ai.router import AIRouter
 from nexus.ai.structured import StructuredOutputError
+from nexus.autonomy import approvals
+from nexus.autonomy.approvals import ApprovalRequest
 from nexus.config import Settings
-from nexus.core.policy import PolicyViolation, WritePolicy, classify_changes
+from nexus.core.policy import (
+    PolicyViolation,
+    RiskAssessment,
+    WritePolicy,
+    classify_changes,
+)
 from nexus.db.models import RepairJob, Repository, RepositoryScan, ScanFinding
 from nexus.db.session import Database
 from nexus.execution.sandbox import DockerSandbox, SandboxError
 from nexus.github.client import GitHubClient, GitHubError
 from nexus.github.writer import GitHubWriter
 from nexus.intelligence.scan_service import analyze_tree
+from nexus.notify import Category, Event, Severity, notify
 from nexus.repair.edits import EditError, PatchResult, apply_edits
 from nexus.repair.generator import FindingContext, propose_fix
 from nexus.repair.merge_gate import GateInput, evaluate
@@ -66,6 +74,7 @@ class _Context:
     baseline: set[str]
     baseline_coverage: float
     related: list[str]
+    category: str = "lint"
 
 
 def _slug(text: str) -> str:
@@ -102,6 +111,13 @@ def _load(db: Database, finding_id: int) -> tuple[_Context, int]:
         scan = s.get(RepositoryScan, f.scan_id)
         if repo is None or scan is None or not scan.head_sha or not repo.default_branch:
             raise RepairError("finding has no usable scan/repository")
+        active = s.scalars(select(RepairJob.id).join(
+            ScanFinding, RepairJob.finding_id == ScanFinding.id).where(
+            RepairJob.repository_id == repo.id, ScanFinding.fingerprint == f.fingerprint,
+            RepairJob.status.in_(("awaiting_approval", "pr_opened")))).first()
+        if active is not None:
+            raise RepairError(f"repair job {active} already has a pending change for this "
+                              "finding (no duplicate fixes)")
         latest = s.scalars(select(RepositoryScan.id).where(
             RepositoryScan.repository_id == repo.id,
             RepositoryScan.status.in_(("succeeded", "partial"))).order_by(
@@ -116,7 +132,8 @@ def _load(db: Database, finding_id: int) -> tuple[_Context, int]:
             repo.full_name, repo.id, repo.default_branch, repo.is_private, repo.size_kb,
             FindingContext(f.tool, f.rule, f.severity, f.message, f.path, f.line),
             f.fingerprint, scan.head_sha, baseline,
-            float((scan.summary or {}).get("coverage", 1.0)), list(dict.fromkeys(related)))
+            float((scan.summary or {}).get("coverage", 1.0)), list(dict.fromkeys(related)),
+            f.category)
         job = RepairJob(repository_id=repo.id, finding_id=f.id, base_sha=scan.head_sha)
         s.add(job)
         s.flush()
@@ -160,22 +177,25 @@ def _verify(settings: Settings, ctx: _Context, root: Path,
     return passed, evidence, "; ".join(problems)
 
 
-def pr_body(ctx: _Context, explanation: str, patch: PatchResult, risk: Any,
-            evidence: dict[str, Any], model: str) -> str:
+def pr_body_from_job(finding: FindingContext, job: RepairJob, risk: Any) -> str:
+    evidence = job.verification or {}
     steps = "\n".join(f"- `{st.get('name')}` exit={st.get('exit_code', '-')}"
-                      f"{' skipped' if st.get('skipped') else ''}" for st in evidence["steps"])
-    f = ctx.finding
+                      f"{' skipped' if st.get('skipped') else ''}"
+                      for st in evidence.get("steps", []))
     return (
-        f"### Problem\n`{f.tool}` **{f.rule}** ({f.severity}) at `{f.path or '-'}:{f.line or '-'}`"
-        f"\n\n> {f.message[:500]}\n\n### Fix\n{explanation}\n\n"
+        f"### Problem\n`{finding.tool}` **{finding.rule}** ({finding.severity}) at "
+        f"`{finding.path or '-'}:{finding.line or '-'}`\n\n> {finding.message[:500]}\n\n"
+        f"### Fix\n{job.explanation or ''}\n\n"
         f"### Risk: `{risk.tier}`\n" + "\n".join(f"- {r}" for r in risk.reasons) +
         f"\n\n### Verification (Docker sandbox, network-isolated)\n"
-        f"- original finding gone: **{evidence['target_fixed']}**\n"
-        f"- new confirmed/probable findings: **{len(evidence['introduced'])}**\n"
-        f"- coverage: {evidence['coverage']} (baseline {evidence['baseline_coverage']})\n"
-        f"{steps}\n\n### Diff\n```diff\n{patch.diff[:20_000]}\n```\n\n"
-        f"---\nOpened by NEXUS AI (model `{model}`). Only low-risk, sandbox-verified changes are "
-        "merged automatically, pinned to the verified commit SHA."
+        f"- original finding gone: **{evidence.get('target_fixed')}**\n"
+        f"- new confirmed/probable findings: **{len(evidence.get('introduced', []))}**\n"
+        f"- coverage: {evidence.get('coverage')} "
+        f"(baseline {evidence.get('baseline_coverage')})\n"
+        f"{steps}\n\n### Diff\n```diff\n{(job.diff or '')[:20_000]}\n```\n\n"
+        f"---\nOpened by NEXUS AI (model `{job.model}`, repair job {job.id}). Merged only "
+        "through the merge gate, pinned to the verified commit SHA, and on a real repository "
+        "only after a person approves."
     )
 
 
@@ -188,7 +208,6 @@ async def repair_finding(settings: Settings, db: Database, finding_id: int, *,
     policy = WritePolicy(settings, db)
     job_dir = settings.workspace_dir / "jobs" / f"job-{job_id}"
     outcome = RepairOutcome(job_id, "failed")
-    branch: str | None = None
     try:
         clone = await asyncio.to_thread(ensure_clone, settings.workspace_dir, ctx.full_name,
                                         ctx.default_branch, ctx.size_kb,
@@ -212,13 +231,14 @@ async def repair_finding(settings: Settings, db: Database, finding_id: int, *,
                 feedback, patch = f"the edits could not be applied: {exc}", None
                 continue
             risk = classify_changes(patch.changes)
-            if risk.tier in ("high", "critical"):
+            if risk.tier == "critical":
                 _update(db, job_id, status="blocked", risk_tier=risk.tier,
                         risk_reasons=risk.reasons, diff=patch.diff, diff_hash=patch.diff_hash,
                         provider=proposal.provider, model=proposal.model,
                         explanation=proposal.explanation)
                 outcome.status, outcome.risk_tier = "blocked", risk.tier
-                outcome.reasons = ["needs human review: " + "; ".join(risk.reasons)]
+                outcome.reasons = ["blocked (critical risk, never automated): "
+                                   + "; ".join(risk.reasons)]
                 _set_finding(db, finding_id, "open")
                 return outcome
             _update(db, job_id, status="verifying")
@@ -238,72 +258,178 @@ async def repair_finding(settings: Settings, db: Database, finding_id: int, *,
         _update(db, job_id, status="proposed", risk_tier=risk.tier, risk_reasons=risk.reasons,
                 diff=patch.diff, diff_hash=patch.diff_hash, verification=evidence,
                 provider=proposal.provider, model=proposal.model,
-                explanation=proposal.explanation)
+                explanation=proposal.explanation, patch=dict(patch.contents))
         outcome.status, outcome.risk_tier = "proposed", risk.tier
-
-        try:
-            policy.check_repo(ctx.full_name)
-        except PolicyViolation as exc:
-            outcome.reasons = [f"verified patch kept as a local proposal: {exc}"]
+        lines = sum(c.added + c.removed for c in patch.changes)
+        decision = policy.autonomy.decide_publish(
+            ctx.full_name, category=ctx.category, risk_tier=risk.tier,
+            files=len(patch.changes), lines=lines)
+        if decision.permission == "deny":
+            outcome.reasons = ["verified patch kept as a local proposal: "
+                               + "; ".join(decision.reasons[-2:])]
             _set_finding(db, finding_id, "open")
+            return outcome
+        if decision.permission == "approval":
+            approval_id = _ask(db, settings, ctx.full_name, ApprovalRequest(
+                kind="open_pr", repository=ctx.full_name, pin=patch.diff_hash,
+                subject_id=job_id, subject_key=ctx.fingerprint, risk_tier=risk.tier,
+                title=f"Open a PR fixing {ctx.finding.rule} in "
+                      f"{ctx.finding.path or ctx.full_name}",
+                details={"finding_id": finding_id, "category": ctx.category,
+                         "files": len(patch.changes), "lines": lines,
+                         "why": decision.reasons, "explanation": proposal.explanation[:1000]}))
+            _update(db, job_id, status="awaiting_approval")
+            outcome.status = "awaiting_approval"
+            outcome.reasons = [f"approval #{approval_id} requested: "
+                               + "; ".join(decision.reasons[1:][-3:])]
             return outcome
         if writer is None or reader is None:
             outcome.reasons = ["dry run: no GitHub writer configured"]
             _set_finding(db, finding_id, "open")
             return outcome
-
-        remote_head = await writer.ref_sha(ctx.full_name, ctx.default_branch)
-        if remote_head != ctx.scan_head:
-            raise RepairError("default branch moved during repair; aborting (stale base)")
-        branch = f"nexus/fix/{_slug(ctx.finding.rule)}-{ctx.fingerprint[:8]}-{job_id}"
-        await writer.create_branch(ctx.full_name, branch, ctx.scan_head, ctx.default_branch)
-        commit = await writer.commit_files(
-            ctx.full_name, branch, ctx.default_branch, ctx.scan_head,
-            dict(patch.contents),
-            f"fix({ctx.finding.tool}): {ctx.finding.rule} in {ctx.finding.path or 'repository'}"
-            f"\n\n{proposal.explanation}\n\nNEXUS repair job {job_id}")
-        pr = await writer.open_pull_request(
-            ctx.full_name, branch, ctx.default_branch,
-            f"fix: {ctx.finding.rule} in {ctx.finding.path or ctx.full_name} (NEXUS)",
-            pr_body(ctx, proposal.explanation, patch, risk, evidence, proposal.model))
-        _update(db, job_id, status="pr_opened", branch=branch, head_sha=commit.sha,
-                pr_number=int(pr["number"]), pr_url=str(pr["html_url"]))
-        outcome.status, outcome.pr_url = "pr_opened", str(pr["html_url"])
-        with db.session() as s:
-            audit.append(s, ACTOR, "repair.pr_opened", ctx.full_name,
-                         {"job_id": job_id, "pr": pr["number"], "risk": risk.tier})
-        if risk.auto_mergeable and settings.auto_merge:
-            merged = await try_merge(settings, db, job_id, writer=writer, reader=reader)
-            outcome.status, outcome.merge_sha = merged.status, merged.merge_sha
-            outcome.reasons = merged.reasons
-        else:
-            outcome.reasons = [f"risk {risk.tier}: waiting for human review"]
-        return outcome
+        published = await publish(settings, db, job_id, writer=writer, reader=reader)
+        return published
     except (RepairError, PolicyViolation, GitHubError, CloneError, SandboxError, EditError,
             RoutingFailure, StructuredOutputError) as exc:
         log.warning("repair job %s failed: %s", job_id, exc)
-        status = "failed"
-        if branch and writer is not None:
-            try:
-                await writer.delete_branch(ctx.full_name, branch, ctx.default_branch)
-                status = "rolled_back"
-            except (GitHubError, PolicyViolation) as cleanup:
-                log.error("rollback of %s failed: %s", branch, cleanup)
-        _update(db, job_id, status=status, error=str(exc)[:2000])
+        _update(db, job_id, status="failed", error=str(exc)[:2000])
         _set_finding(db, finding_id, "open")
         with db.session() as s:
-            audit.append(s, ACTOR, f"repair.{status}", ctx.full_name,
+            audit.append(s, ACTOR, "repair.failed", ctx.full_name,
                          {"job_id": job_id, "error": str(exc)[:300]})
-        outcome.status, outcome.reasons = status, [str(exc)]
+        outcome.status, outcome.reasons = "failed", [str(exc)]
         return outcome
     finally:
         if job_dir.exists():
             await asyncio.to_thread(shutil.rmtree, job_dir, True)
 
 
+def _ask(db: Database, settings: Settings, full_name: str, req: ApprovalRequest) -> int:
+    """Record an approval request and alert the owner once per request."""
+    approval_id, created = approvals.request(db, req, ACTOR)
+    if created:
+        notify(db, settings, Event(
+            Category.APPROVAL_REQUIRED, Severity.WARNING, f"Approval needed: {req.title}"[:160],
+            f"Approval #{approval_id} ({req.kind}, risk {req.risk_tier or 'unknown'}) for "
+            f"{full_name}. Review it on the Autonomy page or with "
+            f"`nexus approvals show {approval_id}`.", source="autonomy",
+            repository=full_name, dedupe_key=f"approval:{approval_id}",
+            dedupe_minutes=60 * 24 * 30))
+    return approval_id
+
+
+def _job_context(db: Database, job_id: int) -> tuple[RepairJob, Repository, ScanFinding | None]:
+    with db.session() as s:
+        job = s.get(RepairJob, job_id)
+        if job is None:
+            raise RepairError(f"repair job {job_id} does not exist")
+        repo = s.get(Repository, job.repository_id)
+        if repo is None or not repo.default_branch:
+            raise RepairError("repository missing")
+        finding = s.get(ScanFinding, job.finding_id) if job.finding_id else None
+        for row in (job, repo, finding):
+            if row is not None:
+                s.expunge(row)
+        return job, repo, finding
+
+
+async def publish(settings: Settings, db: Database, job_id: int, *, writer: GitHubWriter,
+                  reader: GitHubClient) -> RepairOutcome:
+    """Turn a verified proposal into a branch + pull request, then apply the merge policy.
+
+    Runs right after verification when the policy allows it, or later for an approved proposal.
+    The patch published is exactly the stored, verified one (pinned by its diff hash); if the
+    default branch moved since verification, nothing is written and the repair must be redone.
+    """
+    job, repo, finding = _job_context(db, job_id)
+    if job.status not in ("proposed", "awaiting_approval") or not job.patch \
+            or not job.diff_hash or not job.base_sha:
+        raise RepairError(f"repair job {job_id} has no verified proposal to publish "
+                          f"(status {job.status})")
+    policy = WritePolicy(settings, db)
+    full, base = repo.full_name, repo.default_branch or "main"
+    outcome = RepairOutcome(job_id, job.status, job.risk_tier)
+    rule = finding.rule if finding else "finding"
+    tool = finding.tool if finding else "nexus"
+    path = finding.path if finding else None
+    branch: str | None = None
+    try:
+        policy.check_repo(full)
+        policy.check_operation("open_pr", full, job.diff_hash)
+        remote_head = await writer.ref_sha(full, base)
+        if remote_head != job.base_sha:
+            raise RepairError("default branch moved since the patch was verified; "
+                              "rescan and repair again (stale base)")
+        fingerprint = finding.fingerprint if finding else "00000000"
+        branch = f"nexus/fix/{_slug(rule)}-{fingerprint[:8]}-{job_id}"
+        await writer.create_branch(full, branch, job.base_sha, base, pin=job.diff_hash)
+        commit = await writer.commit_files(
+            full, branch, base, job.base_sha, dict(job.patch),
+            f"fix({tool}): {rule} in {path or 'repository'}\n\n{job.explanation or ''}"
+            f"\n\nNEXUS repair job {job_id}")
+        risk = RiskAssessment(job.risk_tier or "critical", list(job.risk_reasons or []))
+        ctx_finding = FindingContext(tool, rule, finding.severity if finding else "info",
+                                     finding.message if finding else "", path,
+                                     finding.line if finding else None)
+        body = pr_body_from_job(ctx_finding, job, risk)
+        pr = await writer.open_pull_request(
+            full, branch, base, f"fix: {rule} in {path or full} (NEXUS)", body,
+            pin=job.diff_hash)
+        _update(db, job_id, status="pr_opened", branch=branch, head_sha=commit.sha,
+                pr_number=int(pr["number"]), pr_url=str(pr["html_url"]))
+        outcome.status, outcome.pr_url = "pr_opened", str(pr["html_url"])
+        with db.session() as s:
+            audit.append(s, ACTOR, "repair.pr_opened", full,
+                         {"job_id": job_id, "pr": pr["number"], "risk": risk.tier})
+    except (RepairError, PolicyViolation, GitHubError) as exc:
+        log.warning("publishing repair job %s failed: %s", job_id, exc)
+        status = "failed"
+        keep = policy.autonomy.effective(full).rollback == "keep_branch"
+        if branch and not keep:
+            try:
+                await writer.delete_branch(full, branch, base)
+                status = "rolled_back"
+            except (GitHubError, PolicyViolation) as cleanup:
+                log.error("rollback of %s failed: %s", branch, cleanup)
+        _update(db, job_id, status=status, error=str(exc)[:2000])
+        if job.finding_id:
+            _set_finding(db, job.finding_id, "open")
+        with db.session() as s:
+            audit.append(s, ACTOR, f"repair.{status}", full,
+                         {"job_id": job_id, "error": str(exc)[:300], "branch_kept": keep})
+        outcome.status, outcome.reasons = status, [str(exc)]
+        return outcome
+    merged = await try_merge(settings, db, job_id, writer=writer, reader=reader)
+    outcome.status, outcome.merge_sha, outcome.reasons = (
+        merged.status, merged.merge_sha, merged.reasons)
+    return outcome
+
+
+def _diff_files(diff: str) -> dict[str, tuple[int, int]]:
+    files: dict[str, tuple[int, int]] = {}
+    current: str | None = None
+    for line in diff.splitlines():
+        if line.startswith("+++ b/"):
+            current = line[6:]
+            files.setdefault(current, (0, 0))
+        elif current and line.startswith("+") and not line.startswith("+++"):
+            a, r = files[current]
+            files[current] = (a + 1, r)
+        elif current and line.startswith("-") and not line.startswith("---"):
+            a, r = files[current]
+            files[current] = (a, r + 1)
+    return files
+
+
 async def try_merge(settings: Settings, db: Database, job_id: int, *, writer: GitHubWriter,
                     reader: GitHubClient) -> RepairOutcome:
-    """Evaluate the merge gate for a PR NEXUS opened; merge if every condition holds."""
+    """Apply the merge policy to a PR NEXUS opened.
+
+    allow    -> evaluate the merge gate; merge if every condition holds.
+    approval -> ask a person once (pinned to the PR head SHA); merge through the gate once an
+                approval for exactly that SHA exists.
+    deny     -> leave the PR for people to review.
+    """
     with db.session() as s:
         job = s.get(RepairJob, job_id)
         if job is None or job.status != "pr_opened" or not job.pr_number or not job.head_sha \
@@ -312,34 +438,40 @@ async def try_merge(settings: Settings, db: Database, job_id: int, *, writer: Gi
         repo = s.get(Repository, job.repository_id)
         if repo is None or not repo.default_branch:
             raise RepairError("repository missing")
-        files: dict[str, tuple[int, int]] = {}
-        for line in (job.diff or "").splitlines():
-            if line.startswith("+++ b/"):
-                files[line[6:]] = (0, 0)
-        current: str | None = None
-        for line in (job.diff or "").splitlines():
-            if line.startswith("+++ b/"):
-                current = line[6:]
-            elif current and line.startswith("+") and not line.startswith("+++"):
-                a, r = files[current]
-                files[current] = (a + 1, r)
-            elif current and line.startswith("-") and not line.startswith("---"):
-                a, r = files[current]
-                files[current] = (a, r + 1)
-        gi = GateInput(repo.full_name, repo.default_branch, job.pr_number, job.branch,
-                       job.head_sha, job.risk_tier or "critical",
-                       bool((job.verification or {}).get("passed")), files,
-                       await writer.login())
-        finding_id = job.finding_id
+        files = _diff_files(job.diff or "")
+        full, risk_tier = repo.full_name, job.risk_tier or "critical"
+        gi_parts = (repo.full_name, repo.default_branch, job.pr_number, job.branch,
+                    job.head_sha, risk_tier, bool((job.verification or {}).get("passed")))
+        finding_id, pr_url, prev_gate = job.finding_id, job.pr_url, dict(job.gate or {})
     policy = WritePolicy(settings, db)
-    decision = await evaluate(reader, policy, gi)
-    _update(db, job_id, gate=decision.to_dict())
-    outcome = RepairOutcome(job_id, "pr_opened", gi.risk_tier, reasons=decision.reasons)
-    if not decision.allowed:
-        if not decision.pending:
+    decision = policy.autonomy.decide_merge(full, risk_tier)
+    outcome = RepairOutcome(job_id, "pr_opened", risk_tier, pr_url=pr_url)
+    if decision.permission == "deny":
+        outcome.reasons = ["left for people to review: " + "; ".join(decision.reasons[-2:])]
+        return outcome
+    head_sha = gi_parts[4]
+    if decision.permission == "approval" and \
+            policy.autonomy.approved("merge", full, head_sha) is None:
+        latest = approvals.find(db, "merge", full, head_sha)
+        if latest is not None and latest["status"] in ("rejected", "failed"):
+            outcome.reasons = [f"merge {latest['status']} (approval #{latest['id']}); "
+                               "the PR is left open for people"]
+            return outcome
+        approval_id = _ask(db, settings, full, ApprovalRequest(
+            kind="merge", repository=full, pin=head_sha, subject_id=job_id,
+            risk_tier=risk_tier, title=f"Merge NEXUS PR #{gi_parts[2]} in {full}",
+            details={"pr_url": pr_url, "why": decision.reasons, "files": len(files)}))
+        outcome.reasons = [f"waiting for merge approval #{approval_id}"]
+        return outcome
+    gi = GateInput(*gi_parts, files, await writer.login())
+    gate = await evaluate(reader, policy, gi)
+    _update(db, job_id, gate=gate.to_dict())
+    outcome.reasons = gate.reasons
+    if not gate.allowed:
+        if not gate.pending and prev_gate.get("reasons") != gate.reasons:
             await writer.comment(gi.full_name, gi.pr_number,
-                                 "NEXUS merge gate: not merging automatically.\n\n" +
-                                 "\n".join(f"- {r}" for r in decision.reasons))
+                                 "NEXUS merge gate: not merging.\n\n" +
+                                 "\n".join(f"- {r}" for r in gate.reasons))
         return outcome
     merge_sha = await writer.merge_pull_request(
         gi.full_name, gi.pr_number, gi.head_sha, f"fix: NEXUS repair job {job_id}")
@@ -349,6 +481,7 @@ async def try_merge(settings: Settings, db: Database, job_id: int, *, writer: Gi
         _set_finding(db, finding_id, "fixed")
     with db.session() as s:
         audit.append(s, ACTOR, "repair.merged", gi.full_name,
-                     {"job_id": job_id, "pr": gi.pr_number, "merge_sha": merge_sha})
+                     {"job_id": job_id, "pr": gi.pr_number, "merge_sha": merge_sha,
+                      "approved": decision.permission == "approval"})
     outcome.status, outcome.merge_sha = "merged", merge_sha
     return outcome

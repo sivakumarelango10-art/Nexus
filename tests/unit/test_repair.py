@@ -189,7 +189,7 @@ async def test_merge_gate_conditions(tmp_path: Path, db: Database) -> None:
     no_merge = WritePolicy(settings_for(tmp_path, NEXUS_AUTO_MERGE="false"), db)
     async with reader_for(remote) as r:
         d = await evaluate(r, no_merge, gate_input(head, number))
-        assert not d.allowed and "disabled" in d.reasons[0]
+        assert not d.allowed and "approval" in d.reasons[0]
 
 
 # ------------------------------------------------------------------ full repair flow
