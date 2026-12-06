@@ -1,0 +1,142 @@
+"""SQLAlchemy models for Phase 1. See docs/DATA_MODEL.md."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Any
+
+from sqlalchemy import JSON, BigInteger, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+from sqlalchemy.types import TypeDecorator
+
+
+def utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+class UTCDateTime(TypeDecorator[datetime]):
+    """Stores naive UTC (SQLite has no tz support) and always returns aware UTC datetimes."""
+
+    impl = DateTime
+    cache_ok = True
+
+    def process_bind_param(self, value: datetime | None, dialect: Any) -> datetime | None:
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            raise ValueError("naive datetimes are not allowed; use timezone-aware UTC")
+        return value.astimezone(UTC).replace(tzinfo=None)
+
+    def process_result_value(self, value: datetime | None, dialect: Any) -> datetime | None:
+        return value.replace(tzinfo=UTC) if value is not None else None
+
+
+class Base(DeclarativeBase):
+    type_annotation_map = {dict[str, Any]: JSON, list[Any]: JSON, datetime: UTCDateTime}
+
+
+class Repository(Base):
+    __tablename__ = "repositories"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    full_name: Mapped[str] = mapped_column(String(255), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(255))
+    owner: Mapped[str] = mapped_column(String(255), index=True)
+    html_url: Mapped[str] = mapped_column(String(512))
+    description: Mapped[str | None] = mapped_column(Text)
+    homepage: Mapped[str | None] = mapped_column(String(512))
+    topics: Mapped[list[Any]] = mapped_column(default=list)
+
+    visibility: Mapped[str] = mapped_column(String(16))
+    is_private: Mapped[bool]
+    is_fork: Mapped[bool]
+    is_archived: Mapped[bool]
+    is_disabled: Mapped[bool] = mapped_column(default=False)
+    is_template: Mapped[bool] = mapped_column(default=False)
+
+    default_branch: Mapped[str | None] = mapped_column(String(255))
+    primary_language: Mapped[str | None] = mapped_column(String(64))
+    size_kb: Mapped[int] = mapped_column(Integer, default=0)
+    stargazers: Mapped[int] = mapped_column(Integer, default=0)
+    open_issues: Mapped[int | None] = mapped_column(Integer)
+    raw_open_issues_count: Mapped[int] = mapped_column(Integer, default=0)
+
+    open_pr_count: Mapped[int | None] = mapped_column(Integer)
+    branch_count: Mapped[int | None] = mapped_column(Integer)
+    workflow_count: Mapped[int | None] = mapped_column(Integer)
+    default_branch_protected: Mapped[bool | None]
+    last_commit_sha: Mapped[str | None] = mapped_column(String(64))
+    last_commit_at: Mapped[datetime | None]
+    last_commit_message: Mapped[str | None] = mapped_column(String(300))
+
+    pushed_at: Mapped[datetime | None]
+    github_created_at: Mapped[datetime | None]
+    github_updated_at: Mapped[datetime | None]
+
+    can_push: Mapped[bool | None]
+    can_admin: Mapped[bool | None]
+
+    category: Mapped[str] = mapped_column(String(32), default="unknown")
+    category_confidence: Mapped[float] = mapped_column(default=0.0)
+    category_reasons: Mapped[list[Any]] = mapped_column(default=list)
+    operational_class: Mapped[str] = mapped_column(String(32), default="read_only")
+    operational_reasons: Mapped[list[Any]] = mapped_column(default=list)
+    classification_override: Mapped[str | None] = mapped_column(String(32))
+
+    access_status: Mapped[str] = mapped_column(String(16), default="accessible", index=True)
+    enrichment_status: Mapped[str] = mapped_column(String(16), default="pending")
+    enriched_at: Mapped[datetime | None]
+    first_seen_at: Mapped[datetime] = mapped_column(default=utcnow)
+    last_seen_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+    languages: Mapped[list[RepositoryLanguage]] = relationship(
+        back_populates="repository", cascade="all, delete-orphan", lazy="selectin"
+    )
+
+    @property
+    def effective_class(self) -> str:
+        return self.classification_override or self.operational_class
+
+
+class RepositoryLanguage(Base):
+    __tablename__ = "repository_languages"
+
+    repository_id: Mapped[int] = mapped_column(
+        ForeignKey("repositories.id", ondelete="CASCADE"), primary_key=True
+    )
+    language: Mapped[str] = mapped_column(String(64), primary_key=True)
+    bytes: Mapped[int] = mapped_column(BigInteger)
+
+    repository: Mapped[Repository] = relationship(back_populates="languages")
+
+
+class DiscoveryRun(Base):
+    __tablename__ = "discovery_runs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    started_at: Mapped[datetime] = mapped_column(default=utcnow)
+    finished_at: Mapped[datetime | None]
+    status: Mapped[str] = mapped_column(String(16), default="running")
+    auth_mode: Mapped[str] = mapped_column(String(16))
+    scope: Mapped[str] = mapped_column(String(32))
+    login: Mapped[str | None] = mapped_column(String(255))
+    repos_seen: Mapped[int] = mapped_column(Integer, default=0)
+    repos_new: Mapped[int] = mapped_column(Integer, default=0)
+    repos_missing: Mapped[int] = mapped_column(Integer, default=0)
+    repos_enriched: Mapped[int] = mapped_column(Integer, default=0)
+    api_calls: Mapped[int] = mapped_column(Integer, default=0)
+    rate_limit_remaining: Mapped[int | None] = mapped_column(Integer)
+    error: Mapped[str | None] = mapped_column(Text)
+
+
+class AuditLog(Base):
+    __tablename__ = "audit_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    created_at: Mapped[str] = mapped_column(String(40))  # ISO-8601 string: hashed verbatim
+    actor: Mapped[str] = mapped_column(String(64))
+    action: Mapped[str] = mapped_column(String(64), index=True)
+    target: Mapped[str | None] = mapped_column(String(255))
+    details: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    prev_hash: Mapped[str] = mapped_column(String(64))
+    hash: Mapped[str] = mapped_column(String(64), unique=True)

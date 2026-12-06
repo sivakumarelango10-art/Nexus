@@ -1,0 +1,191 @@
+"""End-to-end discovery against the fake GitHub API with a real (temporary) SQLite database."""
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+
+from nexus import audit
+from nexus.api.app import create_app
+from nexus.config import Settings
+from nexus.db.models import DiscoveryRun, Repository
+from nexus.inventory.service import run_discovery
+from tests.conftest import FAKE_TOKEN, OWNER, FakeGitHub
+
+pytestmark = pytest.mark.anyio
+
+
+def repos_by_name(db) -> dict[str, Repository]:  # type: ignore[no-untyped-def]
+    with db.session() as s:
+        return {r.name: r for r in s.scalars(select(Repository))}
+
+
+async def test_authenticated_discovery_full_inventory(db, fake_portfolio) -> None:  # type: ignore[no-untyped-def]
+    fake: FakeGitHub = fake_portfolio()
+    async with fake.client() as client:
+        result = await run_discovery(db, client, OWNER)
+
+    assert result.status == "succeeded"
+    assert result.scope == "authenticated_all"
+    assert result.login == OWNER
+    assert (result.repos_seen, result.repos_new, result.repos_enriched) == (6, 6, 6)
+    assert result.repos_pending_enrichment == 0
+
+    repos = repos_by_name(db)
+    agent = repos["agent-sinc"]
+    assert agent.category == "ai_application"
+    assert agent.operational_class == "active_development"
+    assert agent.branch_count == 4
+    assert agent.open_pr_count == 1
+    assert agent.open_issues == 2  # 3 raw minus 1 PR
+    assert agent.workflow_count == 2
+    assert agent.default_branch_protected is True
+    assert agent.last_commit_sha == "a" * 40
+    assert agent.last_commit_message == "fix: something"
+    assert {lang.language for lang in agent.languages} == {"Python", "Shell"}
+
+    assert repos["secret-lab"].visibility == "private"
+    assert repos["old-site"].operational_class == "archived"
+    assert repos["forked-lib"].operational_class == "restricted"
+    assert repos["storeside"].operational_class == "stable_production"
+    empty = repos["empty-repo"]
+    assert empty.enrichment_status == "complete"
+    assert empty.branch_count == 0 and empty.last_commit_sha is None
+
+    with db.session() as s:
+        assert audit.verify(s).ok
+        actions = [e.action for e in s.scalars(select(audit.AuditLog))]
+    assert actions.count("repository.discovered") == 6
+    assert actions[0] == "discovery.started" and actions[-1] == "discovery.finished"
+    # The token never reaches the database
+    with db.session() as s:
+        dump = str([e.details for e in s.scalars(select(audit.AuditLog))])
+    assert FAKE_TOKEN not in dump
+
+
+async def test_no_write_requests_are_ever_sent(db, fake_portfolio) -> None:  # type: ignore[no-untyped-def]
+    fake = fake_portfolio()
+    async with fake.client() as client:
+        await run_discovery(db, client, OWNER)
+    assert {r.method for r in fake.requests} == {"GET"}
+
+
+async def test_revoked_repository_marked_missing_then_reappears(db, fake_portfolio) -> None:  # type: ignore[no-untyped-def]
+    fake = fake_portfolio()
+    async with fake.client() as client:
+        await run_discovery(db, client, OWNER)
+    removed = fake.repos.pop(0)  # agent-sinc access revoked
+    async with fake.client() as client:
+        result = await run_discovery(db, client, OWNER)
+    assert result.repos_missing == 1
+    assert repos_by_name(db)["agent-sinc"].access_status == "missing"
+
+    fake.repos.append(removed)
+    async with fake.client() as client:
+        result = await run_discovery(db, client, OWNER)
+    assert result.repos_missing == 0
+    assert repos_by_name(db)["agent-sinc"].access_status == "accessible"
+
+
+async def test_anonymous_scope_never_marks_private_missing(db, fake_portfolio) -> None:  # type: ignore[no-untyped-def]
+    fake = fake_portfolio()
+    async with fake.client() as client:
+        await run_discovery(db, client, OWNER)
+    async with fake.client(authenticated=False) as client:
+        result = await run_discovery(db, client, OWNER)
+    assert result.scope == "public_only"
+    assert result.repos_missing == 0
+    repos = repos_by_name(db)
+    assert repos["secret-lab"].access_status == "accessible"
+    # permissions learned while authenticated are kept, so classification is stable
+    assert repos["agent-sinc"].can_push is True
+    assert repos["agent-sinc"].operational_class == "active_development"
+
+
+async def test_anonymous_first_run_is_read_only_class(db, fake_portfolio) -> None:  # type: ignore[no-untyped-def]
+    fake = fake_portfolio()
+    async with fake.client(authenticated=False) as client:
+        result = await run_discovery(db, client, OWNER)
+    assert result.login is None
+    repos = repos_by_name(db)
+    assert "secret-lab" not in repos
+    assert repos["agent-sinc"].operational_class == "read_only"
+    assert repos["agent-sinc"].can_push is None
+
+
+async def test_owner_mismatch_aborts_before_storing(db, fake_portfolio) -> None:  # type: ignore[no-untyped-def]
+    fake = fake_portfolio()
+    fake.login = "someone-else"
+    async with fake.client() as client:
+        result = await run_discovery(db, client, OWNER)
+    assert result.status == "failed"
+    assert "aborting" in (result.error or "")
+    assert repos_by_name(db) == {}
+
+
+async def test_rate_budget_defers_and_resumes(db, fake_portfolio) -> None:  # type: ignore[no-untyped-def]
+    fake = fake_portfolio()
+    # /user + 3 listing pages = 4 calls -> 25 left; each repo costs 5; never dip below reserve 10
+    fake.remaining = 29
+    async with fake.client() as client:
+        first = await run_discovery(db, client, OWNER, rate_reserve=10)
+    assert first.status == "succeeded"
+    assert first.repos_enriched == 3
+    assert first.repos_pending_enrichment == 3
+    assert first.rate_limit_remaining is not None and first.rate_limit_remaining >= 10
+
+    fake.remaining = 5000
+    async with fake.client() as client:
+        second = await run_discovery(db, client, OWNER)
+    assert second.repos_enriched == 3  # resumes with the ones left pending
+    assert second.repos_pending_enrichment == 0
+
+
+async def test_rate_limit_exhaustion_mid_enrichment_is_partial(db, fake_portfolio) -> None:  # type: ignore[no-untyped-def]
+    fake = fake_portfolio()
+    fake.exhaust_on = f"/repos/{OWNER}/empty-repo/languages"  # server-side limit hit mid-run
+    async with fake.client() as client:
+        result = await run_discovery(db, client, OWNER, rate_reserve=0)
+    assert result.status == "partial"
+    assert result.repos_seen == 6
+    assert 0 < result.repos_enriched < 6
+    assert "rate limit" in (result.error or "")
+    with db.session() as s:
+        run = s.get(DiscoveryRun, result.run_id)
+        assert run is not None and run.status == "partial"
+        assert audit.verify(s).ok
+
+
+async def test_list_only_mode(db, fake_portfolio) -> None:  # type: ignore[no-untyped-def]
+    fake = fake_portfolio()
+    async with fake.client() as client:
+        result = await run_discovery(db, client, OWNER, enrich=False)
+    assert result.repos_enriched == 0
+    assert all(r.enrichment_status == "pending" for r in repos_by_name(db).values())
+
+
+def test_api_endpoints(db, fake_portfolio, tmp_path) -> None:  # type: ignore[no-untyped-def]
+    fake = fake_portfolio()
+    settings = Settings.load(env={"NEXUS_DATA_DIR": str(tmp_path)}, root=tmp_path)
+    app = create_app(settings, db, client_factory=lambda _s: fake.client())
+    with TestClient(app) as http:
+        assert http.get("/api/health").json()["status"] == "ok"
+        run = http.post("/api/discovery/runs").json()
+        assert run["status"] == "succeeded" and run["repos_seen"] == 6
+
+        repos = http.get("/api/repositories").json()
+        assert len(repos) == 6
+        assert http.get("/api/repositories", params={"category": "ai_application"}).json()[0][
+            "name"] == "agent-sinc"
+        archived = http.get("/api/repositories", params={"operational_class": "archived"}).json()
+        assert [r["name"] for r in archived] == ["old-site"]
+        assert len(http.get("/api/repositories", params={"q": "ecommerce"}).json()) == 1
+
+        one = http.get(f"/api/repositories/{OWNER}/agent-sinc").json()
+        assert one["languages"] and one["effective_class"] == "active_development"
+        assert http.get(f"/api/repositories/{OWNER}/nope").status_code == 404
+
+        summary = http.get("/api/inventory/summary").json()
+        assert summary["total"] == 6 and summary["last_run"]["status"] == "succeeded"
+        assert http.get("/api/discovery/runs").json()[0]["repos_seen"] == 6
+        assert http.get("/api/audit/verify").json()["ok"] is True
+        assert http.delete("/api/repositories").status_code == 405

@@ -1,0 +1,159 @@
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+import httpx
+import pytest
+
+from nexus.db.session import Database
+from nexus.github.auth import AuthMode, GitHubCredential
+from nexus.github.client import GitHubClient
+
+OWNER = "sivakumarelango10-art"
+FAKE_TOKEN = "ghp_" + "A1b2C3d4E5f6G7h8I9j0" * 2  # 40 chars, fake
+
+
+@pytest.fixture
+def anyio_backend() -> str:
+    return "asyncio"
+
+
+@pytest.fixture
+def db(tmp_path) -> Database:  # type: ignore[no-untyped-def]
+    database = Database(f"sqlite:///{(tmp_path / 'nexus.db').as_posix()}")
+    database.create_all()
+    yield database  # type: ignore[misc]
+    database.dispose()
+
+
+def repo_json(name: str, *, owner: str = OWNER, rid: int, private: bool = False,
+              fork: bool = False, archived: bool = False, language: str | None = "Python",
+              description: str | None = None, topics: list[str] | None = None,
+              push: bool | None = True, pushed_at: str = "2026-11-30T10:00:00Z",
+              default_branch: str = "main", homepage: str | None = None,
+              open_issues: int = 3) -> dict[str, Any]:
+    data: dict[str, Any] = {
+        "id": rid, "name": name, "full_name": f"{owner}/{name}", "owner": {"login": owner},
+        "html_url": f"https://github.com/{owner}/{name}", "description": description,
+        "homepage": homepage, "topics": topics or [], "private": private,
+        "visibility": "private" if private else "public", "fork": fork, "archived": archived,
+        "disabled": False, "is_template": False, "default_branch": default_branch,
+        "language": language, "size": 120, "stargazers_count": 1,
+        "open_issues_count": open_issues, "pushed_at": pushed_at,
+        "created_at": "2025-01-01T00:00:00Z", "updated_at": pushed_at,
+    }
+    if push is not None:
+        data["permissions"] = {"admin": push, "maintain": push, "push": push, "triage": True,
+                               "pull": True}
+    return data
+
+
+@dataclass
+class FakeGitHub:
+    """Minimal, stateful fake of the GitHub REST API (read endpoints only)."""
+
+    repos: list[dict[str, Any]]
+    login: str = OWNER
+    page_size: int = 2
+    remaining: int = 5000
+    empty_repos: set[str] = field(default_factory=set)
+    requests: list[httpx.Request] = field(default_factory=list)
+    fail_once: dict[str, int] = field(default_factory=dict)
+    exhaust_on: str | None = None  # path at which the server suddenly reports 0 remaining
+
+    def _resp(
+        self, status: int, body: Any, headers: dict[str, str] | None = None
+    ) -> httpx.Response:
+        self.remaining = max(self.remaining - 1, 0)
+        h = {"x-ratelimit-remaining": str(self.remaining), "x-ratelimit-limit": "5000",
+             "x-ratelimit-reset": "1999999999", **(headers or {})}
+        return httpx.Response(status, content=json.dumps(body), headers=h)
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        path = request.url.path
+        if path in self.fail_once and self.fail_once[path] > 0:
+            self.fail_once[path] -= 1
+            return self._resp(502, {"message": "Bad Gateway"})
+        if self.exhaust_on and path == self.exhaust_on:
+            self.remaining = 0
+            return httpx.Response(403, content=b'{"message": "API rate limit exceeded"}',
+                                  headers={"x-ratelimit-remaining": "0"})
+        if self.remaining <= 0:
+            return self._resp(403, {"message": "API rate limit exceeded"})
+        authed = "authorization" in request.headers
+        if path == "/user":
+            return self._resp(200, {"login": self.login}) if authed else self._resp(
+                401, {"message": "Requires authentication"})
+        if path == "/rate_limit":
+            return self._resp(200, {"resources": {"core": {"limit": 5000,
+                                                           "remaining": self.remaining}}})
+        if path in ("/user/repos", f"/users/{OWNER}/repos"):
+            visible = self.repos if (authed and path == "/user/repos") else [
+                r for r in self.repos if not r["private"] and r["owner"]["login"] == OWNER]
+            visible = [{k: v for k, v in r.items() if authed or k != "permissions"}
+                       for r in visible]
+            page = int(request.url.params.get("page", "1"))
+            start = (page - 1) * self.page_size
+            chunk = visible[start:start + self.page_size]
+            headers = {}
+            if start + self.page_size < len(visible):
+                nxt = request.url.copy_set_param("page", str(page + 1))
+                headers["link"] = f'<{nxt}>; rel="next"'
+            return self._resp(200, chunk, headers)
+
+        m = re.fullmatch(r"/repos/([^/]+)/([^/]+)(/.*)?", path)
+        if m:
+            full = f"{m.group(1)}/{m.group(2)}"
+            rest = m.group(3) or ""
+            empty = full in self.empty_repos
+            if rest == "/languages":
+                return self._resp(200, {} if empty else {"Python": 9000, "Shell": 1000})
+            if rest.startswith("/branches/"):
+                if empty:
+                    return self._resp(404, {"message": "Branch not found"})
+                return self._resp(200, {"name": rest.split("/")[-1], "protected": True,
+                                        "commit": {"sha": "a" * 40, "commit": {
+                                            "message": "fix: something\n\nbody",
+                                            "committer": {"date": "2026-11-29T08:00:00Z"}}}})
+            if rest == "/branches":
+                if empty:
+                    return self._resp(200, [])
+                last = request.url.copy_set_param("page", "4")
+                return self._resp(200, [{"name": "main"}], {"link": f'<{last}>; rel="last"'})
+            if rest == "/pulls":
+                return self._resp(200, [{"number": 1}])
+            if rest == "/actions/workflows":
+                return self._resp(200, {"total_count": 0 if empty else 2, "workflows": []})
+        return self._resp(404, {"message": "Not Found"})
+
+    def client(self, authenticated: bool = True) -> GitHubClient:
+        cred = (GitHubCredential(AuthMode.ENV_TOKEN, FAKE_TOKEN) if authenticated
+                else GitHubCredential(AuthMode.ANONYMOUS))
+
+        async def no_sleep(_s: float) -> None:
+            return None
+
+        return GitHubClient(cred, "https://api.github.test",
+                            transport=httpx.MockTransport(self.handler), sleep=no_sleep)
+
+
+@pytest.fixture
+def fake_portfolio() -> Callable[[], FakeGitHub]:
+    def make() -> FakeGitHub:
+        return FakeGitHub(repos=[
+            repo_json("agent-sinc", rid=1, description="LLM agent orchestration with Ollama",
+                      topics=["ai", "agents"]),
+            repo_json("storeside", rid=2, language="TypeScript",
+                      description="Next.js ecommerce store front", homepage="https://example.test"),
+            repo_json("secret-lab", rid=3, private=True, language="Python",
+                      description="private prototype"),
+            repo_json("old-site", rid=4, archived=True, language="HTML"),
+            repo_json("forked-lib", rid=5, fork=True, language="Go"),
+            repo_json("empty-repo", rid=6, language=None),
+        ], empty_repos={f"{OWNER}/empty-repo"})
+    return make
