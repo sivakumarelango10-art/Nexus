@@ -30,7 +30,8 @@ the "Next step" line whenever work lands. Status: ✅ done and verified · 🟡 
 | 2 | False-positive / accepted-risk management | ✅ | `intelligence/triage.py`; CLI, API, dashboard form via `/control/findings` (e2e: triage round-trip, cross-origin refused) |
 | 3 | AI routing/failover without quota evasion | ✅ | `ai/router.py` (`NEXUS_AI_QUOTA_SCOPE`), `tests/unit/test_ai_router.py` |
 | 3 | Owner decision on the 15 declared quota groups | 🔒 | confirm whether any are genuinely separate entitlements; otherwise leave `provider` scope |
-| 4 | Multi-agent orchestration | ⬜ | single worker today; design needed (planner/scanner/repairer roles over the job queue) |
+| 4 | Multi-agent orchestration: 10 roles, typed messages, ownership, checkpoints, retries, cancellation, concurrency/role limits, timeouts, AI budgets, recovery, audit | ✅ | `backend/nexus/agents/`, `docs/MULTI_AGENT.md`, `tests/unit/test_agents.py` (26 tests: parallel overlap, locks, two runtimes, crash recovery, duplicate goals/messages, retries, timeout, cancel, budget, STOP/deadline, agents vs jobs, repair end-to-end merged on a fake fixture, replanning) |
+| 4 | Multi-agent run against real GitHub + Ollama | ✅ | 2026-12-06 `repo_review` of the fixture, goals 1–3 against the live database: 8/8 tasks each, max 3 in parallel, verdict `comment` (no CI). Goal 2 crossed a real Modern Standby (00:36–00:56 local): the architect's lease expired, it was recovered and re-run, and the goal still succeeded. Goal 3 produced a clean local-model summary after the prompt fix |
 | 5 | Autonomous repair with an end-to-end proof in the test repo | ✅ (earlier evidence) | fixture PR #1 merged (Phase 10); not re-run this session |
 | 6 | PR workflow and safe merge | ✅ (earlier evidence) | `github/writer.py`, risk gate, SHA pinning; fixture only |
 | 7 | Project creation | ✅ (fake GitHub) | `creator/`; weekly cap 1 |
@@ -85,5 +86,5 @@ Scanner bugs found and fixed by this rescan:
 
 1. After 2026-12-07 02:00, confirm the first scheduled cycle in Notifications → Nightly cycle runs
    (Stage 18). The daily cycle will gradually rescan the other 33 repositories with the fixed scanner.
-2. Multi-agent orchestration (Stage 4), then memory (Stage 10).
+2. Long-term memory (Stage 10), then fleet reconciliation and the approval-pipeline failure scenarios.
 3. Split OPERATIONS.md into the remaining handover documents (Stage 17).

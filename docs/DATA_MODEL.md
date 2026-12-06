@@ -56,6 +56,18 @@ api_calls, rate_limit_remaining, error`.
 New tables are created on start-up and the new column is added by the additive upgrade in
 `db/session.py`; nothing existing is rewritten. See `docs/AUTONOMY.md`.
 
+## 1b. Multi-agent orchestration (implemented)
+
+| Table | Purpose |
+|---|---|
+| `agent_goals` | one planned piece of work: kind (`repo_review`/`repair`), target, status, `active_key` (unique while active: no duplicate work), AI-call budget and use, deadline, cancel flag, summary |
+| `agent_tasks` | one step owned by one role: status (waiting/ready/running/succeeded/failed/cancelled/skipped), dependencies, attempts, lease owner/expiry, timeout, resources, input, output, checkpoint |
+| `agent_messages` | typed message (`nexus.agents.messages`): type, sender task/role, recipient, validated payload; unique `(goal_id, dedupe_key)` |
+| `agent_locks` | exclusive resource (e.g. `clone:owner/repo`) held by a task until its lease expires |
+| `repair_jobs.change_stats` | files/lines of the stored patch (used by the autonomy size limits) |
+
+See `docs/MULTI_AGENT.md`.
+
 ## 2. Planned (by phase)
 
 | Phase | Tables |

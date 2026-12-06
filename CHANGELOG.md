@@ -2,6 +2,28 @@
 
 All notable changes to NEXUS AI. Dates are commit dates (UTC).
 
+## Unreleased: multi-agent orchestration (2026-12-07)
+
+### Added
+- Ten agents (manager, research, repository analyst, architect, security, developer, tester,
+  independent reviewer, DevOps, documentation), each doing real work through existing services
+  (`backend/nexus/agents/`, `docs/MULTI_AGENT.md`).
+- Goals `repo_review` and `repair`, planned into tasks with dependencies. The manager replans a
+  repair after a failed verification (2 attempts) with the tester's findings as feedback.
+- Agent runtime: real parallel tasks (`NEXUS_AGENT_CONCURRENCY`, per-role limits), leases with
+  compare-and-set claims, exclusive locks on shared clones (also respected by the job queue),
+  heartbeats, durable checkpoints, retries with backoff, timeouts, cancellation, per-goal AI-call
+  budgets and deadlines, crash recovery and audit records for every task transition.
+- Typed inter-agent messages (Pydantic, `extra="forbid"`) with per-goal de-duplication.
+- Tables `agent_goals`, `agent_tasks`, `agent_messages`, `agent_locks` (additive upgrade).
+- CLI `nexus agents {roles,review,repair,run,status,show,cancel}`; API `/api/agents*`; dashboard
+  page **Agents** (live roles, goal tasks and messages, start and cancel).
+
+### Changed
+- `repair_finding` is split into agent-sized steps (`develop_patch`, `materialize`,
+  `verify_patch`, `record_proposal`, `route_proposal`…) and still composes them unchanged.
+- The daily cycle starts `repair` goals (run by one `agents` job) instead of single repair jobs.
+
 ## Unreleased: autonomy modes (2026-12-06)
 
 ### Added
