@@ -409,3 +409,25 @@ def test_standalone_subprojects_still_install_themselves(tmp_path: Path) -> None
     (tmp_path / "web" / "package.json").write_text("{}", encoding="utf-8")
     (tmp_path / "web" / "package-lock.json").write_text("{}", encoding="utf-8")
     assert [n.workspace_member for n in build_profile(tmp_path).node] == [False, False]
+
+
+def test_prisma_cli_and_client_major_mismatch_is_a_finding_not_a_broken_step(
+        tmp_path: Path) -> None:
+    from nexus.intelligence.scanners import static_node_findings
+
+    (tmp_path / "prisma").mkdir()
+    (tmp_path / "prisma" / "schema.prisma").write_text("model A { id Int @id }", encoding="utf-8")
+    (tmp_path / "package.json").write_text(
+        '{"dependencies": {"@prisma/client": "^7.10.0"}, "devDependencies": '
+        '{"prisma": "8.0.0-rc.13", "typescript": "5"}}', encoding="utf-8")
+    (tmp_path / "tsconfig.json").write_text("{}", encoding="utf-8")
+    node = build_profile(tmp_path).node[0]
+    names = [s.name for s in node_steps(node, deep=False)]
+    assert "prisma-generate:." not in names and "tsc:." in names  # no Prisma-8 `generate`
+    [finding] = static_node_findings(node)
+    assert (finding.rule, finding.confidence, finding.path) == (
+        "prisma-version-mismatch", "probable", "package.json")
+    assert "contract emit" in finding.evidence
+    node.prisma_versions["prisma"] = "^7.2.0"
+    assert static_node_findings(node) == []
+    assert "prisma-generate:." in [s.name for s in node_steps(node, deep=False)]

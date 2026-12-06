@@ -20,7 +20,12 @@ from nexus.execution.sandbox import DockerSandbox, SandboxError, SandboxLimits
 from nexus.intelligence.coverage import capped_health, coverage_of, coverage_report
 from nexus.intelligence.findings import SEVERITIES, Finding, health_score
 from nexus.intelligence.profile import NodeProject, PythonProject, build_profile
-from nexus.intelligence.scanners import ScanStep, node_steps, python_steps
+from nexus.intelligence.scanners import (
+    ScanStep,
+    node_steps,
+    python_steps,
+    static_node_findings,
+)
 from nexus.intelligence.secrets_scan import scan_secrets
 from nexus.workspace.clones import CloneError, ensure_clone
 
@@ -83,6 +88,8 @@ def analyze_tree(settings: Settings, root: Path, deep: bool,
     """Profile + secret scan + sandboxed scanners for a working tree. Raises SandboxError."""
     profile = build_profile(root)
     findings = list(scan_secrets(root))
+    for node in profile.node:
+        findings += static_node_findings(node)
     step_log: list[dict[str, object]] = []
     steps = plan_steps(profile.python, profile.node, deep)
     if steps:

@@ -73,6 +73,10 @@ def path_context(rel: str) -> str:
     return "source"
 
 
+def _an(word: str) -> str:
+    return f"{'an' if word[:1] in 'aeiou' else 'a'} {word}"
+
+
 def classify(rule: str, value: str, rel: str, following: list[str]) -> tuple[str, str]:
     """(confidence, evidence) for one match. Only a match in application source with real
     material is "confirmed"; fixtures, docs and local development values are downgraded and
@@ -82,18 +86,18 @@ def classify(rule: str, value: str, rel: str, following: list[str]) -> tuple[str
         if not any(_KEY_BODY.match(line) for line in following[:3]):
             return "smell", f"key header only, no key material follows ({context} file)"
         if context != "source":
-            return "probable", f"key material in a {context} file"
+            return "probable", f"key material in {_an(context)} file"
         return "confirmed", "key header followed by key material"
     if rule == "postgres-url-with-password":
         m = _DB_URL.search(value)
         host = (m["host"].lower() if m else "")
         if host in _LOCAL_HOSTS:
-            return "smell", f"local development database ({host}) in a {context} file"
+            return "smell", f"local development database ({host}) in {_an(context)} file"
         if context != "source":
-            return "probable", f"database URL with a password in a {context} file"
+            return "probable", f"database URL with a password in {_an(context)} file"
         return "confirmed", "database URL with a password for a non-local host"
     if context != "source":
-        return "probable", f"token-shaped value in a {context} file"
+        return "probable", f"token-shaped value in {_an(context)} file"
     return "confirmed", "token-shaped value in application source"
 
 

@@ -38,6 +38,8 @@ class NodeProject:
     prisma_schema: str | None = None  # schema path relative to the project, if Prisma is used
     # member of the root's pnpm/yarn/npm workspace: installed by the root, never on its own
     workspace_member: bool = False
+    # declared version specs, e.g. {"prisma": "8.0.0-rc.13", "@prisma/client": "^7.10.0"}
+    prisma_versions: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -159,6 +161,8 @@ def build_profile(root: Path) -> TechProfile:
             test_runner=runner,
             prisma_schema=prisma_schema,
             workspace_member=member,
+            prisma_versions={k: str(deps[k]) for k in ("prisma", "@prisma/client")
+                             if k in deps},
         ))
 
     py_dirs: dict[str, PythonProject] = {}

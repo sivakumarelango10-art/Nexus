@@ -216,6 +216,34 @@ def _run_script(project: NodeProject, script: str) -> str:
     return f"npm run {shlex.quote(script)}"
 
 
+_MAJOR = re.compile(r"(\d+)")
+
+
+def _major(spec: str) -> int | None:
+    m = _MAJOR.search(spec)
+    return int(m.group(1)) if m else None
+
+
+def prisma_cli_major(project: NodeProject) -> int | None:
+    return _major(project.prisma_versions.get("prisma", ""))
+
+
+def static_node_findings(project: NodeProject) -> list[Finding]:
+    """Manifest checks that need no execution."""
+    cli = prisma_cli_major(project)
+    client = _major(project.prisma_versions.get("@prisma/client", ""))
+    if cli is not None and client is not None and cli != client:
+        return [Finding(
+            "manifest", "prisma-version-mismatch", "high", "probable", "dependency",
+            f"Prisma CLI major {cli} does not match @prisma/client major {client}",
+            f"{project.path}/package.json" if project.path else "package.json", None,
+            evidence=_msg(f"prisma {project.prisma_versions['prisma']}, @prisma/client "
+                          f"{project.prisma_versions['@prisma/client']}"
+                          + ("; Prisma 8 has no `prisma generate` (it is `prisma contract "
+                             "emit`), so the client is never generated" if cli >= 8 else "")))]
+    return []
+
+
 def _in(d: str) -> str:
     """Enter a project directory with its own, the workspace root's and corepack's binaries on
     PATH, so hoisted workspace tools and `pnpm`/`yarn` inside package scripts resolve."""
@@ -234,7 +262,8 @@ def node_steps(project: NodeProject, deep: bool) -> list[ScanStep]:
                               f"cd {d} && {_pm_install(project)}", network=True, required=True,
                               parser=_deps_parser("node"), timeout_s=1200, group=group,
                               analysis=False))
-    if project.prisma_schema:
+    if project.prisma_schema and (prisma_cli_major(project) or 0) < 8:
+        # Prisma 8 replaced `generate` with `contract emit`; see static_node_findings.
         # Installs run with --ignore-scripts, so Prisma's postinstall never generates the client;
         # without it every query is typed `any` and tsc/tests report false failures.
         steps.append(ScanStep(f"prisma-generate:{label}", NODE_IMAGE,
