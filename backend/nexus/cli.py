@@ -530,6 +530,76 @@ def _autonomy_cmd(settings: Settings, db: Database, args: argparse.Namespace) ->
     return 1
 
 
+def _memory_cmd(settings: Settings, db: Database, args: argparse.Namespace) -> int:
+    from nexus.memory import service as mem
+    from nexus.memory.embeddings import embedder_for
+
+    emb = embedder_for(settings)
+    repo = _full(settings, args.repo) if args.repo else None
+    try:
+        if args.action == "search":
+            if not args.target:
+                print("error: give a query", file=sys.stderr)
+                return 2
+            for r in mem.recall(db, args.target, repository=repo, embedder=emb,
+                                kinds=[args.kind] if args.kind else None, limit=args.limit):
+                print(f"#{r.id:<5} {r.score:.3f} {r.reasons['method']:<8} {r.line()[:180]}")
+            return 0
+        if args.action == "show":
+            row = mem.get_entry(db, int(args.target or 0))
+            if row is None:
+                print("no such memory", file=sys.stderr)
+                return 2
+            print(json.dumps(row, indent=2))
+            return 0
+        if args.action == "add":
+            if not args.text or not args.kind:
+                print("error: give --kind and --text", file=sys.stderr)
+                return 2
+            entry_id, created = mem.remember(
+                db, kind=args.kind, title=args.title or args.text[:80], content=args.text,
+                source="user:cli", repository=repo, approved=True, embedder=emb, actor="cli")
+            print(f"memory #{entry_id} {'stored' if created else 'already known'}")
+            return 0
+        if args.action == "correct":
+            new_id = mem.correct(db, int(args.target or 0), args.text, reason=args.reason,
+                                 actor="cli", embedder=emb)
+            print(f"memory #{args.target} corrected by #{new_id}")
+            return 0
+        if args.action == "forget":
+            if args.target:
+                print("forgotten" if mem.forget(db, int(args.target), reason=args.reason,
+                                                actor="cli") else "no such memory")
+            elif repo:
+                print(f"{mem.forget_repository(db, repo, reason=args.reason, actor='cli')} "
+                      f"entries forgotten for {repo}")
+            else:
+                print("error: give a memory id or --repo", file=sys.stderr)
+                return 2
+            return 0
+        if args.action == "stats":
+            print(json.dumps(mem.stats(db), indent=2))
+            return 0
+        if args.action == "reindex":
+            if emb is None:
+                print("embeddings are off (NEXUS_MEMORY_EMBEDDINGS=off)", file=sys.stderr)
+                return 2
+            print(f"{mem.reindex(db, emb)} entries embedded with {emb.model}")
+            return 0
+        for row in mem.list_entries(db, repository=repo, kind=args.kind,  # list
+                                    include_superseded=args.all, limit=args.limit):
+            flag = f" (replaced by #{row['superseded_by']})" if row["superseded_by"] else ""
+            print(f"#{row['id']:<5} {row['kind']:<12} {(row['repository'] or 'global'):<40} "
+                  f"{row['title'][:60]}{flag}")
+        return 0
+    except KeyError:
+        print("no such memory", file=sys.stderr)
+        return 2
+    except mem.MemoryError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
 async def _agents_cmd(settings: Settings, db: Database, args: argparse.Namespace) -> int:
     from nexus.agents import workflows
     from nexus.agents.roles import AGENTS, ROLE_TITLES
@@ -612,7 +682,20 @@ def _audit_verify(db: Database) -> int:
     return 3
 
 
+def safe_output(*streams: object) -> None:
+    """Never crash on a character the console cannot show (e.g. `❯` in tool output on a
+    cp1252 Windows pipe): piped output becomes UTF-8, a console replaces what it cannot show."""
+    for stream in streams or (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        isatty = getattr(stream, "isatty", lambda: False)
+        reconfigure(errors="replace") if isatty() else reconfigure(encoding="utf-8",
+                                                                     errors="replace")
+
+
 def main(argv: list[str] | None = None) -> int:
+    safe_output()
     parser = argparse.ArgumentParser(prog="nexus", description="NEXUS AI control CLI")
     parser.add_argument("--version", action="version", version=__version__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -718,6 +801,19 @@ def main(argv: list[str] | None = None) -> int:
     ag.add_argument("--run", action="store_true", help="review/repair: run the agents now")
     ag.add_argument("--concurrency", type=int, default=None)
     ag.add_argument("--reason", default="", help="cancel: why (audited)")
+    me = sub.add_parser("memory", help="long-term memory: list | search | show | add | "
+                                       "correct | forget | stats | reindex")
+    me.add_argument("action", choices=["list", "search", "show", "add", "correct", "forget",
+                                       "stats", "reindex"], nargs="?", default="list")
+    me.add_argument("target", nargs="?", default=None, help="query (search) or memory id")
+    me.add_argument("--repo", default=None, help="limit to one repository")
+    me.add_argument("--kind", default=None, help="architecture | bug | fix | failed_fix | "
+                                                  "decision | instruction | execution | policy")
+    me.add_argument("--title", default=None)
+    me.add_argument("--text", default="", help="add/correct: the text")
+    me.add_argument("--reason", default="", help="correct/forget: why (audited)")
+    me.add_argument("--limit", type=int, default=20)
+    me.add_argument("--all", action="store_true", help="list: include replaced entries")
     srv = sub.add_parser("serve", help="run the local API")
     srv.add_argument("--port", type=int, default=None)
     args = parser.parse_args(argv)
@@ -783,6 +879,8 @@ def main(argv: list[str] | None = None) -> int:
             return _autonomy_cmd(settings, db, args)
         if args.command == "agents":
             return asyncio.run(_agents_cmd(settings, db, args))
+        if args.command == "memory":
+            return _memory_cmd(settings, db, args)
         if args.command in ("ideas", "create"):
             return asyncio.run(_creator(settings, db, args))
         if args.command in ("repair", "merge-pending", "fixture"):

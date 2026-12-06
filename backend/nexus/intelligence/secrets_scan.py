@@ -49,6 +49,11 @@ def _is_placeholder(rule: str, value: str) -> bool:
     return False
 
 
+def is_placeholder(rule: str, value: str) -> bool:
+    """True when a match is a documentation value (`user:password@localhost`, `${VAR}`)."""
+    return _is_placeholder(rule, value)
+
+
 _TEST_PATH = re.compile(r"(^|/)(tests?|__tests__|e2e|spec|fixtures?)/"
                         r"|(^|/)(test_[^/]*|conftest)\.py$|\.(test|spec)\.[cm]?[jt]sx?$")
 _DOC_PATH = re.compile(r"(^|/)docs?/|\.(md|mdx|rst|txt|adoc)$", re.IGNORECASE)

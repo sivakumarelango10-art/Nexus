@@ -186,6 +186,18 @@ class GoalIn(BaseModel):
     reason: str = ""
 
 
+class MemoryIn(BaseModel):
+    kind: str
+    content: str
+    title: str | None = None
+    repository: str | None = None
+
+
+class CorrectionIn(BaseModel):
+    content: str
+    reason: str = ""
+
+
 AGENT_STATES = {"discover": "discovering", "scan": "scanning", "repair": "repairing",
                 "merge_pending": "reviewing", "create_project": "creating",
                 "approval": "repairing", "agents": "coordinating"}
@@ -693,6 +705,86 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         if result not in ("requested",):
             raise HTTPException(409, f"goal is already {result}")
         return {"goal_id": goal_id, "result": result}
+
+    @app.get("/api/memory")
+    def memory(q: str = Query(default="", max_length=500),
+               repository: str | None = Query(default=None, max_length=255),
+               kind: str | None = Query(default=None, max_length=24),
+               limit: int = Query(default=30, ge=1, le=200)) -> dict[str, Any]:
+        from nexus.memory import service as mem
+        from nexus.memory.embeddings import embedder_for
+
+        if kind is not None and kind not in mem.KINDS:
+            raise HTTPException(400, "unknown memory kind")
+        if q.strip():
+            found = mem.recall(database, q, repository=repository, embedder=embedder_for(settings),
+                               kinds=[kind] if kind else None, limit=min(limit, 50),
+                               touch=False)
+            return {"mode": "search", "entries": [r.to_dict() for r in found]}
+        return {"mode": "list", "entries": mem.list_entries(database, repository=repository,
+                                                            kind=kind, limit=limit)}
+
+    @app.get("/api/memory/stats")
+    def memory_stats() -> dict[str, Any]:
+        from nexus.memory import service as mem
+
+        return {**mem.stats(database), "kinds": mem.KINDS}
+
+    @app.post("/api/memory")
+    def add_memory(body: MemoryIn,
+                   x_nexus_token: str | None = Header(default=None)) -> dict[str, Any]:
+        from nexus.memory import service as mem
+        from nexus.memory.embeddings import embedder_for
+
+        require_token(x_nexus_token)
+        if body.kind not in mem.KINDS or body.kind == "execution":
+            raise HTTPException(400, "kind must be one of the memory kinds (not execution)")
+        repo = None
+        if body.repository:
+            with database.session() as s:
+                found = s.scalars(select(Repository).where(
+                    Repository.full_name == body.repository)).first()
+                if found is None:
+                    raise HTTPException(404, "repository is not in the inventory")
+                repo = found.full_name
+        try:
+            entry_id, created = mem.remember(
+                database, kind=body.kind, title=body.title or body.content[:80],
+                content=body.content, source="user:dashboard", repository=repo, approved=True,
+                embedder=embedder_for(settings), actor="dashboard")
+        except mem.MemoryError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return {"id": entry_id, "created": created}
+
+    @app.post("/api/memory/{entry_id}/correct")
+    def correct_memory(entry_id: int, body: CorrectionIn,
+                       x_nexus_token: str | None = Header(default=None)) -> dict[str, Any]:
+        from nexus.memory import service as mem
+        from nexus.memory.embeddings import embedder_for
+
+        require_token(x_nexus_token)
+        try:
+            new_id = mem.correct(database, entry_id, body.content, reason=body.reason,
+                                 actor="dashboard", embedder=embedder_for(settings))
+        except KeyError as exc:
+            raise HTTPException(404, "no such memory") from exc
+        except mem.MemoryError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return {"id": entry_id, "corrected_by": new_id}
+
+    @app.post("/api/memory/{entry_id}/forget")
+    def forget_memory(entry_id: int, body: ReasonIn,
+                      x_nexus_token: str | None = Header(default=None)) -> dict[str, Any]:
+        from nexus.memory import service as mem
+
+        require_token(x_nexus_token)
+        try:
+            done = mem.forget(database, entry_id, reason=body.reason, actor="dashboard")
+        except mem.MemoryError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if not done:
+            raise HTTPException(404, "no such memory")
+        return {"id": entry_id, "forgotten": True}
 
     @app.get("/api/autonomy/history")
     def autonomy_history(limit: int = Query(default=50, ge=1, le=500)) -> list[dict[str, Any]]:

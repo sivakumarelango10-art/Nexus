@@ -34,6 +34,9 @@ def _no_real_alerts(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, str]]:
     def refuse_smtp(*_a: Any, **_k: Any) -> Any:
         raise OSError("real SMTP is disabled in tests")
 
+    # tests never call a real Ollama for embeddings; memory tests inject a fake embedder
+    monkeypatch.setattr("nexus.memory.embeddings.OllamaEmbedder.embed",
+                        lambda self, texts, *, query: None)
     monkeypatch.setattr("nexus.notify.channels.run", fake_toast)
     monkeypatch.setattr("smtplib.SMTP", refuse_smtp)
     monkeypatch.setattr("smtplib.SMTP_SSL", refuse_smtp)
