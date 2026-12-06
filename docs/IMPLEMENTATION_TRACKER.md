@@ -37,7 +37,8 @@ the "Next step" line whenever work lands. Status: ✅ done and verified · 🟡 
 | 7 | Project creation | ✅ (fake GitHub) | `creator/`; weekly cap 1 |
 | 8 | Daily planner | 🟡 | `plan_daily_cycle` (scan budget, repair, merge, create); no priority learning |
 | 9 | 3D command centre | ✅ | UI gates in `e2e/gates.spec.ts` |
-| 10 | Long-term memory | ⬜ | Ollama `nomic-embed-text` available; nothing built |
+| 10 | Long-term memory: architectures, verified bugs, fixes, failed fixes, decisions, instructions, execution history, policies; ranked recall with provenance, dedupe, correction, deletion, secret exclusion | ✅ | `backend/nexus/memory/`, `docs/MEMORY.md`, `tests/unit/test_memory.py` (19 tests) + agents end-to-end (a failed fix reaches the next developer's prompt); CLI `nexus memory`, API `/api/memory*`, dashboard **Memory** (e2e round trip + refusals) |
+| 10 | Memory against the live database + real Ollama | ✅ | 2026-12-06: backup `nexus-20261206-194456.db` verified **before** the table was added; reviews of fixture, qraftly, theervu-ai, storeside (goals 4–7, 32/32 tasks) stored 28 entries, all embedded with `nomic-embed-text` (768-d). Semantic search ranked the real findings first (0.849 qraftly `.env.example` URL, 0.862 theervu-ai Prisma mismatch). 12 smell-level lint entries were recorded as bugs by mistake; filter fixed to `confirmed`/`probable` and the 12 forgotten (audited) |
 | 11 | Notifications | 🟡 | dashboard + desktop live; 🔒 email/Telegram need owner credentials and one real send |
 | 12 | Security hardening | ✅ | `SECURITY_MODEL.md`; CSRF/DNS-rebinding closed (`150f1cd`) |
 | 13 | Reliability: log rotation | ✅ | `nexus.jsonl` RotatingFileHandler; `rotate_logs` (10 MB × 5) for redirected logs at each cycle start |
@@ -86,5 +87,5 @@ Scanner bugs found and fixed by this rescan:
 
 1. After 2026-12-07 02:00, confirm the first scheduled cycle in Notifications → Nightly cycle runs
    (Stage 18). The daily cycle will gradually rescan the other 33 repositories with the fixed scanner.
-2. Long-term memory (Stage 10), then fleet reconciliation and the approval-pipeline failure scenarios.
+2. Fleet reconciliation and evidence-backed proposals for qraftly, theervu-ai, storeside; then the approval-pipeline failure scenarios.
 3. Split OPERATIONS.md into the remaining handover documents (Stage 17).

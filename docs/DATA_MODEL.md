@@ -68,6 +68,14 @@ New tables are created on start-up and the new column is added by the additive u
 
 See `docs/MULTI_AGENT.md`.
 
+## 1c. Long-term memory (implemented)
+
+| Table | Purpose |
+|---|---|
+| `memory_entries` | kind, repository (null = global), title, content (secret-free), unique `content_hash`, `key` for single-valued facts, provenance (`source`, `source_ref`, `sources`), tags, `approved`, `seen_count`, `use_count`, float32 `embedding` + `embedding_model`, `superseded_by` + `correction_reason`, created/updated/last-used times |
+
+See `docs/MEMORY.md`.
+
 ## 2. Planned (by phase)
 
 | Phase | Tables |

@@ -35,6 +35,7 @@ signed in (`gh auth login`), and optionally Ollama with `qwen3:4b` for local AI.
 | Actions waiting for you | `uv run nexus approvals`, `… approve ID --reason …`, `… reject ID --reason …` |
 | Kill switch | `uv run nexus autonomy kill --reason …` |
 | Agents: roles, goals | `uv run nexus agents roles`, `uv run nexus agents status`, `uv run nexus agents show ID` |
+| Memory | `uv run nexus memory stats`, `… search QUERY [--repo R]`, `… list [--repo R] [--kind K]`, `… add --kind instruction --text …`, `… correct ID --text … --reason …`, `… forget ID --reason …`, `… reindex` |
 | Agents: start / run / cancel | `uv run nexus agents review REPO [--rescan] [--run]`, `… repair REPO [--finding ID] [--run]`, `… run`, `… cancel ID --reason …` |
 | Back up the database now | `uv run nexus backup [--keep N]` |
 

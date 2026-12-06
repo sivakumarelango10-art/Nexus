@@ -2,6 +2,26 @@
 
 All notable changes to NEXUS AI. Dates are commit dates (UTC).
 
+## Unreleased: long-term memory (2026-12-07)
+
+### Added
+- Long-term memory (`backend/nexus/memory/`, `docs/MEMORY.md`): repository architectures,
+  verified bugs, successful and failed fixes, technology decisions, user-approved instructions,
+  agent execution history and repository policies, in `memory_entries` (additive).
+- Local embeddings through Ollama `nomic-embed-text` (no paid service); lexical fallback and
+  `reindex` when Ollama is down.
+- Ranked recall with explained scores (similarity, recency, scope, kind), provenance and
+  timestamps, exact and near-duplicate folding, single-valued facts that supersede, audited
+  corrections and deletions, secret refusal, per-repository scoping.
+- Agents use it: research briefs recall it, the developer is told which earlier fixes for the
+  same finding failed, documentation records what each goal established.
+- CLI `nexus memory …`, API `/api/memory*`, dashboard page **Memory**.
+
+### Fixed
+- `nexus findings` crashed on Windows when piped and a finding contained a character outside
+  cp1252 (`❯` from vitest); CLI output now never fails on encoding.
+- Colour escape codes from tool output were stored in finding messages; they are stripped.
+
 ## Unreleased: multi-agent orchestration (2026-12-07)
 
 ### Added
