@@ -54,7 +54,7 @@ the "Next step" line whenever work lands. Status: ✅ done and verified · 🟡 
 | 16 | Approved action executed against real GitHub | ✅ | 2026-12-06: fixture at repository mode 3, `nexus fixture e2e` stopped at approval #1 (no PR); approved from the Autonomy page → PR #2 opened, merge approval #2 requested on its own, pinned to head `2ce1539`; approved → merged `d2bea17`, branch deleted, rescan clean, audit chain OK; fixture policy reset to its default afterwards |
 | 17 | Docs: README, ARCHITECTURE, OPERATIONS, SECURITY_MODEL, DECISION_LOG, AI_PROVIDER_STRATEGY, REPOSITORY_SCANNING, CHANGELOG | ✅ | `docs/`, `CHANGELOG.md` |
 | 17 | Docs: INSTALLATION, CONFIGURATION, RECOVERY, BACKUP_RESTORE, TROUBLESHOOTING | 🟡 | content exists in OPERATIONS.md §1–2, §3a–3c, §6 (restore drill added); not yet split into separate files |
-| 17 | Docs: AUTONOMOUS_REPAIR, USER_GUIDE | ⬜ | repair flow is described in ARCHITECTURE/SECURITY_MODEL only |
+| 17 | Docs: AUTONOMOUS_REPAIR, USER_GUIDE | ✅ | `docs/AUTONOMOUS_REPAIR.md`, `docs/USER_GUIDE.md` (written from the code and dashboard pages) |
 | 18 | Unattended proof: first 02:00 run, reboot | 🔒 | wait for 2026-12-07 02:00; do not claim before it happens |
 
 ## Rescan (Stage 1)

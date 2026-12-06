@@ -71,6 +71,9 @@ npm run e2e:perf                                                     # frame-tim
 
 | Doc | Purpose |
 |---|---|
+| [USER_GUIDE](docs/USER_GUIDE.md) | Day-to-day use: dashboard pages, approvals, teaching NEXUS, stopping it |
+| [AUTONOMOUS_REPAIR](docs/AUTONOMOUS_REPAIR.md) | From finding to verified fix, PR and gated merge; risk tiers; guarantees |
+| [FLEET_FINDINGS](docs/FLEET_FINDINGS.md) | Evidence and repair proposals for the open findings in the owner's repositories |
 | [OPERATIONS](docs/OPERATIONS.md) | Setup, keys, scheduler, dashboard, backups and restore, troubleshooting |
 | [AUTONOMY](docs/AUTONOMY.md) | Autonomy modes 1–5, repository policies, approvals, kill switch |
 | [MULTI_AGENT](docs/MULTI_AGENT.md) | The ten agents, goals, typed messages, locks, retries, recovery |
