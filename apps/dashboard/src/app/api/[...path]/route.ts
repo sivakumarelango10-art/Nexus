@@ -3,7 +3,7 @@ import { backendUrl } from "@/lib/server-config";
 
 export const dynamic = "force-dynamic";
 
-const ALLOWED = /^(health|state|events|repositories(\/[\w.-]+\/[\w.-]+(\/(scans|findings))?)?|inventory\/summary|discovery\/runs|jobs|repairs|ideas|policy|ai\/status|audit\/verify|notifications(\/summary)?|cycles(\/recovery)?|autonomy(\/history|\/repositories\/[\w.-]+\/[\w.-]+)?|approvals)$/;
+const ALLOWED = /^(health|state|events|repositories(\/[\w.-]+\/[\w.-]+(\/(scans|findings))?)?|inventory\/summary|discovery\/runs|jobs|repairs|ideas|policy|ai\/status|audit\/verify|notifications(\/summary)?|cycles(\/recovery)?|autonomy(\/history|\/repositories\/[\w.-]+\/[\w.-]+)?|approvals|agents(\/goals\/\d{1,9})?)$/;
 
 /** Same-origin, read-only proxy to the local NEXUS API (streams SSE). Writes go through
  *  /control/* only. */

@@ -16,10 +16,11 @@ export const STATIONS: Record<Station, { position: [number, number, number]; col
 export const STATE_STATION: Record<AgentState, Station> = {
   idle: "core", working: "core", discovering: "scanner", scanning: "scanner",
   repairing: "forge", reviewing: "review", creating: "lab", stopped: "vault",
+  coordinating: "core",
 };
 
 export const ROUTE_STATION: Record<string, Station> = {
-  "/": "core", "/repositories": "scanner", "/tasks": "forge", "/autonomy": "review", "/projects": "lab",
+  "/": "core", "/agents": "core", "/repositories": "scanner", "/tasks": "forge", "/autonomy": "review", "/projects": "lab",
   "/providers": "core", "/security": "vault", "/notifications": "vault",
 };
 

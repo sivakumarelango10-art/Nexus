@@ -13,6 +13,7 @@ const NAV = [
   { href: "/", label: "Overview" },
   { href: "/repositories", label: "Repositories" },
   { href: "/tasks", label: "Autonomous tasks" },
+  { href: "/agents", label: "Agents" },
   { href: "/autonomy", label: "Autonomy & approvals" },
   { href: "/projects", label: "Project creator" },
   { href: "/providers", label: "AI providers" },
@@ -34,6 +35,7 @@ export function Shell({ children, avatarUrl }: { children: ReactNode; avatarUrl:
   const alerts = live.state?.notifications;
   const unread = alerts?.unread ?? 0;
   const pending = live.state?.autonomy?.pending_approvals ?? 0;
+  const working = live.state?.agents?.running_tasks ?? 0;
 
   async function toggleStop() {
     setBusy(true);
@@ -64,6 +66,10 @@ export function Shell({ children, avatarUrl }: { children: ReactNode; avatarUrl:
                     <span className="nav-badge num" data-severity={pending ? "WARNING" : undefined}
                       data-empty={pending === 0 || undefined}
                       aria-label={`${pending} waiting for approval`}>{badgeText(pending)}</span>
+                  ) : null}
+                  {item.href === "/agents" ? (
+                    <span className="nav-badge num" data-empty={working === 0 || undefined}
+                      aria-label={`${working} agent task(s) running`}>{badgeText(working)}</span>
                   ) : null}
                   {item.href === "/notifications" ? (
                     <span className="nav-badge num" data-severity={unread ? alerts?.highest

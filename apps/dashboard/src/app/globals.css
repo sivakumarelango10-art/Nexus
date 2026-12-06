@@ -331,3 +331,28 @@ code { font-family: "Cascadia Code", "JetBrains Mono", ui-monospace, monospace; 
     scroll-behavior: auto !important;
   }
 }
+
+/* ------------------------------------------------------------------ agents */
+.agent-grid { list-style: none; margin: 0; padding: 0; display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; }
+.agent-card { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px;
+  background: var(--bg-2); display: grid; gap: 6px; min-width: 0; }
+.agent-card[data-agent-busy="working"] { border-color: var(--accent); }
+.agent-card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.agent-desc { font-size: 12px; margin: 0; line-height: 1.4; }
+.task-chain { list-style: none; margin: 0 0 12px; padding: 0; display: grid; gap: 6px; }
+.task-chain li { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 2px 10px;
+  align-items: center; font-size: 13px; }
+.task-chain li > .pill, .row.goal-row > .pill { justify-self: start; }
+.row.goal-row { grid-template-columns: 92px minmax(0, 1fr); height: auto; min-height: 44px;
+  padding: 6px 0; gap: 0 10px; }
+.row.goal-row .row-sub { grid-column: 2; }
+.form-grid label.check { display: flex; align-items: center; gap: 8px; align-self: end;
+  color: var(--text); }
+.task-chain li .row-sub { grid-column: 2; overflow-wrap: anywhere; }
+h3.sub { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted);
+  margin: 12px 0 6px; }
+.span-all { grid-column: 1 / -1; font-size: 12px; margin: 0; }
+.btn.danger { border-color: rgba(248, 113, 113, 0.5); color: #fecaca; }
+.pill-working, .pill-planned, .pill-ready, .pill-waiting { color: var(--accent);
+  border-color: rgba(94, 234, 212, 0.4); }

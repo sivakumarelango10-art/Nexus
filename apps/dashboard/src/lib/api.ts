@@ -46,6 +46,24 @@ export async function triageFinding(id: number, status: TriageStatus, reason: st
   return response.json();
 }
 
+export type AgentAction =
+  | { action: "start"; kind: "repo_review" | "repair"; repository: string; reason: string;
+      rescan?: boolean }
+  | { action: "cancel"; id: number; reason: string };
+
+/** Starting and cancelling agent goals goes through the dashboard server (token stays
+ *  server-side), like the autonomy controls. */
+export async function agentAction<T = unknown>(body: AgentAction): Promise<T> {
+  const response = await fetch("/control/agents", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  const data = (await response.json().catch(() => ({}))) as { detail?: string; error?: string };
+  if (!response.ok) {
+    throw new ApiError(response.status, data.detail ?? data.error ?? `${body.action} failed`);
+  }
+  return data as T;
+}
+
 export type AutonomyAction =
   | { action: "global"; reason: string; mode?: number; default_mode?: number;
       operations?: Record<string, string> }

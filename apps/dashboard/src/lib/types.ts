@@ -1,6 +1,6 @@
 export type AgentState =
   | "idle" | "discovering" | "scanning" | "repairing" | "reviewing" | "creating" | "working"
-  | "stopped";
+  | "coordinating" | "stopped";
 
 export interface JobRow {
   id: number;
@@ -47,6 +47,40 @@ export interface NexusState {
   };
   notifications?: NotificationSummary;
   autonomy?: { mode: number; mode_name: string; default_mode: number; pending_approvals: number };
+  agents?: AgentsOverview;
+}
+
+export interface AgentRoleRow {
+  role: string; title: string; description: string; state: "working" | "idle";
+  running: number; completed: number;
+  task: { id: number; step: string; goal_id: number; target: string | null;
+          since: string | null } | null;
+}
+
+export interface AgentGoalRow {
+  id: number; kind: string; target: string | null; status: string; requested_by: string;
+  ai_calls_used: number; ai_calls_budget: number; summary: Record<string, unknown>;
+  error: string | null; created_at: string | null; finished_at: string | null;
+  cancel_requested: boolean;
+}
+
+export interface AgentsOverview {
+  roles: AgentRoleRow[]; active_goals: number; running_tasks: number; goals: AgentGoalRow[];
+}
+
+export interface AgentTaskRow {
+  id: number; role: string; step: string; status: string; attempts: number;
+  depends_on: number[]; error: string | null; output: Record<string, unknown>;
+  started_at: string | null; finished_at: string | null;
+}
+
+export interface AgentMessageRow {
+  id: number; type: string; from: string; to: string; task_id: number | null;
+  payload: Record<string, unknown>; created_at: string | null;
+}
+
+export interface AgentGoalDetail extends AgentGoalRow {
+  tasks: AgentTaskRow[]; messages: AgentMessageRow[];
 }
 
 export type Permission = "allow" | "approval" | "deny";

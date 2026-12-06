@@ -9,9 +9,10 @@ import type { AgentState } from "@/lib/types";
 const STATE_COLOR: Record<AgentState, string> = {
   idle: "#5eead4", working: "#5eead4", discovering: "#38bdf8", scanning: "#38bdf8",
   repairing: "#f59e0b", reviewing: "#a78bfa", creating: "#f472b6", stopped: "#ef4444",
+  coordinating: "#5eead4",
 };
 const BUSY = new Set<AgentState>(["discovering", "scanning", "repairing", "reviewing",
-  "creating", "working"]);
+  "creating", "working", "coordinating"]);
 
 /** Moves the avatar to the station where the real work is happening. */
 function useLocomotion(target: THREE.Vector3, reduced: boolean) {

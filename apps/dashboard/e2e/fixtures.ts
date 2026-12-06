@@ -1,7 +1,7 @@
 import { test as base, expect, type Page } from "@playwright/test";
 
 export const API = "http://127.0.0.1:8799";
-export const ROUTES = ["/", "/repositories", "/tasks", "/autonomy", "/projects", "/providers",
+export const ROUTES = ["/", "/repositories", "/tasks", "/agents", "/autonomy", "/projects", "/providers",
   "/security", "/notifications"];
 
 /** Gate 1: every console error / uncaught exception fails the test (unless explicitly allowed). */

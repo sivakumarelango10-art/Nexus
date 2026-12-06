@@ -336,3 +336,59 @@ test("autonomy: kill switch needs confirmation, stops the agent and lowers the l
   expect((await request.post("/control/autonomy",
     { data: { action: "global", mode: 5, reason: "restore after test" } })).status()).toBe(200);
 });
+
+test("agents: live roles, a finished goal's tasks and messages, start and cancel", async ({
+  page, consoleErrors }) => {
+  void consoleErrors;
+  await page.goto("/agents");
+  await ready(page);
+  await expect(page.locator("[data-agent-role]")).toHaveCount(10);
+  await expect(page.locator("[data-agent-role='analyst']")).toHaveAttribute("data-agent-busy",
+    "working");
+  await expect(page.locator(".nav-link[href='/agents'] .nav-badge")).toHaveText("1");
+  await page.locator("[data-goal-row='1'] button").click();
+  await expect(page.locator("[data-goal-id='1'] .task-chain li")).toHaveCount(8);
+  await expect(page.locator("[data-goal-id='1'] .task-chain li[data-task-status='succeeded']"))
+    .toHaveCount(8);
+  await expect(page.locator("[data-goal-id='1']")).toContainText("ReviewVerdict");
+
+  await page.getByLabel("Repository", { exact: true }).selectOption(`nexus-e2e/atlas-web`);
+  const start = page.getByRole("button", { name: "Start goal" });
+  await expect(start).toBeDisabled(); // a reason is required
+  await page.getByLabel("Reason for the goal").fill("weekly review");
+  await start.click();
+  await expect(page.locator("[data-agents-message]")).toHaveText("Goal #3 started.");
+  await expect(start).toBeDisabled(); // the reason is cleared after a start
+  await page.getByLabel("Reason for the goal").fill("weekly review again");
+  await start.click();
+  await expect(page.locator("[data-agents-message]")).toHaveText(
+    "Goal #3 is already doing this.");
+  await page.locator("[data-goal-row='3'] button").click();
+  await expect(page.locator("[data-goal-id='3']")).toHaveAttribute("data-goal-status", "planned");
+  await page.getByLabel("Reason to cancel").fill("not this week");
+  await page.getByRole("button", { name: "Cancel goal" }).click();
+  await expect(page.locator("[data-agents-message]")).toHaveText(
+    "Cancellation of goal #3 requested.");
+  await expect(page.getByRole("button", { name: "Cancelling…" })).toBeDisabled();
+});
+
+test("agent actions are refused from another origin and validated", async ({ request }) => {
+  const cross = await request.post("/control/agents", {
+    headers: { Origin: "http://evil.example" },
+    data: { action: "start", kind: "repair", repository: "nexus-e2e/atlas-web",
+      reason: "from evil" } });
+  expect(cross.status()).toBe(403);
+  for (const data of [{ action: "start", kind: "rewrite", repository: "a/b", reason: "kind" },
+    { action: "start", kind: "repair", repository: "../../etc", reason: "path" },
+    { action: "cancel", id: "1; drop", reason: "id" },
+    { action: "teleport", reason: "unknown action" }]) {
+    expect((await request.post("/control/agents", { data })).status(), JSON.stringify(data))
+      .toBe(400);
+  }
+  const noReason = await request.post("/control/agents", { data: {
+    action: "start", kind: "repair", repository: "nexus-e2e/atlas-web", reason: "" } });
+  expect(noReason.status()).toBe(400);
+  const direct = await request.post(`${API}/api/agents/goals`, { data: {
+    kind: "repair", repository: "nexus-e2e/atlas-web", reason: "no token" } });
+  expect(direct.status()).toBe(401);
+});
