@@ -715,3 +715,41 @@ def test_notification_api_fails_closed_without_configured_token(tmp_path: Path) 
     with TestClient(create_app(settings, db, health_interval_s=0)) as http:
         assert http.post("/api/notifications/ack-all",
                          headers={"X-Nexus-Token": "x"}).status_code == 503
+
+
+# ---------------------------------------------------------------- workflow C: finding -> alert
+def test_critical_findings_alert_once_per_set_and_stay_quiet_once_acknowledged(
+        tmp_path: Path) -> None:
+    from nexus.db.models import ScanFinding
+    from nexus.orchestrator.queue import ClaimedJob
+    from nexus.orchestrator.worker import _alert_critical_findings
+    from tests.unit.test_repair import seed_db
+
+    settings, db = make(tmp_path)
+    sv = Services(settings, db)
+    job = ClaimedJob(1, "scan", "o/app", {}, 1, {})
+    finding_id = seed_db(db, "a" * 40)
+    with db.session() as s:
+        row = s.get(ScanFinding, finding_id)
+        assert row is not None
+        scan_id = row.scan_id
+    _alert_critical_findings(sv, job, scan_id)
+    assert _categories(db) == []  # high, not critical: the dashboard shows it, no alert
+    with db.session() as s:
+        s.get(ScanFinding, finding_id).severity = "critical"  # type: ignore[union-attr]
+    _alert_critical_findings(sv, job, scan_id)
+    _alert_critical_findings(sv, job, scan_id)  # the next scan finds the same set
+    assert _categories(db) == ["security_issue"]
+    with db.session() as s:
+        n = s.scalars(select(Notification)).one()
+        assert n.severity == "CRITICAL" and "test-failure" in n.message and n.repository == "o/app"
+    acknowledge(db, None, "owner")
+    _alert_critical_findings(sv, job, scan_id)
+    assert _categories(db) == ["security_issue"]  # acknowledged: quiet
+    with db.session() as s:
+        extra = ScanFinding(scan_id=scan_id, repository_id=1, tool="bandit", rule="B602",
+                            severity="critical", confidence="confirmed", category="security",
+                            message="shell=True", path="run.py", line=3, fingerprint="f" * 16)
+        s.add(extra)
+    _alert_critical_findings(sv, job, scan_id)  # a new critical finding is a new alert
+    assert _categories(db) == ["security_issue", "security_issue"]
