@@ -105,14 +105,42 @@ class JobQueue:
                     if t}
 
     def cancel(self, job_id: int) -> bool:
-        """Cancel one queued job. A running job is never killed mid-step; stop it with the
-        emergency stop, which halts the worker before its next job."""
+        """Cancel one queued job (see request_cancel for running ones)."""
         with self.db.session() as s:
             job = s.get(Job, job_id)
             if job is None or job.status != "queued":
                 return False
             job.status, job.finished_at = "cancelled", datetime.now(UTC)
             return True
+
+    def request_cancel(self, job_id: int) -> str:
+        """Queued: cancelled now. Running: flagged; the handler stops at its next safe point
+        (between sandbox steps, never mid-step). Returns cancelled | requested | <status>."""
+        with self.db.session() as s:
+            job = s.get(Job, job_id)
+            if job is None:
+                return "missing"
+            if job.status == "queued":
+                job.status, job.finished_at = "cancelled", datetime.now(UTC)
+                return "cancelled"
+            if job.status == "running":
+                job.checkpoint = {**(job.checkpoint or {}), "cancel_requested": True}
+                return "requested"
+            return job.status
+
+    def cancel_requested(self, job_id: int) -> bool:
+        with self.db.session() as s:
+            job = s.get(Job, job_id)
+            return bool(job and job.status == "running"
+                        and (job.checkpoint or {}).get("cancel_requested"))
+
+    def mark_cancelled(self, job_id: int, result: dict[str, Any]) -> None:
+        with self.db.session() as s:
+            job = s.get(Job, job_id)
+            if job is not None:
+                job.status, job.result, job.error = "cancelled", result, None
+                job.finished_at, job.lease_owner, job.lease_expires_at = \
+                    datetime.now(UTC), None, None
 
     def complete(self, job_id: int, result: dict[str, Any]) -> None:
         with self.db.session() as s:

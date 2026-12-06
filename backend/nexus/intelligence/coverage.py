@@ -88,7 +88,7 @@ def coverage_report(steps: list[dict[str, Any]], status: str,
     else:
         confidence = "high"
     actionable = sum(1 for f in findings if getattr(f, "confidence", "") in ACTIONABLE)
-    if status in ("failed", "empty"):
+    if status in ("failed", "empty", "cancelled"):
         result = status
     elif status == "partial":
         result = "partial"

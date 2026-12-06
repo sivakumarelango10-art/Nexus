@@ -209,3 +209,102 @@ def test_legacy_partial_scans_are_reassessed_once_keeping_the_raw_score(tmp_path
         assert scan is not None and repo is not None and repo.health_score is None
         assert scan.summary is not None and scan.summary["raw_health"] == 98
         assert scan.summary["result"] == "partial" and scan.summary["confidence"] == "low"
+
+
+def test_running_scan_stops_between_steps_when_cancelled(tmp_path: Path,
+                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    from nexus.intelligence.scanners import ScanStep
+
+    settings, db = _empty_repo_db(tmp_path, size_kb=512)
+    monkeypatch.setattr(scan_service, "ensure_clone",
+                        lambda *_a, **_k: SimpleNamespace(head_sha="abc", path=tmp_path))
+    steps = [ScanStep("ruff:.", "img", "true", network=False),
+             ScanStep("bandit:.", "img", "true", network=False)]
+    monkeypatch.setattr(scan_service, "plan_steps", lambda *_a, **_k: steps)
+    ran_steps: list[str] = []
+
+    class Session:
+        def step(self, name: str, *_a: object, **_k: object) -> Any:
+            ran_steps.append(name)
+            return SimpleNamespace(ok=True, summary=lambda: {"name": name, "exit_code": 0,
+                                                             "timed_out": False})
+
+    class Box:
+        def available(self) -> bool:
+            return True
+
+        def session(self, *_a: object) -> Any:
+            from contextlib import nullcontext
+            return nullcontext(Session())
+
+    report = scan_service.scan_repository(settings, db, "o/blank", sandbox=Box(),  # type: ignore[arg-type]
+                                          should_cancel=lambda: bool(ran_steps))
+    assert ran_steps == ["ruff:."]  # the first step finished; the second never started
+    assert report.status == "cancelled" and report.result == "cancelled"
+    assert report.health_score is None
+    with db.session() as s:
+        repo = s.get(Repository, 7)
+        assert repo is not None and repo.last_scanned_at is None  # a cancelled scan is no result
+
+
+def test_request_cancel_queued_running_and_finished(tmp_path: Path) -> None:
+    queue, db = _queue(tmp_path)
+    a = queue.enqueue("scan", "o/a")
+    b = queue.enqueue("scan", "o/b")
+    assert a is not None and b is not None
+    assert queue.claim("w") is not None  # a is running
+    assert queue.cancel_requested(a) is False
+    assert queue.request_cancel(a) == "requested" and queue.cancel_requested(a) is True
+    assert queue.request_cancel(b) == "cancelled"
+    queue.mark_cancelled(a, {"status": "cancelled"})
+    assert queue.request_cancel(a) == "cancelled"  # already finished as cancelled
+    assert queue.request_cancel(999) == "missing"
+    with db.session() as s:
+        job = s.get(Job, a)
+        assert job is not None and job.status == "cancelled" and job.lease_owner is None
+
+
+def test_worker_records_a_cancelled_scan_as_cancelled(tmp_path: Path) -> None:
+    from nexus.orchestrator.worker import JobCancelled, run_worker
+    from tests.unit.test_repair import settings_for
+
+    settings = settings_for(tmp_path)
+    db = Database(settings.database_url)
+    db.create_all()
+    queue = JobQueue(db)
+    job_id = queue.enqueue("scan", "o/a")
+
+    async def cancelled(_sv: Any, _job: Any) -> dict[str, Any]:
+        raise JobCancelled({"status": "cancelled", "scan_id": 1})
+
+    stats = asyncio.run(run_worker(settings, db, handlers={"scan": cancelled},
+                                   services=SimpleNamespace(aclose=None)))  # type: ignore[arg-type]
+    assert stats["cancelled"] == 1 and stats["failed"] == 0
+    with db.session() as s:
+        job = s.get(Job, job_id)
+        assert job is not None and job.status == "cancelled"
+        assert job.result == {"status": "cancelled", "scan_id": 1}
+
+
+def test_cancel_endpoint_needs_the_token(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from nexus.api.app import create_app
+    from tests.unit.test_repair import settings_for
+
+    settings = settings_for(tmp_path, NEXUS_API_TOKEN="tok-cancel")
+    db = Database(settings.database_url)
+    db.create_all()
+    job_id = JobQueue(db).enqueue("scan", "o/a")
+    auth = {"X-Nexus-Token": "tok-cancel"}
+    with TestClient(create_app(settings, db, health_interval_s=0)) as http:
+        assert http.post(f"/api/jobs/{job_id}/cancel").status_code == 401
+        done = http.post(f"/api/jobs/{job_id}/cancel", headers=auth)
+        assert done.status_code == 200 and done.json()["state"] == "cancelled"
+        again = http.post(f"/api/jobs/{job_id}/cancel", headers=auth)
+        assert again.status_code == 200  # idempotent
+        finished = JobQueue(db).enqueue("scan", "o/b")
+        assert finished is not None
+        JobQueue(db).complete(finished, {})
+        assert http.post(f"/api/jobs/{finished}/cancel", headers=auth).status_code == 409
+        assert http.post("/api/jobs/999/cancel", headers=auth).status_code == 404

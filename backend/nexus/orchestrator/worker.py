@@ -86,7 +86,12 @@ async def h_scan(sv: Services, job: ClaimedJob) -> dict[str, Any]:
 
     if not job.target:
         raise ValueError("scan job needs a target")
-    report = await asyncio.to_thread(scan_repository, sv.settings, sv.db, job.target)
+    queue = JobQueue(sv.db)
+    report = await asyncio.to_thread(scan_repository, sv.settings, sv.db, job.target,
+                                     should_cancel=lambda: queue.cancel_requested(job.id))
+    if report.status == "cancelled":
+        raise JobCancelled({"status": "cancelled", "scan_id": report.scan_id,
+                            "error": report.error})
     if report.status == "failed":
         notify(sv.db, sv.settings, Event(
             Category.SCAN_FAILED, Severity.WARNING, f"Scan failed: {job.target}",
@@ -180,6 +185,12 @@ HANDLERS: dict[str, Handler] = {
 NON_RETRYABLE = (PolicyViolation, ValueError)
 
 
+class JobCancelled(Exception):  # noqa: N818 - a control signal, not an error
+    def __init__(self, result: dict[str, Any]) -> None:
+        super().__init__("cancelled on request")
+        self.result = result
+
+
 async def run_worker(settings: Settings, db: Database, *, max_jobs: int | None = None,
                      handlers: dict[str, Handler] | None = None,
                      services: Services | None = None) -> dict[str, int]:
@@ -215,6 +226,11 @@ async def run_worker(settings: Settings, db: Database, *, max_jobs: int | None =
                 result = await _with_heartbeat(queue, job.id, handler(sv, job))
                 queue.complete(job.id, result)
                 stats["succeeded"] += 1
+            except JobCancelled as cancelled:
+                queue.mark_cancelled(job.id, cancelled.result)
+                stats["cancelled"] = stats.get("cancelled", 0) + 1
+                with db.session() as s:
+                    audit.append(s, ACTOR, "job.cancelled", job.target, {"job_id": job.id})
             except Exception as exc:  # noqa: BLE001 - every failure is recorded on the job
                 retry = not isinstance(exc, NON_RETRYABLE)
                 state = queue.fail(job.id, f"{exc.__class__.__name__}: {exc}", retryable=retry)

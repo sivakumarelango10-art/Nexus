@@ -259,6 +259,15 @@ async def _ops(settings: Settings, db: Database, args: argparse.Namespace) -> in
             audit.append(s, "cli", "emergency.resume", None, {})
         print("STOP cleared")
         return 0
+    if args.command == "jobs" and args.cancel is not None:
+        state = JobQueue(db).request_cancel(args.cancel)
+        with db.session() as s:
+            audit.append(s, "cli", "job.cancel_requested", None,
+                         {"job_id": args.cancel, "state": state})
+        print({"cancelled": f"job {args.cancel} cancelled",
+               "requested": f"job {args.cancel} will stop after its current step"}.get(
+            state, f"job {args.cancel} not cancellable ({state})"))
+        return 0 if state in ("cancelled", "requested") else 1
     if args.command == "jobs":
         from nexus.db.models import Job
 
@@ -462,6 +471,8 @@ def main(argv: list[str] | None = None) -> int:
     wk.add_argument("--max-jobs", type=int, default=None)
     jb = sub.add_parser("jobs", help="list recent jobs")
     jb.add_argument("--limit", type=int, default=30)
+    jb.add_argument("--cancel", type=int, metavar="ID",
+                    help="cancel a queued job, or stop a running scan between steps")
     st = sub.add_parser("stop", help="emergency stop: no new side effects")
     st.add_argument("--cancel", action="store_true", help="also cancel queued jobs")
     sub.add_parser("resume", help="clear the emergency stop")

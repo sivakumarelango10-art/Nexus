@@ -413,6 +413,23 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
                      "result": j.result, "created_at": j.created_at, "updated_at": j.updated_at}
                     for j in s.scalars(select(Job).order_by(Job.id.desc()).limit(limit))]
 
+    @app.post("/api/jobs/{job_id}/cancel")
+    def cancel_job(job_id: int,
+                   x_nexus_token: str | None = Header(default=None)) -> dict[str, Any]:
+        """Cancel a queued job, or ask a running scan to stop between sandbox steps."""
+        from nexus.orchestrator.queue import JobQueue
+
+        require_token(x_nexus_token)
+        state = JobQueue(database).request_cancel(job_id)
+        with database.session() as s:
+            audit.append(s, "dashboard", "job.cancel_requested", None,
+                         {"job_id": job_id, "state": state})
+        if state == "missing":
+            raise HTTPException(404, "no such job")
+        if state not in ("cancelled", "requested"):
+            raise HTTPException(409, f"job is {state}")
+        return {"id": job_id, "state": state}
+
     @app.get("/api/repairs")
     def repairs(limit: int = Query(default=50, ge=1, le=500)) -> list[dict[str, Any]]:
         with database.session() as s:

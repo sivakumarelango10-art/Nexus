@@ -32,6 +32,10 @@ class ScanError(RuntimeError):
     pass
 
 
+class ScanCancelled(RuntimeError):
+    """A person asked to stop this scan; raised between steps, never mid-step."""
+
+
 @dataclass
 class ScanReport:
     scan_id: int
@@ -69,11 +73,13 @@ def dedupe(findings: list[Finding]) -> list[Finding]:
 
 
 PhaseHook = Callable[[str], None]
+CancelCheck = Callable[[], bool]
 
 
 def analyze_tree(settings: Settings, root: Path, deep: bool,
                  sandbox: DockerSandbox | None = None,
-                 on_phase: PhaseHook | None = None) -> Analysis:
+                 on_phase: PhaseHook | None = None,
+                 should_cancel: CancelCheck | None = None) -> Analysis:
     """Profile + secret scan + sandboxed scanners for a working tree. Raises SandboxError."""
     profile = build_profile(root)
     findings = list(scan_secrets(root))
@@ -93,6 +99,8 @@ def analyze_tree(settings: Settings, root: Path, deep: bool,
                     step_log.append({"name": st.name, "skipped": "prerequisite failed",
                                      "analysis": st.analysis})
                     continue
+                if should_cancel and should_cancel():
+                    raise ScanCancelled(f"cancelled before {st.name}")
                 if on_phase:
                     on_phase("installing" if not st.analysis else "scanning")
                 result = session.step(st.name, st.image, st.script, network=st.network,
@@ -126,7 +134,8 @@ def _is_empty_repository(exc: Exception, size_kb: int | None) -> bool:
 
 
 def scan_repository(settings: Settings, db: Database, full_name: str, *, deep: bool = False,
-                    sandbox: DockerSandbox | None = None) -> ScanReport:
+                    sandbox: DockerSandbox | None = None,
+                    should_cancel: CancelCheck | None = None) -> ScanReport:
     with db.session() as s:
         repo = s.scalars(select(Repository).where(Repository.full_name == full_name)).first()
         if repo is None:
@@ -157,8 +166,11 @@ def scan_repository(settings: Settings, db: Database, full_name: str, *, deep: b
                              settings.max_repo_size_mb)
         head_sha = clone.head_sha
         phase("scanning")
-        analysis = analyze_tree(settings, clone.path, deep, sandbox, phase)
+        analysis = analyze_tree(settings, clone.path, deep, sandbox, phase, should_cancel)
         findings, step_log, profile_dict = analysis.findings, analysis.steps, analysis.profile
+    except ScanCancelled as exc:
+        status, error = "cancelled", str(exc)
+        log.info("scan of %s cancelled: %s", full_name, exc)
     except (CloneError, SandboxError) as exc:
         if _is_empty_repository(exc, size_kb):
             status, error = "empty", "the repository has no commits yet; nothing to scan"

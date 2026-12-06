@@ -187,19 +187,27 @@ def parse_pytest(step: StepResult, project: str) -> list[Finding]:
 _COREPACK = "mkdir -p /work/.nexus/bin && corepack enable --install-directory /work/.nexus/bin && "
 
 
+# Slow links: large tarballs (next, typescript, swc) need minutes, not the 60 s default. Set as
+# config environment variables, never CLI flags: pnpm 11+ reads only pnpm_config_*, pnpm <= 10
+# and npm read npm_config_*, and an unknown variable is ignored where an unknown flag is fatal
+# (pnpm 12 rejects --fetch-retries).
+_NET_ENV = ("export " + " ".join(
+    f"{prefix}_config_{key}={value}" for prefix in ("pnpm", "npm")
+    for key, value in (("fetch_timeout", 600000), ("fetch_retries", 5),
+                       ("network_concurrency", 8))) + " && ")
+
+
 def _pm_install(project: NodeProject) -> str:
     flags = "--ignore-scripts"
-    # slow links: large tarballs (next, typescript, swc) need minutes, not pnpm's default 60 s
-    net = "--fetch-timeout=600000 --fetch-retries=5"
     if project.package_manager == "pnpm":
-        return (_COREPACK +
-                f"/work/.nexus/bin/pnpm install {flags} {net} --network-concurrency=8 "
+        return (_COREPACK + _NET_ENV +
+                f"/work/.nexus/bin/pnpm install {flags} "
                 + ("--frozen-lockfile" if project.has_lockfile else "--no-frozen-lockfile"))
     if project.package_manager == "yarn":
         return _COREPACK + f"/work/.nexus/bin/yarn install {flags}"
     if project.has_lockfile:
-        return f"npm ci {flags} {net} --no-audit --no-fund --loglevel=error"
-    return f"npm install {flags} {net} --no-audit --no-fund --loglevel=error"
+        return _NET_ENV + f"npm ci {flags} --no-audit --no-fund --loglevel=error"
+    return _NET_ENV + f"npm install {flags} --no-audit --no-fund --loglevel=error"
 
 
 def _run_script(project: NodeProject, script: str) -> str:

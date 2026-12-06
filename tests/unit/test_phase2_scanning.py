@@ -367,7 +367,13 @@ def test_installs_tolerate_slow_registries() -> None:
 
     for pm in ("pnpm", "npm"):
         cmd = _pm_install(NodeProject(path="", package_manager=pm, has_lockfile=True))
-        assert "--fetch-timeout=600000" in cmd and "--ignore-scripts" in cmd
+        assert "--ignore-scripts" in cmd
+        # config env vars for every pnpm generation; no version-specific CLI flags (pnpm 12
+        # rejects --fetch-retries)
+        assert "pnpm_config_fetch_timeout=600000" in cmd
+        assert "npm_config_fetch_timeout=600000" in cmd
+        assert "--fetch-" not in cmd and "--network-concurrency" not in cmd
+        assert cmd.index("export ") < cmd.index("--ignore-scripts")
 
 
 def test_pnpm_workspace_members_are_installed_by_the_root(tmp_path: Path) -> None:
