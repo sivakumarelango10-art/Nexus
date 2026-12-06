@@ -33,6 +33,20 @@ RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
 _ENV_FILE = re.compile(r"(^|/)\.env(\.[A-Za-z0-9_-]+)?$")
 _ENV_TEMPLATE = re.compile(r"\.(example|sample|template|dist)$")
 _PLACEHOLDER = re.compile(r"(?i)(xxxx|your[_-]?|example|placeholder|dummy|changeme|<[^>]+>)")
+_DB_URL = re.compile(r"://(?P<user>[^:\s/]+):(?P<password>[^@\s/]+)@(?P<host>[^:/\s'\"]+)")
+_PLACEHOLDER_PASSWORDS = {"password", "passwd", "pass", "postgres", "secret", "pwd", "root",
+                          "admin", "test", "mypassword", "123456"}
+
+
+def _is_placeholder(rule: str, value: str) -> bool:
+    if _PLACEHOLDER.search(value):
+        return True
+    if rule == "postgres-url-with-password":
+        m = _DB_URL.search(value)
+        if m and (m["password"].lower() in _PLACEHOLDER_PASSWORDS
+                  or m["password"].startswith(("$", "{", "[", "%"))):
+            return True  # documentation value such as user:password@localhost
+    return False
 
 
 def scan_secrets(root: Path, max_findings: int = 200) -> list[Finding]:
@@ -60,7 +74,7 @@ def scan_secrets(root: Path, max_findings: int = 200) -> list[Finding]:
                     continue
                 for rule, pattern, severity in RULES:
                     match = pattern.search(line)
-                    if not match or _PLACEHOLDER.search(match.group(0)):
+                    if not match or _is_placeholder(rule, match.group(0)):
                         continue
                     findings.append(Finding(
                         "nexus-secrets", rule, severity, "confirmed", "secret",

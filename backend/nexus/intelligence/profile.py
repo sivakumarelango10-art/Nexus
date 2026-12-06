@@ -35,6 +35,7 @@ class NodeProject:
     has_tsconfig: bool = False
     has_eslint: bool = False
     test_runner: str | None = None  # vitest | jest | other | None
+    prisma_schema: str | None = None  # schema path relative to the project, if Prisma is used
 
 
 @dataclass
@@ -122,6 +123,16 @@ def build_profile(root: Path) -> TechProfile:
         test_script = str(scripts.get("test", "")) if scripts else ""
         if runner is None and test_script and "no test specified" not in test_script:
             runner = "other"
+        prisma_schema: str | None = None
+        if "@prisma/client" in deps and "prisma" in deps:
+            cfg = data.get("prisma")
+            custom = cfg.get("schema") if isinstance(cfg, dict) else None
+            for candidate in ([str(custom)] if isinstance(custom, str) else []) + [
+                    "prisma/schema.prisma", "schema.prisma"]:
+                rel = Path(candidate).as_posix()
+                if not rel.startswith(("/", "../")) and f"{prefix}{rel}" in names:
+                    prisma_schema = rel
+                    break
         profile.node.append(NodeProject(
             path=directory, package_manager=manager, has_lockfile=lock,
             scripts={str(k): str(v) for k, v in (scripts or {}).items()},
@@ -129,6 +140,7 @@ def build_profile(root: Path) -> TechProfile:
             has_tsconfig=f"{prefix}tsconfig.json" in names,
             has_eslint="eslint" in deps,
             test_runner=runner,
+            prisma_schema=prisma_schema,
         ))
 
     py_dirs: dict[str, PythonProject] = {}

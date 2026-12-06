@@ -202,6 +202,14 @@ def node_steps(project: NodeProject, deep: bool) -> list[ScanStep]:
                       f"cd {d} && {_pm_install(project)}", network=True, required=True,
                       parser=_deps_parser("node"), timeout_s=1200, group=group,
                       analysis=False)]
+    if project.prisma_schema:
+        # Installs run with --ignore-scripts, so Prisma's postinstall never generates the client;
+        # without it every query is typed `any` and tsc/tests report false failures.
+        steps.append(ScanStep(f"prisma-generate:{label}", NODE_IMAGE,
+                              f"cd {d} && ./node_modules/.bin/prisma generate "
+                              f"--schema {shlex.quote(project.prisma_schema)} 2>&1",
+                              network=True, required=True, parser=_deps_parser("node"),
+                              timeout_s=300, group=group, analysis=False))
     if project.package_manager == "npm" and project.has_lockfile:
         steps.append(ScanStep(f"npm-audit:{label}", NODE_IMAGE,
                               f"cd {d} && npm audit --json --omit=dev || true",
@@ -293,9 +301,22 @@ def parse_npm_audit(step: StepResult, project: str) -> list[Finding]:
     return out[:MAX_FINDINGS_PER_TOOL]
 
 
+# Failures caused by what the offline sandbox deliberately lacks (databases, network services,
+# native query engines) say nothing about the code: they are reported as environment info.
+_NEEDS_SERVICE = re.compile(
+    r"ECONNREFUSED|ENOTFOUND|EAI_AGAIN|getaddrinfo|Can't reach database server|P1001|P1017"
+    r"|PrismaClientInitializationError|libquery_engine|Prisma cannot find the required"
+    r"|connect ECONN|MongoServerSelectionError|Redis connection|database .* does not exist",
+    re.IGNORECASE)
+
+
 def parse_node_test(step: StepResult, project: str) -> list[Finding]:
     if step.ok:
         return []
+    if not step.timed_out and _NEEDS_SERVICE.search(step.stdout + step.stderr):
+        return [Finding("node-test", "needs-external-service", "info", "info", "environment",
+                        _msg("tests need a database or network service the offline sandbox "
+                             f"does not provide: {_tail(step)}"), project or None)]
     rule = "timeout" if step.timed_out else "test-failure"
     return [Finding("node-test", rule, "high", "probable", "test",
                     _msg(f"test script failed (offline sandbox): {_tail(step)}"),

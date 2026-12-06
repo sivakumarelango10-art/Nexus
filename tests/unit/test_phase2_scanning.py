@@ -11,6 +11,7 @@ from nexus.intelligence.scanners import (
     node_steps,
     parse_bandit,
     parse_eslint,
+    parse_node_test,
     parse_npm_audit,
     parse_pytest,
     parse_ruff,
@@ -241,3 +242,42 @@ def test_clone_dir_rejects_traversal(tmp_path: Path) -> None:
     for bad in ("../x", "o/../../x", "o/r;rm", "o r/x"):
         with pytest.raises(CloneError):
             clone_dir(tmp_path, bad)
+
+
+def test_secret_scan_skips_documentation_database_urls(tmp_path: Path) -> None:
+    (tmp_path / ".env.example").write_text(
+        'DATABASE_URL="postgresql://user:password@localhost:5432/app"\n', encoding="utf-8")
+    (tmp_path / "README.md").write_text(
+        "DATABASE_URL=postgres://admin:${DB_PASSWORD}@host/db\n", encoding="utf-8")
+    (tmp_path / "deploy.ts").write_text(
+        "const url = 'postgres://svc:Zq8vLm2Tq9xR@db.internal:5432/prod'\n", encoding="utf-8")
+    findings = scan_secrets(tmp_path)
+    assert [(f.rule, f.path) for f in findings] == [("postgres-url-with-password", "deploy.ts")]
+    assert all("Zq8vLm2Tq9xR" not in f.message for f in findings)
+
+
+def test_prisma_client_is_generated_before_type_checks(tmp_path: Path) -> None:
+    (tmp_path / "package.json").write_text(json.dumps({
+        "dependencies": {"@prisma/client": "5"},
+        "devDependencies": {"prisma": "5", "typescript": "5"}}), encoding="utf-8")
+    (tmp_path / "package-lock.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "tsconfig.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "prisma").mkdir()
+    (tmp_path / "prisma" / "schema.prisma").write_text("", encoding="utf-8")
+    node = build_profile(tmp_path).node[0]
+    assert node.prisma_schema == "prisma/schema.prisma"
+    names = [s.name for s in node_steps(node, deep=False)]
+    gen = names.index("prisma-generate:.")
+    assert names.index("node-install:.") < gen < names.index("tsc:.")
+    step = node_steps(node, deep=False)[gen]
+    assert step.required and step.network and not step.analysis
+    assert NodeProject(path="", package_manager="npm", has_lockfile=True).prisma_schema is None
+
+
+def test_node_test_needing_a_database_is_environment_not_defect() -> None:
+    db = parse_node_test(step("PrismaClientInitializationError: Can't reach database server "
+                              "at `localhost:5432`", exit_code=1), "")
+    assert [(f.rule, f.confidence, f.category) for f in db] == [
+        ("needs-external-service", "info", "environment")]
+    real = parse_node_test(step("AssertionError: expected 3 to equal 4", exit_code=1), "")
+    assert [(f.rule, f.confidence) for f in real] == [("test-failure", "probable")]
