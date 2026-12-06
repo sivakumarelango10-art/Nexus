@@ -3,7 +3,7 @@ import { apiToken, backendUrl } from "@/lib/server-config";
 
 export const dynamic = "force-dynamic";
 
-/** Notification actions from the dashboard. Same-origin only; the body is validated here and
+/** Notification and missed-cycle recovery actions from the dashboard. Same-origin only; the body is validated here and
  *  again by the API; the API token is added server-side and never reaches the browser. */
 export async function POST(req: Request) {
   const guard = checkSameOrigin(req.headers, extraAllowedHosts());
@@ -24,6 +24,8 @@ export async function POST(req: Request) {
     path = "/api/notifications/ack-all";
   } else if (action === "test") {
     path = "/api/notifications/test?severity=WARNING";
+  } else if (action === "recover-cycle") {
+    path = "/api/cycles/recover"; // the API re-checks every recovery safeguard
   } else {
     return Response.json({ error: "unknown action" }, { status: 400 });
   }

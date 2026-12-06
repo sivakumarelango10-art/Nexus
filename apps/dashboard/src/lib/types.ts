@@ -92,6 +92,29 @@ export interface CycleRow {
   summary: { jobs?: Record<string, number>; paused_minutes?: number[] };
 }
 
+export interface MissedSlot {
+  slot_date: string;
+  scheduled_at: string;
+  grace_ended_at: string;
+  catchup_until: string;
+  eligible: boolean;
+  blocked_reason: string | null;
+}
+
+export interface RecoveryPlan {
+  auto_recover_enabled: boolean;
+  monitoring_active: boolean;
+  grace_hours: number;
+  catchup_hours: number;
+  cycle_running: boolean;
+  interrupted_runs: { run_id: number; trigger: string; scheduled_slot: string | null;
+    started_at: string; finished_at: string | null }[];
+  missed_slots: MissedSlot[];
+  recommended_slot: string | null;
+  requested_at: string | null;
+  emergency_stop: boolean;
+}
+
 export interface Repository {
   id: number;
   full_name: string;

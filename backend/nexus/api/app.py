@@ -11,7 +11,7 @@ import os
 from collections import Counter
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request
@@ -192,9 +192,14 @@ def default_client_factory(settings: Settings) -> GitHubClient:
     return GitHubClient(credential, settings.github_api_url, settings.http_timeout_s)
 
 
+RECOVERY_REQUEST_KEY = "cycle_recovery_requested_at"
+RECOVERY_COOLDOWN = timedelta(minutes=2)
+
+
 def create_app(settings: Settings | None = None, db: Database | None = None,
                client_factory: ClientFactory = default_client_factory,
-               health_interval_s: float = 300) -> FastAPI:
+               health_interval_s: float = 300,
+               recovery_launcher: Callable[[Settings], int] | None = None) -> FastAPI:
     settings = settings or Settings.load()
     database = db or Database(settings.database_url)
     discovery_lock = asyncio.Lock()
@@ -488,6 +493,56 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
                      "finished_at": r.finished_at.isoformat() if r.finished_at else None,
                      "heartbeat_at": r.heartbeat_at.isoformat(), "summary": r.summary,
                      "error": (r.error or "")[:300]} for r in rows]
+
+    @app.get("/api/cycles/recovery")
+    def cycle_recovery() -> dict[str, Any]:
+        """Interrupted runs and missed scheduled slots, with whether each can be caught up."""
+        from nexus.db.models import SystemState
+        from nexus.orchestrator.cycle import assess_recovery
+
+        plan = assess_recovery(database, settings)
+        with database.session() as s:
+            row = s.get(SystemState, RECOVERY_REQUEST_KEY)
+            plan["requested_at"] = row.value if row is not None else None
+        plan["emergency_stop"] = settings.stop_file.exists()
+        return plan
+
+    @app.post("/api/cycles/recover", status_code=202)
+    def recover_cycle(x_nexus_token: str | None = Header(default=None)) -> dict[str, Any]:
+        """Start one catch-up cycle for the most recent eligible missed slot, in its own process.
+        The safeguards are checked here and again by the recovery process itself."""
+        from nexus.db.models import SystemState
+        from nexus.orchestrator.cycle import assess_recovery
+        from nexus.orchestrator.launch import spawn_recovery
+
+        require_token(x_nexus_token)
+        plan = assess_recovery(database, settings)
+        slot = plan["recommended_slot"]
+        if slot is None:
+            reasons = sorted({str(m["blocked_reason"]) for m in plan["missed_slots"]
+                              if m["blocked_reason"]})
+            detail = "no missed cycle can be recovered now"
+            raise HTTPException(409, f"{detail} ({', '.join(reasons)})" if reasons else detail)
+        now = datetime.now(UTC)
+        with database.session() as s:
+            row = s.get(SystemState, RECOVERY_REQUEST_KEY)
+            if row is not None:
+                try:
+                    last = datetime.fromisoformat(row.value)
+                except ValueError:
+                    last = None
+                if last is not None and now - last < RECOVERY_COOLDOWN:
+                    raise HTTPException(429, "a recovery was just requested; wait two minutes")
+                row.value = now.isoformat()
+            else:
+                s.add(SystemState(key=RECOVERY_REQUEST_KEY, value=now.isoformat()))
+            audit.append(s, "dashboard", "cycle.recovery.requested", None, {"slot": slot})
+        try:
+            pid = (recovery_launcher or spawn_recovery)(settings)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("could not start the recovery cycle")
+            raise HTTPException(500, "could not start the recovery cycle") from exc
+        return {"started": True, "slot": slot, "pid": pid}
 
     @app.post("/api/notifications/{notification_id}/ack")
     def ack_one(notification_id: int,

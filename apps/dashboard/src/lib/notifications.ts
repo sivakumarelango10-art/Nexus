@@ -29,3 +29,30 @@ export function badgeText(unread: number): string {
 export function clip(text: string, max: number): string {
   return text.length <= max ? text : `${text.slice(0, max - 1)}…`;
 }
+
+const BLOCKED: Record<string, string> = {
+  emergency_stop: "emergency stop is on",
+  cycle_already_running: "a cycle is running",
+  already_completed: "already completed",
+  already_attempted: "catch-up already tried",
+  catchup_window_disabled: "catch-up window disabled",
+  outside_catchup_window: "too late to catch up",
+};
+
+/** Why a missed slot can't be caught up, in words; unknown codes are shown as-is. */
+export function blockedLabel(reason: string | null): string {
+  if (!reason) return "can catch up";
+  return BLOCKED[reason] ?? reason.replace(/_/g, " ");
+}
+
+/** "2026-12-06 02:00" from a local ISO time the API computed (no browser timezone involved). */
+export function slotTime(iso: string): string {
+  return `${iso.slice(0, 10)} ${iso.slice(11, 16)}`;
+}
+
+/** True while a recovery request is younger than the API's two-minute cooldown. */
+export function recentlyRequested(requestedAt: string | null, now: number | null): boolean {
+  if (!requestedAt || now === null) return false;
+  const t = Date.parse(requestedAt);
+  return !Number.isNaN(t) && now - t < 120_000;
+}

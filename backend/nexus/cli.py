@@ -314,6 +314,22 @@ def _notify_cmd(settings: Settings, db: Database, args: argparse.Namespace) -> i
         print(json.dumps({"health": health, "recovery": recovery,
                           "delivery": deliver_pending(db, settings)}))
         return 0
+    if args.action == "telegram-chats":
+        from nexus.notify.service import DeliveryError
+        from nexus.notify.telegram_setup import find_chats
+
+        try:
+            chats = find_chats()
+        except DeliveryError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        if not chats:
+            print("No chats yet. Send any message to your bot in Telegram, then run this again.")
+            return 0
+        for chat in chats:
+            print(f"{chat['id']:>16}  {chat['type']:<10} {chat['name']}")
+        print("Put the id in .env as NEXUS_TELEGRAM_CHAT_ID=<id>.")
+        return 0
     if args.action == "list":
         with db.session() as s:
             rows = list(s.scalars(select(Notification).order_by(Notification.id.desc()).limit(25)))
@@ -422,8 +438,9 @@ def main(argv: list[str] | None = None) -> int:
     fx.add_argument("action", choices=["create", "seed", "e2e"])
     cy = sub.add_parser("cycle", help="plan the daily cycle and run the worker until idle")
     cy.add_argument("--scheduled", action="store_true", help="started by the Windows task")
-    nt = sub.add_parser("notify", help="notifications: list | ack | test | deliver")
-    nt.add_argument("action", choices=["list", "ack", "test", "deliver"])
+    nt = sub.add_parser("notify", help="notifications: list | ack | test | deliver | "
+                                       "telegram-chats")
+    nt.add_argument("action", choices=["list", "ack", "test", "deliver", "telegram-chats"])
     nt.add_argument("--id", type=int, action="append", help="notification id(s) for ack")
     nt.add_argument("--all", action="store_true", help="ack: every unacknowledged alert")
     nt.add_argument("--severity", default="WARNING", help="test: INFO..CRITICAL")

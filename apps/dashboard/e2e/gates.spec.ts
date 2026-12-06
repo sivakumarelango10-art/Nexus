@@ -40,7 +40,8 @@ test.describe("gate 3: visual regression (3D canvas and timestamps masked)", () 
       const name = route === "/" ? "overview" : route.slice(1);
       await expect(page).toHaveScreenshot(`${name}.png`, {
         fullPage: true,
-        mask: [page.locator(".stage"), page.locator(".ts"), page.locator(".conn")],
+        mask: [page.locator(".stage"), page.locator(".ts"), page.locator(".conn"),
+          page.locator("[data-mask]")],
       });
     });
   }
@@ -181,4 +182,28 @@ test("notification actions are refused from another origin and validated", async
   expect(bad.status()).toBe(400);
   const direct = await request.post(`${API}/api/notifications/ack-all`);
   expect(direct.status()).toBe(401); // the API itself still demands the token
+});
+
+test("missed-run recovery: plan, confirm step, one request only", async ({ page, request,
+  consoleErrors }) => {
+  void consoleErrors;
+  await page.goto("/notifications");
+  await ready(page);
+  const panel = page.locator("[data-panel='recovery']");
+  await expect(panel.getByText("can catch up")).toBeVisible();
+  await expect(panel.getByText("already completed")).toBeVisible(); // the late run 10 h ago
+  await expect(panel.getByText("Cycle #2 (scheduled) was cut off")).toBeVisible();
+
+  await panel.getByRole("button", { name: "Run missed cycle" }).click();
+  await panel.getByRole("button", { name: "Cancel" }).click(); // backing out does nothing
+  await panel.getByRole("button", { name: "Run missed cycle" }).click();
+  await panel.getByRole("button", { name: /^Confirm: catch up \d{4}-\d{2}-\d{2}$/ }).click();
+  await expect(panel.getByRole("status")).toContainText("Catch-up cycle for");
+  await expect(panel.getByRole("button", { name: "Run missed cycle" })).toBeDisabled();
+
+  const again = await request.post(`${API}/api/cycles/recover`,
+    { headers: { "X-Nexus-Token": "nexus-e2e-token" } });
+  expect(again.status()).toBe(429); // cooldown: a second tab cannot start another
+  const noToken = await request.post(`${API}/api/cycles/recover`);
+  expect(noToken.status()).toBe(401);
 });

@@ -26,8 +26,10 @@ from nexus.db.models import (
     Repository,
     RepositoryScan,
     ScanFinding,
+    SystemState,
 )
 from nexus.db.session import Database
+from nexus.orchestrator.cycle import MONITOR_KEY
 
 OWNER = "nexus-e2e"
 REPOS = [
@@ -100,6 +102,8 @@ def seed(settings: Settings, db: Database) -> None:
                        heartbeat_at=now - timedelta(days=1, hours=9, minutes=40),
                        finished_at=now - timedelta(days=1, hours=2),
                        error="the cycle process ended without finishing"))
+        # Missed-run monitoring began two days ago (see the slot set up in main()).
+        s.add(SystemState(key=MONITOR_KEY, value=(now - timedelta(days=2)).isoformat()))
         seeded = [
             ("security_issue", "CRITICAL", "1 critical issue(s) in atlas-web",
              "npm-audit vuln:next (package.json)", f"{OWNER}/atlas-web", None, ["sent"], 0),
@@ -136,14 +140,29 @@ def main() -> None:
     parser.add_argument("--data-dir", default=None)
     args = parser.parse_args()
     data_dir = Path(args.data_dir or tempfile.mkdtemp(prefix="nexus-e2e-"))
+    # A scheduled slot 8 h ago that never ran: past the 6 h grace, inside the 18 h catch-up.
+    slot_local = datetime.now().astimezone() - timedelta(hours=8)
     settings = Settings.load(env={"NEXUS_DATA_DIR": str(data_dir), "NEXUS_GITHUB_OWNER": OWNER,
                                   "OLLAMA_BASE_URL": "http://127.0.0.1:9",
-                                  "NEXUS_API_TOKEN": E2E_TOKEN},
+                                  "NEXUS_API_TOKEN": E2E_TOKEN,
+                                  "NEXUS_CYCLE_TIME": f"{slot_local:%H:%M}",
+                                  "NEXUS_CYCLE_GRACE_HOURS": "6",
+                                  "NEXUS_CYCLE_CATCHUP_HOURS": "18"},
                              root=data_dir)
     db = Database(settings.database_url)
     db.create_all()
     seed(settings, db)
-    uvicorn.run(create_app(settings, db), host="127.0.0.1", port=args.port, log_level="warning")
+    launches: list[int] = []
+
+    def fake_recovery(_settings: Settings) -> int:
+        """E2E never runs a real cycle: record the request instead."""
+        launches.append(1)
+        return 4242
+
+    # No background health loop: it would add missed-run alerts at a time that depends on the
+    # clock, and the dashboard tests assert exact counts.
+    uvicorn.run(create_app(settings, db, health_interval_s=0, recovery_launcher=fake_recovery),
+                host="127.0.0.1", port=args.port, log_level="warning")
 
 
 if __name__ == "__main__":

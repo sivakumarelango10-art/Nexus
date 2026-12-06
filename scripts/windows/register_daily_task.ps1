@@ -7,6 +7,9 @@
   With -HealthCheckAtLogon it also registers 'NEXUS AI health check', which runs
   `uv run nexus health-check` when you sign in: after a restart, shutdown or sleep it reports a
   cycle that was cut off (interrupted) or a scheduled run that never started (missed).
+  With -WakeToRun the task may wake the PC from sleep (not from shutdown or hibernate on most
+  PCs). Windows only honours that when the power plan allows wake timers:
+  Settings > System > Power > "Allow wake timers" (or powercfg ... RTCWAKE).
   Keep -At in step with NEXUS_CYCLE_TIME in .env (missed-run detection uses that time).
   Remove them with:
   Unregister-ScheduledTask -TaskName 'NEXUS AI daily cycle' -Confirm:$false
@@ -15,7 +18,8 @@
 param(
     [string]$Root = (Resolve-Path "$PSScriptRoot\..\..").Path,
     [string]$At = "02:00",
-    [switch]$HealthCheckAtLogon
+    [switch]$HealthCheckAtLogon,
+    [switch]$WakeToRun
 )
 $ErrorActionPreference = "Stop"
 $uv = (Get-Command uv -ErrorAction Stop).Source
@@ -25,11 +29,11 @@ $action = New-ScheduledTaskAction -Execute "powershell.exe" `
     -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -Command `"$command`""
 $trigger = New-ScheduledTaskTrigger -Daily -At $At
 $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -DontStopOnIdleEnd `
-    -ExecutionTimeLimit (New-TimeSpan -Hours 6) -MultipleInstances IgnoreNew
+    -ExecutionTimeLimit (New-TimeSpan -Hours 6) -MultipleInstances IgnoreNew -WakeToRun:$WakeToRun
 Register-ScheduledTask -TaskName "NEXUS AI daily cycle" -Action $action -Trigger $trigger `
     -Settings $settings -Description "NEXUS AI: discover, scan, repair (policy-gated), merge gate" `
     -Force | Out-Null
-Write-Output "Registered 'NEXUS AI daily cycle' at $At (log: $log)"
+Write-Output "Registered 'NEXUS AI daily cycle' at $At (wake to run: $([bool]$WakeToRun); log: $log)"
 
 if ($HealthCheckAtLogon) {
     $check = "Set-Location -LiteralPath '$Root'; Start-Sleep -Seconds 60; " +

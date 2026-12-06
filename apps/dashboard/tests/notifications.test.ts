@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { badgeText, clip, deliveryLabel, sortNotifications } from "@/lib/notifications";
+import {
+  badgeText, blockedLabel, clip, deliveryLabel, recentlyRequested, slotTime, sortNotifications,
+} from "@/lib/notifications";
 import type { NotificationRow } from "@/lib/types";
 
 function row(over: Partial<NotificationRow>): NotificationRow {
@@ -39,5 +41,21 @@ describe("notification helpers", () => {
   it("clips long text with an ellipsis", () => {
     expect(clip("abc", 5)).toBe("abc");
     expect(clip("abcdef", 4)).toBe("abc…");
+  });
+
+  it("describes recovery blocks and slot times without the browser timezone", () => {
+    expect(blockedLabel(null)).toBe("can catch up");
+    expect(blockedLabel("outside_catchup_window")).toBe("too late to catch up");
+    expect(blockedLabel("new_reason_code")).toBe("new reason code");
+    expect(slotTime("2026-12-06T02:00:00+05:30")).toBe("2026-12-06 02:00");
+  });
+
+  it("holds the recovery button only during the two-minute cooldown", () => {
+    const at = "2026-12-06T10:00:00+00:00";
+    const t = Date.parse(at);
+    expect(recentlyRequested(null, t)).toBe(false);
+    expect(recentlyRequested(at, null)).toBe(false);
+    expect(recentlyRequested(at, t + 119_000)).toBe(true);
+    expect(recentlyRequested(at, t + 121_000)).toBe(false);
   });
 });

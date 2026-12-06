@@ -23,7 +23,8 @@ export async function control(action: "stop" | "resume"): Promise<boolean> {
 }
 
 export type NotificationAction =
-  | { action: "ack"; id: number } | { action: "ack-all" } | { action: "test" };
+  | { action: "ack"; id: number } | { action: "ack-all" } | { action: "test" }
+  | { action: "recover-cycle" };
 
 /** Notification management also goes through the dashboard server (token stays server-side). */
 export async function notificationAction(body: NotificationAction): Promise<unknown> {

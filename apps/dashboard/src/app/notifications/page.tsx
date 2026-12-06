@@ -7,8 +7,12 @@ import { StatusPill } from "@/components/StatusPill";
 import { notificationAction, relativeTime, type NotificationAction } from "@/lib/api";
 import { useNow } from "@/lib/client-stores";
 import { useLive } from "@/lib/live";
-import { clip, deliveryLabel, sortNotifications } from "@/lib/notifications";
-import type { CycleRow, NotificationRow, NotificationSummary, Severity } from "@/lib/types";
+import {
+  blockedLabel, clip, deliveryLabel, recentlyRequested, slotTime, sortNotifications,
+} from "@/lib/notifications";
+import type {
+  CycleRow, NotificationRow, NotificationSummary, RecoveryPlan, Severity,
+} from "@/lib/types";
 import { useApi } from "@/lib/use-api";
 
 type Filter = "unread" | "all";
@@ -58,6 +62,92 @@ function NotificationItem({ row, now, busy, onAck }: {
         )}
       </div>
     </li>
+  );
+}
+
+function RecoveryPanel({ refreshKey }: { refreshKey: string }) {
+  const now = useNow();
+  const [revision, setRevision] = useState(0);
+  const [confirming, setConfirming] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const plan = useApi<RecoveryPlan>("/api/cycles/recovery", `${refreshKey}:${revision}`);
+  const data = plan.data;
+  const slot = data?.recommended_slot ?? null;
+  const cooling = recentlyRequested(data?.requested_at ?? null, now);
+
+  async function recover() {
+    setBusy(true);
+    setMessage("");
+    try {
+      await notificationAction({ action: "recover-cycle" });
+      setMessage(`Catch-up cycle for ${slot ?? "the missed slot"} started. Progress shows under `
+        + "Nightly cycle runs and in Notifications.");
+    } catch (err) {
+      const status = (err as { status?: number }).status;
+      setMessage(status === 429 ? "A catch-up was just requested. Wait two minutes."
+        : status === 409 ? "Nothing can be caught up now (see the reasons below)."
+          : "Could not start the catch-up cycle. Check that the NEXUS API is running.");
+    } finally {
+      setBusy(false);
+      setConfirming(false);
+      setRevision((r) => r + 1);
+    }
+  }
+
+  const action = confirming ? (
+    <div className="head-actions">
+      <button type="button" className="btn btn-sm btn-resume" disabled={busy}
+        onClick={recover}>{`Confirm: catch up ${slot ?? ""}`}</button>
+      <button type="button" className="btn btn-sm" disabled={busy}
+        onClick={() => setConfirming(false)}>Cancel</button>
+    </div>
+  ) : (
+    <button type="button" className="btn btn-sm" disabled={busy || !slot || cooling}
+      onClick={() => setConfirming(true)}>Run missed cycle</button>
+  );
+
+  return (
+    <Panel id="recovery" title="Missed-run recovery" className="span-3" index={3}
+      actions={action}>
+      <p className="action-status" role="status">{message}</p>
+      {plan.status === "loading" ? <Skeleton rows={3} /> : plan.status === "error"
+        ? <Empty>{`Could not load the recovery plan (${plan.error}).`}</Empty> : (
+          <>
+            <p className="note muted recovery-summary">
+              {`Automatic catch-up ${data?.auto_recover_enabled ? "on" : "off"} · a missed run `
+                + `can be caught up within ${data?.catchup_hours ?? "—"} h of its scheduled time`
+                + (data?.emergency_stop ? " · emergency stop is on" : "")
+                + (data?.cycle_running ? " · a cycle is running now" : "")
+                + (cooling ? " · catch-up requested" : "")}
+            </p>
+            {data && data.missed_slots.length === 0 && data.interrupted_runs.length === 0
+              ? <Empty>No missed or interrupted runs in the last 7 days.</Empty> : (
+                <ul className="rows">
+                  {data?.missed_slots.map((m) => (
+                    <li key={m.slot_date} className="row recovery-row" data-slot={m.slot_date}>
+                      <StatusPill value={m.eligible ? "missed" : m.blocked_reason === "already_completed"
+                        ? "completed_late" : "blocked"} />
+                      <span className="row-main" data-mask="">
+                        {`Scheduled ${slotTime(m.scheduled_at)} did not run`}</span>
+                      <span className="row-sub">{blockedLabel(m.blocked_reason)}</span>
+                      <span className="row-sub" data-mask="">
+                        {`catch up until ${slotTime(m.catchup_until)}`}</span>
+                    </li>
+                  ))}
+                  {data?.interrupted_runs.map((r) => (
+                    <li key={`run-${r.run_id}`} className="row recovery-row">
+                      <StatusPill value="interrupted" />
+                      <span className="row-main">{`Cycle #${r.run_id} (${r.trigger}) was cut off`}</span>
+                      <span className="row-sub">not counted as successful</span>
+                      <span className="ts">{now ? relativeTime(r.started_at, now) : ""}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+          </>
+        )}
+    </Panel>
   );
 }
 
@@ -183,6 +273,8 @@ export default function Notifications() {
         <p className="note muted">Channels are set in <code>.env</code>; secrets stay in the
           environment or Windows Credential Manager (<code>nexus keys</code>).</p>
       </Panel>
+
+      <RecoveryPanel refreshKey={key} />
     </div>
   );
 }

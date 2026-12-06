@@ -43,8 +43,12 @@ When it runs (measured on this machine, 2026-12-06):
 - **You must be signed in to Windows.** The task runs only while you are logged on; a locked screen
   is fine. That's deliberate: the GitHub token sits in your Credential Manager, which is only
   unlocked while you're signed in. After a restart, nothing runs until you sign in.
-- **The PC must be on and awake at 02:00.** The task doesn't wake the PC (`WakeToRun` is off, and
-  this power plan has wake timers disabled). This PC sleeps after 3 hours idle.
+- **The PC must be on and awake at 02:00, unless it may wake for it.** Register with
+  `-WakeToRun` to let the task wake the PC from sleep (not from shutdown). Windows honours that
+  only when the power plan allows wake timers (Settings → System → Power & battery → *Allow wake
+  timers*, or `powercfg /setacvalueindex SCHEME_CURRENT SUB_SLEEP RTCWAKE 1` then
+  `powercfg /setactive SCHEME_CURRENT`, on mains power only; "important wake timers only" does not
+  cover scheduled tasks). This PC sleeps after 3 hours idle.
 - **A missed 02:00 run catches up.** `StartWhenAvailable` is on, so it runs as soon as the PC is
   next awake and you're signed in.
 - **Not on battery.** It won't start on battery, and a running cycle stops if the laptop is
@@ -96,6 +100,13 @@ uv run nexus keys set NEXUS_SMTP_PASSWORD
 ```powershell
 uv run nexus keys set NEXUS_TELEGRAM_BOT_TOKEN
 ```
+To find the chat id for Telegram: create a bot with @BotFather, store its token as above, send
+the bot any message from the account or group that should get alerts, then run
+```powershell
+uv run nexus notify telegram-chats
+```
+and put the id it prints in `.env` as `NEXUS_TELEGRAM_CHAT_ID`. The token is read from Credential
+Manager and never printed. Send an ERROR test to check it (`nexus notify test --severity ERROR`).
 `uv run nexus keys list` shows only whether each is set. Desktop toasts use the built-in Windows
 PowerShell 5.1; nothing is installed. Windows "Do not disturb" / Focus hides the banner, but the
 toast still lands in the notification centre (Win+N).
@@ -178,6 +189,15 @@ To recover manually at any time:
 ```powershell
 uv run nexus cycle
 ```
+
+**From the dashboard:** Notifications → *Missed-run recovery* lists each missed slot of the last
+7 days with why it can or cannot be caught up (*can catch up*, *completed late*, *too late to catch
+up*, *emergency stop is on*, ...) and any interrupted run. *Run missed cycle* asks for a second
+click (*Confirm: catch up YYYY-MM-DD*), then starts `nexus health-check --recover` as its own
+process (output in `data/logs/scheduler.log`), which re-checks every safeguard above before it runs.
+The request needs the API token (added by the dashboard server), is written to the audit log, and
+is refused for two minutes after a previous request (HTTP 429), so a double click or a second tab
+cannot start a second catch-up.
 
 ### Test delivery
 ```powershell

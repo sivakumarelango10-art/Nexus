@@ -212,6 +212,9 @@ code { font-family: "Cascadia Code", "JetBrains Mono", ui-monospace, monospace; 
 .head-actions { display: flex; gap: 8px; align-items: center; }
 .action-status { min-height: 18px; margin: 0 0 6px; font-size: 12px; color: var(--muted); }
 .cycle-row { grid-template-columns: 104px minmax(0, 1fr) minmax(0, 1fr) 72px; }
+.recovery-row { grid-template-columns: 104px minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 1fr); }
+.recovery-summary { margin: 0 0 6px; }
+.pill-missed { color: var(--warn); border-color: rgba(245, 158, 11, 0.4); }
 
 .table { width: 100%; border-collapse: collapse; table-layout: fixed; }
 .table th { text-align: left; font-weight: 500; color: var(--muted); font-size: 12px;
