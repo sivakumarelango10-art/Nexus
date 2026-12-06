@@ -64,6 +64,7 @@ class Settings:
     daily_scan_limit: int = 5
     auto_create_projects: bool = True
     min_idea_score: float = 3.0
+    backup_keep: int = 14
     api_token: str | None = field(default=None, repr=False)
     # Raw merged environment (may contain API keys): never printed.
     env: Mapping[str, str] = field(default_factory=dict, repr=False, compare=False)
@@ -123,6 +124,7 @@ class Settings:
             daily_scan_limit=int(merged.get("NEXUS_DAILY_SCAN_LIMIT") or 5),
             auto_create_projects=_bool(merged.get("NEXUS_AUTO_CREATE_PROJECTS"), True),
             min_idea_score=float(merged.get("NEXUS_MIN_IDEA_SCORE") or 3.0),
+            backup_keep=int(merged.get("NEXUS_BACKUP_KEEP") or 14),
             api_token=(merged.get("NEXUS_API_TOKEN") or "").strip() or None,
             env=dict(merged),
         )

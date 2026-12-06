@@ -15,7 +15,9 @@ signed in (`gh auth login`), and optionally Ollama with `qwen3:4b` for local AI.
    - **Budgets:** `NEXUS_MAX_PRS_PER_DAY`, `NEXUS_MAX_NEW_REPOS_PER_WEEK`,
      `NEXUS_DAILY_SCAN_LIMIT`, `NEXUS_AUTO_MERGE`, `NEXUS_AUTO_CREATE_PROJECTS`,
      `NEXUS_MIN_IDEA_SCORE`.
-   - **Dashboard control:** set `NEXUS_API_TOKEN` to a long random value. It protects stop/resume.
+   - **Dashboard control:** `NEXUS_API_TOKEN` (a long random value) protects stop/resume. The
+     API refuses those calls without it, and the dashboard server adds it from `.env`, so the
+     browser never sees it. Restart the API after changing it.
 2. Check the setup with `uv run nexus status`.
 
 ## 3. Daily operation
@@ -30,6 +32,13 @@ signed in (`gh auth login`), and optionally Ollama with `qwen3:4b` for local AI.
 | Ideas / create a project | `uv run nexus ideas generate`, `uv run nexus create` |
 | Prove the full loop on the fixture | `uv run nexus fixture e2e` |
 | Verify the audit hash chain | `uv run nexus audit-verify` |
+| Back up the database now | `uv run nexus backup [--keep N]` |
+
+**Backups:** every `nexus cycle` first copies the database to `data/backups/nexus-<UTC time>.db`.
+It uses SQLite's online backup, so the copy is consistent while the API is running, and the copy
+is integrity-checked. The newest `NEXUS_BACKUP_KEEP` (default 14) are kept. A failed backup is
+reported but doesn't stop the cycle. To restore: stop the API and worker, copy a backup over
+`data/database/nexus.db`, then run `uv run nexus audit-verify`.
 
 **Scheduler (optional, persistent):** `scripts/windows/register_daily_task.ps1 -At 02:00`
 registers a per-user task that runs the cycle and worker daily, logging to `data/logs`. To remove

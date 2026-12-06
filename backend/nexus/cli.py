@@ -263,7 +263,19 @@ async def _ops(settings: Settings, db: Database, args: argparse.Namespace) -> in
                       f"try {j.attempts}/{j.max_attempts} {(j.error or '')[:60]}")
         print(json.dumps(JobQueue(db).counts()))
         return 0
+    if args.command == "backup":
+        from nexus.db.backup import backup_database
+
+        result = backup_database(settings, db, keep=args.keep)
+        print(json.dumps(result.to_dict()))
+        return 0
     if args.command == "cycle":
+        from nexus.db.backup import BackupError, backup_database
+
+        try:  # a failed backup is reported but never blocks the day's work
+            print("backup:", json.dumps(backup_database(settings, db).to_dict()))
+        except (BackupError, OSError, ValueError) as exc:
+            print(f"backup failed: {exc}", file=sys.stderr)
         ids = plan_daily_cycle(settings, db)
         print(f"planned {len(ids)} jobs")
     stats = await run_worker(settings, db, max_jobs=getattr(args, "max_jobs", None))
@@ -355,6 +367,8 @@ def main(argv: list[str] | None = None) -> int:
     st = sub.add_parser("stop", help="emergency stop: no new side effects")
     st.add_argument("--cancel", action="store_true", help="also cancel queued jobs")
     sub.add_parser("resume", help="clear the emergency stop")
+    bk = sub.add_parser("backup", help="consistent, rotated backup of the database")
+    bk.add_argument("--keep", type=int, default=None, help="backups to keep (default 14)")
     idp = sub.add_parser("ideas", help="project ideas: list | generate")
     idp.add_argument("action", choices=["list", "generate"], nargs="?", default="list")
     idp.add_argument("--count", type=int, default=5)
@@ -398,7 +412,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"    {f.message[:160]}")
             print(f"{len(rows)} findings")
             return 0
-        if args.command in ("cycle", "worker", "jobs", "stop", "resume"):
+        if args.command in ("cycle", "worker", "jobs", "stop", "resume", "backup"):
             return asyncio.run(_ops(settings, db, args))
         if args.command in ("ideas", "create"):
             return asyncio.run(_creator(settings, db, args))

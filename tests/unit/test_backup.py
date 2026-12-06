@@ -1,0 +1,54 @@
+from __future__ import annotations
+
+import sqlite3
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+from sqlalchemy import select
+
+from nexus.config import Settings
+from nexus.db.backup import BackupError, backup_database, backup_dir
+from nexus.db.models import AuditLog, Job
+from nexus.db.session import Database
+from tests.unit.test_repair import settings_for
+
+
+def make_db(tmp_path: Path) -> tuple[Database, Settings]:
+    settings = settings_for(tmp_path)
+    db = Database(settings.database_url)
+    db.create_all()
+    return db, settings
+
+
+def test_backup_is_consistent_and_complete(tmp_path: Path) -> None:
+    db, settings = make_db(tmp_path)
+    with db.session() as s:
+        s.add(Job(kind="scan", target="o/a", status="queued"))
+    result = backup_database(settings, db, keep=3)
+    assert result.path.parent == backup_dir(settings)
+    con = sqlite3.connect(result.path)
+    try:
+        assert con.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert con.execute("SELECT kind, target FROM jobs").fetchall() == [("scan", "o/a")]
+    finally:
+        con.close()
+    with db.session() as s:
+        assert s.scalars(select(AuditLog.action).where(AuditLog.action == "db.backup")).first()
+    db.dispose()
+
+
+def test_rotation_keeps_newest_and_ignores_foreign_files(tmp_path: Path) -> None:
+    db, settings = make_db(tmp_path)
+    start = datetime(2026, 12, 1, 2, 0, tzinfo=UTC)
+    folder = backup_dir(settings)
+    folder.mkdir(parents=True)
+    (folder / "keep-me.db").write_text("not a NEXUS backup", encoding="utf-8")
+    for day in range(5):
+        backup_database(settings, db, keep=3, now=start + timedelta(days=day))
+    names = sorted(p.name for p in folder.iterdir())
+    assert names == ["keep-me.db", "nexus-20261203-020000.db", "nexus-20261204-020000.db",
+                     "nexus-20261205-020000.db"]
+    with pytest.raises(BackupError):
+        backup_database(settings, db, keep=0)
+    db.dispose()
