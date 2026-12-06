@@ -40,7 +40,9 @@ Details: `docs/MASTER_SYSTEM_AUDIT.md`.
 | `2515549` | Coverage model and health cap; finding evidence and triage (CLI/API/dashboard); provider-wide 429 handling; lease heartbeat; interrupted-scan recovery; network-tolerant installs; workspace-aware installs; restore drill; audit, readiness, tracker, scanning docs |
 | `06e6ef6` | Cooperative cancel for running scans; install timeouts via `pnpm_config_*`/`npm_config_*` (pnpm 9–12) |
 | `d4cc02c` | Log rotation each cycle; OPERATIONS/README updates |
-| (final) | Evidence wording, rescan results, this report |
+| `1d0da87` | Prisma CLI/client mismatch finding; no `generate` on Prisma 8; evidence wording |
+| `b456510` | Setup steps before checks (workspace Prisma clients) |
+| (final) | Rescan results, this report |
 
 ## 4. Verification evidence
 
@@ -56,8 +58,27 @@ Each check was run in this session:
 
 ## 5. Repository scan results
 
-See `docs/IMPLEMENTATION_TRACKER.md` §Rescan for the per-repository table of the ten targeted
-rescans, and `uv run nexus findings REPO` for each repository's open findings.
+All ten targeted repositories now scan **completely**. Per-repository table:
+`docs/IMPLEMENTATION_TRACKER.md` §Rescan.
+
+| Result | Repositories |
+|---|---|
+| clean, 100 % coverage, health 100 | zyrocore, sivakumarelango10-6288s-projects-agent, SHADOW-HUNT (was 14 %), SINC-CRM (was 38 %), restaurant |
+| findings, 100 % coverage | qraftly 94 (password URL in `.env.example`), theervu-ai 94 (Prisma CLI 8 rc next to `@prisma/client` 7: the client cannot be generated), storeside 70 (ESLint config misses `vitest*.config.ts`; root test run fails offline) |
+| empty (no commits) | elanxzzagent, github-account-picker-test |
+
+The rescan exposed seven scanner bugs, each fixed and tested before re-queuing:
+
+- pnpm fetch timeouts
+- pnpm 12 flags
+- workspace member installs
+- `pnpm` missing from PATH in scripts
+- ESLint linting the `.nexus` cache
+- Prisma 8 has no `generate`
+- setup steps ordered after checks
+
+The other 33 repositories keep their earlier complete scans. Partial ones were reassessed under the
+coverage cap, and the daily cycle rescans them with the fixed scanner.
 
 ## 6. Security and policy
 

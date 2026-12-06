@@ -21,7 +21,7 @@ the "Next step" line whenever work lands. Status: ✅ done and verified · 🟡 
 | 1 | Coverage model: applicable/completed/skipped/timed-out, per-category install/lint/type/test/build/security, coverage %, confidence | ✅ | `intelligence/coverage.py`, `tests/unit/test_scan_coverage.py` |
 | 1 | States queued/cloning/installing/scanning/partial/clean/findings/empty/failed/cancelled | ✅ | job status + `summary.phase` + `summary.result`; `cancelled` for queued jobs (`JobQueue.cancel`) |
 | 1 | Never clean / never 100 when incomplete | ✅ | `capped_health`; stored scans reassessed (`nexus scan --reassess`) |
-| 1 | Verify `13e372b`, rescan the 10 named repositories | ✅ / 🟡 | see §Rescan |
+| 1 | Verify `13e372b`, rescan the 10 named repositories | ✅ | all 10 complete: 8 at 100 % coverage / high confidence, 2 empty (see §Rescan) |
 | 1 | Scheduling: leases, heartbeats, checkpoints, retries, interrupted recovery | ✅ | `orchestrator/queue.py`, `worker._with_heartbeat`, `recover_interrupted_scans` |
 | 1 | Cancel a **running** scan | ✅ | `nexus jobs --cancel ID`, `POST /api/jobs/{id}/cancel`; stops between sandbox steps, stored as `cancelled` (`test_scan_coverage.py`) |
 | 1 | Package-manager compatibility (pnpm 9–12, npm, workspaces) | ✅ | config env vars instead of version-specific flags; workspace members installed by the root |
@@ -51,11 +51,37 @@ the "Next step" line whenever work lands. Status: ✅ done and verified · 🟡 
 
 ## Rescan (Stage 1)
 
-Queued 2026-12-06 after the 39-repository worker exited by itself: jobs #40–#49.
+Queued 2026-12-06 after the 39-repository worker exited by itself (jobs #40–#56). Repositories
+were re-queued whenever a rescan exposed a scanner bug, and the bug was fixed first. The worker was
+only ever paused between jobs (`nexus stop`); no running scan was killed.
 
-_Results are filled in below as they complete._
+| Repository | Before (stored scan) | Final result | Coverage | Confidence | Checks | Health | Actionable findings |
+|---|---|---|---|---|---|---|---|
+| qraftly | partial, 0 % (install timeout) | findings | 100 % | high | 3/3 | 94 | 1: password URL in `.env.example` (probable) |
+| theervu-ai | partial, 0 % (Prisma step) | findings | 100 % | high | 3/3 | 94 | 1: Prisma CLI 8 rc vs `@prisma/client` 7 (real repo defect) |
+| zyrocore | — | clean | 100 % | high | 4/4 | 100 | 0 |
+| sivakumarelango10-6288s-projects-agent | — | clean | 100 % | high | 2/2 | 100 | 0 |
+| SHADOW-HUNT | partial, 14 %, health 88 | clean | 100 % | high | 8/8 | 100 | 0 |
+| SINC-CRM | partial, 38 %, health 92 | clean | 100 % | high | 14/14 | 100 | 0 (an interim TS2305 was a scanner ordering artifact, fixed in `b456510`) |
+| storeside | partial, 43 %, health 66 | findings | 100 % | high | 8/8 | 70 | 3: ESLint `parserOptions.project` misses `vitest*.config.ts`; root test run fails offline |
+| elanxzzagent | failed (clone) | empty | — | none | 0/0 | — | 0 (no commits) |
+| github-account-picker-test | failed (clone) | empty | — | none | 0/0 | — | 0 (no commits) |
+| restaurant | findings, health 67 | clean | 100 % | high | 4/4 | 100 | 0 |
+
+Scanner bugs found and fixed by this rescan:
+
+- pnpm fetch timeouts on a slow link
+- pnpm 12 rejecting `--fetch-retries`
+- workspace members installed one by one with npm (`workspace:*`)
+- `pnpm` missing from PATH inside package scripts
+- ESLint linting NEXUS's own `.nexus` cache
+- Prisma 8 has no `generate`
+- setup steps ordered after checks in workspaces (false TS2305)
 
 ## Next step
 
-Finish the rescan with the network-tolerant install flags, record the table above, then build the
-dashboard triage buttons (Stage 2) and a cooperative cancel for running scans (Stage 1).
+1. After 2026-12-07 02:00, confirm the first scheduled cycle in Notifications → Nightly cycle runs
+   (Stage 18). The daily cycle will gradually rescan the other 33 repositories with the fixed scanner.
+2. Design autonomy modes 1–5 with per-repository policies (Stage 16) on top of `WritePolicy`.
+3. Multi-agent orchestration (Stage 4), then memory (Stage 10).
+4. Split OPERATIONS.md into the remaining handover documents (Stage 17).

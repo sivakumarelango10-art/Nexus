@@ -30,6 +30,8 @@ All notable changes to NEXUS AI. Dates are commit dates (UTC).
   failures caused by the network are recorded as `dependency-install-network` (environment) with
   the real error as evidence.
 - pnpm/yarn/npm workspace members are installed by the root install, not one by one.
+- All setup steps (installs, Prisma generation) run before any check; Prisma CLI/client major
+  mismatches are reported as findings and Prisma 8 (no `generate`) is handled.
 
 ## 2026-12-06
 - `13e372b` fix(scanner): pnpm/yarn installs never ran; empty repos reported as failed
