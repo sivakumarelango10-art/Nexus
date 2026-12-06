@@ -1,0 +1,55 @@
+# NEXUS AI — Data Model
+
+Storage: SQLite at `data/database/nexus.db` (WAL mode), accessed through SQLAlchemy 2.0.
+Every mutating action also writes an `audit_logs` row.
+
+## 1. Implemented in Phase 1
+
+### `repositories`
+One row per repository ever seen. Never deleted — a repository that disappears is marked
+`access_status = 'missing'` so history and relationships survive.
+
+| Column | Notes |
+|---|---|
+| `id` (PK) | GitHub's numeric repository id (stable across renames) |
+| `full_name` (unique), `name`, `owner`, `html_url`, `description`, `homepage`, `topics` (JSON) | |
+| `visibility`, `is_private`, `is_fork`, `is_archived`, `is_disabled`, `is_template` | |
+| `default_branch`, `primary_language`, `size_kb`, `stargazers` | |
+| `open_issues` | Issues only (GitHub's count minus open PRs, when PRs are known) |
+| `open_pr_count`, `branch_count`, `workflow_count` | Enrichment; NULL = not yet known |
+| `default_branch_protected` | From `GET /repos/:o/:r/branches/:branch` (`protected` flag) |
+| `last_commit_sha`, `last_commit_at`, `last_commit_message` | Tip of default branch |
+| `pushed_at`, `github_created_at`, `github_updated_at` | |
+| `can_push`, `can_admin` | NULL when unknown (anonymous mode) → treated as read-only |
+| `category`, `category_confidence`, `category_reasons` (JSON) | Deterministic rules |
+| `operational_class`, `operational_reasons` (JSON) | active_development, stable_production, experimental, archived, read_only, restricted, nexus_created |
+| `classification_override` | Owner override; wins over the computed class |
+| `access_status` | `accessible` or `missing` |
+| `enrichment_status`, `enriched_at` | `pending` / `complete` / `failed` |
+| `first_seen_at`, `last_seen_at` | |
+
+### `repository_languages`
+`(repository_id, language)` → `bytes`. Replaced on each enrichment.
+
+### `discovery_runs`
+`id, started_at, finished_at, status (running|succeeded|failed), auth_mode, scope
+(authenticated_all|public_only), login, repos_seen, repos_new, repos_missing, repos_enriched,
+api_calls, rate_limit_remaining, error`.
+
+### `audit_logs`
+`id, created_at, actor, action, target, details (JSON, redacted), prev_hash, hash`.
+`hash = sha256(prev_hash ‖ canonical_json(created_at, actor, action, target, details))`.
+
+## 2. Planned (by phase)
+
+| Phase | Tables |
+|---|---|
+| 2 | `repository_dependencies`, `repository_scans`, `scan_findings` (severity, confidence: confirmed/probable/smell/info), `repository_health` |
+| 3 | `ai_provider_usage` (provider, model, key_slot, tokens, latency, outcome), `ai_benchmarks` |
+| 4–5 | `agent_jobs` (state machine + checkpoint JSON), `agent_events`, `repository_tasks`, `patches`, `repository_commits`, `pull_requests` |
+| 6 | `merge_decisions` (validated diff hash, head SHA, checks snapshot, decision, reasons) |
+| 7 | `project_ideas`, `created_projects`, `project_roadmaps` |
+| 9 | `daily_contributions`, `scheduler_runs` |
+| 9 | `memory_documents` + FTS5 virtual table |
+
+Relationship goal: scan → finding → task → job → patch → commit → PR → merge decision, all joinable.
