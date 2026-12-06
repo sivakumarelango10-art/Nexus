@@ -26,6 +26,8 @@ the "Next step" line whenever work lands. Status: ✅ done and verified · 🟡 
 | 1 | Cancel a **running** scan | ✅ | `nexus jobs --cancel ID`, `POST /api/jobs/{id}/cancel`; stops between sandbox steps, stored as `cancelled` (`test_scan_coverage.py`) |
 | 1 | Package-manager compatibility (pnpm 9–12, npm, workspaces) | ✅ | config env vars instead of version-specific flags; workspace members installed by the root |
 | 1 | Shared, integrity-checked dependency cache for slow networks | ⬜ | must not let one repository's container write into another's cache |
+| 1 | Fleet state of every repository (fresh/partial/empty/failed/legacy/outdated/running/never) and refresh of the stale ones | ✅ code / ⏳ refresh | `intelligence/fleet.py`, `nexus fleet [--refresh]`, `GET /api/fleet`, `tests/unit/test_fleet.py`. 2026-12-07 01:34 local: 43 repositories: 9 fresh (6 clean, 3 findings), 2 partial, 2 empty, 30 legacy; 34 scans queued for the 02:00 cycle. Results recorded here only once the cycle has run |
+| 1 | Qraftly, Theervu AI, Storeside findings investigated with evidence-backed proposals (no repository modified) | ✅ | `docs/FLEET_FINDINGS.md`: qraftly = scanner false positive (fixed `52abd6f`); theervu-ai = unused Prisma 7/8 mismatch (2 proposals); storeside = ESLint lint-scope gap, reclassified low (`0b3663c`) + repo proposal; storeside root test = stale-scan artifact (rescan #92) |
 | 2 | Security findings with evidence | ✅ | `secrets_scan.classify`, `ScanFinding.evidence` |
 | 2 | False-positive / accepted-risk management | ✅ | `intelligence/triage.py`; CLI, API, dashboard form via `/control/findings` (e2e: triage round-trip, cross-origin refused) |
 | 3 | AI routing/failover without quota evasion | ✅ | `ai/router.py` (`NEXUS_AI_QUOTA_SCOPE`), `tests/unit/test_ai_router.py` |
@@ -87,5 +89,5 @@ Scanner bugs found and fixed by this rescan:
 
 1. After 2026-12-07 02:00, confirm the first scheduled cycle in Notifications → Nightly cycle runs
    (Stage 18). The daily cycle will gradually rescan the other 33 repositories with the fixed scanner.
-2. Fleet reconciliation and evidence-backed proposals for qraftly, theervu-ai, storeside; then the approval-pipeline failure scenarios.
+2. Record the fleet rescan results (34 queued scans) from the cycle's records; then the approval-pipeline failure scenarios.
 3. Split OPERATIONS.md into the remaining handover documents (Stage 17).

@@ -2,6 +2,19 @@
 
 All notable changes to NEXUS AI. Dates are commit dates (UTC).
 
+## Unreleased: fleet (2026-12-07)
+
+### Added
+- Fleet scan state for every repository (`nexus fleet [--refresh]`, `GET /api/fleet`): fresh, partial,
+  empty, failed, legacy, outdated, running, never; `--refresh` queues scans for the stale ones.
+- `docs/FLEET_FINDINGS.md`: evidence and repair proposals for the Qraftly, Theervu AI and Storeside
+  findings (no repository modified).
+
+### Fixed
+- A Neon `npg_` prefix before a placeholder password is a placeholder (Qraftly false positive).
+- A typescript-eslint "file not found in any of the provided project(s)" parse error is a low
+  `outside-tsconfig` lint finding, not high/confirmed broken code (Storeside).
+
 ## Unreleased: long-term memory (2026-12-07)
 
 ### Added
