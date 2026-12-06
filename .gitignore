@@ -9,7 +9,7 @@ secrets/
 # --- Runtime data (local state, cloned repos, logs) ---
 data/*
 !data/.gitkeep
-workspace/
+/workspace/
 
 # --- Python ---
 .venv/

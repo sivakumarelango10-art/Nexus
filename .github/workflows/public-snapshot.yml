@@ -13,7 +13,7 @@ jobs:
     timeout-minutes: 10
     env:
       GITHUB_AUTH_MODE: anonymous
-      NEXUS_DATA_DIR: ${{ runner.temp }}/nexus-data
+      NEXUS_DATA_DIR: ${{ github.workspace }}/.nexus-data
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
