@@ -530,6 +530,74 @@ def _autonomy_cmd(settings: Settings, db: Database, args: argparse.Namespace) ->
     return 1
 
 
+async def _agents_cmd(settings: Settings, db: Database, args: argparse.Namespace) -> int:
+    from nexus.agents import workflows
+    from nexus.agents.roles import AGENTS, ROLE_TITLES
+    from nexus.agents.store import AgentStore
+    from nexus.db.models import AgentGoal
+    from nexus.orchestrator.worker import Services
+
+    if args.action == "roles":
+        for role, agent in AGENTS.items():
+            print(f"{ROLE_TITLES[role]:<22} {agent.description}")
+        return 0
+    if args.action in ("review", "repair"):
+        if not args.target:
+            print("error: give a repository", file=sys.stderr)
+            return 2
+        kind = "repo_review" if args.action == "review" else "repair"
+        params = {"rescan": True} if args.rescan else {}
+        if args.finding is not None:
+            params["finding_id"] = args.finding
+        goal_id, created = workflows.start_goal(settings, db, kind, _full(settings, args.target),
+                                                requested_by="cli", params=params)
+        print(f"goal {goal_id} {'created' if created else 'already active'} ({kind})")
+        if not args.run:
+            print("run it with `nexus agents run` (or the next daily cycle)")
+            return 0
+    if args.action in ("run", "review", "repair"):
+        services = Services(settings, db)
+        try:
+            runtime = workflows.build_runtime(
+                settings, db, services,
+                concurrency=args.concurrency or settings.agent_concurrency)
+            stats = await runtime.run(until_idle=True)
+        finally:
+            await services.aclose()
+        print(json.dumps(stats))
+        return 0 if not stats.get("failed") else 1
+    if args.action == "cancel":
+        if not args.target or len(args.reason.strip()) < 5:
+            print("error: give a goal id and --reason (5+ characters)", file=sys.stderr)
+            return 2
+        print(AgentStore(db).cancel_goal(int(args.target), "cli", args.reason))
+        return 0
+    if args.action == "show":
+        if not args.target:
+            print("error: give a goal id", file=sys.stderr)
+            return 2
+        with db.session() as s:
+            goal = s.get(AgentGoal, int(args.target))
+            if goal is None:
+                print("no such goal", file=sys.stderr)
+                return 2
+            print(f"goal {goal.id} {goal.kind} {goal.target}: {goal.status} "
+                  f"(AI calls {goal.ai_calls_used}/{goal.ai_calls_budget})")
+            print(json.dumps(goal.summary, indent=2, default=str))
+        for t in workflows.task_rows(db, int(args.target)):
+            print(f"  #{t['id']:<5} {t['role']:<14} {t['step']:<18} {t['status']:<10} "
+                  f"after {t['depends_on']} {('- ' + t['error'][:100]) if t['error'] else ''}")
+        return 0
+    with db.session() as s:  # status
+        goals = list(s.scalars(select(AgentGoal).order_by(AgentGoal.id.desc()).limit(15)))
+        for g in goals:
+            print(f"#{g.id:<5} {g.kind:<12} {g.status:<10} {g.target or '-':<45} "
+                  f"{g.summary.get('result', '') if g.summary else ''}")
+    if not goals:
+        print("no agent goals yet")
+    return 0
+
+
 def _full(settings: Settings, repo: str) -> str:
     return repo if "/" in repo else f"{settings.github_owner}/{repo}"
 
@@ -638,6 +706,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("id", type=int, nargs="?", default=None)
     ap.add_argument("--all", action="store_true", help="list: include decided approvals")
     ap.add_argument("--reason", default="", help="why (required; audited)")
+    ag = sub.add_parser("agents", help="multi-agent goals: roles | review | repair | run | "
+                                       "status | show | cancel")
+    ag.add_argument("action", choices=["roles", "review", "repair", "run", "status", "show",
+                                       "cancel"], nargs="?", default="status")
+    ag.add_argument("target", nargs="?", default=None,
+                    help="repository (review/repair) or goal id (show/cancel)")
+    ag.add_argument("--finding", type=int, default=None, help="repair: this finding id")
+    ag.add_argument("--rescan", action="store_true", help="review: scan even if a fresh "
+                                                          "scan exists")
+    ag.add_argument("--run", action="store_true", help="review/repair: run the agents now")
+    ag.add_argument("--concurrency", type=int, default=None)
+    ag.add_argument("--reason", default="", help="cancel: why (audited)")
     srv = sub.add_parser("serve", help="run the local API")
     srv.add_argument("--port", type=int, default=None)
     args = parser.parse_args(argv)
@@ -701,6 +781,8 @@ def main(argv: list[str] | None = None) -> int:
             return asyncio.run(_ops(settings, db, args))
         if args.command in ("autonomy", "approvals"):
             return _autonomy_cmd(settings, db, args)
+        if args.command == "agents":
+            return asyncio.run(_agents_cmd(settings, db, args))
         if args.command in ("ideas", "create"):
             return asyncio.run(_creator(settings, db, args))
         if args.command in ("repair", "merge-pending", "fixture"):

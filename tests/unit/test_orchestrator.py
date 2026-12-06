@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 
 from nexus.core.policy import PolicyViolation
-from nexus.db.models import Job, Repository
+from nexus.db.models import AgentGoal, Job, Repository
 from nexus.db.session import Database
 from nexus.orchestrator.queue import ClaimedJob, JobQueue
 from nexus.orchestrator.worker import Services, plan_daily_cycle, run_worker
@@ -91,6 +91,9 @@ def test_daily_cycle_plan(tmp_path: Path, db: Database) -> None:
     kinds = [k for k, _ in jobs]
     assert kinds.count("discover") == 1 and kinds.count("scan") == 2
     assert ("scan", f"{OWNER}/nexus-sandbox-fixture") in jobs  # write-scope repos first
-    assert [t for k, t in jobs if k == "repair"] == [f"{OWNER}/nexus-sandbox-fixture"]
+    with db.session() as s:  # repairs are agent goals, run by one `agents` job
+        goals = [(g.kind, g.target) for g in s.query(AgentGoal)]
+    assert goals == [("repair", f"{OWNER}/nexus-sandbox-fixture")]
+    assert kinds.count("agents") == 1 and "repair" not in kinds
     assert "create_project" in kinds and "merge_pending" in kinds
     assert plan_daily_cycle(settings, db) == []  # idempotent while jobs are active

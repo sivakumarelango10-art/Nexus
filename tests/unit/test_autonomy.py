@@ -14,7 +14,7 @@ from nexus.autonomy.approvals import ApprovalError, ApprovalRequest
 from nexus.autonomy.control import kill_switch
 from nexus.core.policy import AutonomyError, AutonomyPolicy, PolicyViolation, WritePolicy
 from nexus.core.policy.autonomy import MODE_DEFAULTS
-from nexus.db.models import Approval, AuditLog, Job, RepairJob, Repository, ScanFinding
+from nexus.db.models import AgentGoal, Approval, AuditLog, Job, RepairJob, Repository, ScanFinding
 from nexus.db.session import Database
 from nexus.orchestrator.queue import JobQueue
 from nexus.orchestrator.worker import plan_daily_cycle
@@ -409,17 +409,20 @@ def test_planner_follows_the_policy(tmp_path: Path, db: Database) -> None:
     AutonomyPolicy(settings, db).set_repository(f"{OWNER}/assisted", "test", WHY,
                                                 fields={"mode": 3})
     plan_daily_cycle(settings, db)
-    with db.session() as s:
-        repairs = sorted(t or "" for t in s.scalars(select(Job.target).where(
-            Job.kind == "repair")))
+    with db.session() as s:  # repairs are agent goals
+        repairs = sorted(t or "" for t in s.scalars(select(AgentGoal.target).where(
+            AgentGoal.kind == "repair")))
     # fixture (mode 5) and the assisted repo (mode 3: local proposals only); never the default
     assert repairs == [f"{OWNER}/assisted", FIXTURE]
     WritePolicy(settings, db).autonomy.set_global("test", "observe only", mode=1)
     JobQueue(db).cancel_queued()
+    with db.session() as s:
+        s.query(AgentGoal).delete()
     plan_daily_cycle(settings, db)
     with db.session() as s:
         queued = list(s.scalars(select(Job.kind).where(Job.status == "queued")))
-    assert "repair" not in queued and "scan" in queued
+        goals = list(s.scalars(select(AgentGoal.id)))
+    assert "agents" not in queued and goals == [] and "scan" in queued
 
 
 # ------------------------------------------------------------------ API

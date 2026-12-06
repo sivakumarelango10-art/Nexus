@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import or_, select
 
 from nexus import __version__, audit
+from nexus.agents.workflows import agents_overview, goal_detail
 from nexus.config import Settings
 from nexus.db.models import (
     Approval,
@@ -177,9 +178,17 @@ class DecisionIn(BaseModel):
     reason: str = ""
 
 
+class GoalIn(BaseModel):
+    kind: str
+    repository: str
+    finding_id: int | None = None
+    rescan: bool = False
+    reason: str = ""
+
+
 AGENT_STATES = {"discover": "discovering", "scan": "scanning", "repair": "repairing",
                 "merge_pending": "reviewing", "create_project": "creating",
-                "approval": "repairing"}
+                "approval": "repairing", "agents": "coordinating"}
 
 
 def build_state(settings: Settings, database: Database) -> dict[str, Any]:
@@ -221,6 +230,7 @@ def build_state(settings: Settings, database: Database) -> dict[str, Any]:
             },
             "notifications": notify_summary(database),
             "autonomy": _autonomy_brief(settings, database),
+            "agents": agents_overview(database),
         }
 
 
@@ -627,6 +637,62 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
                                                 {"approval_id": approval_id}, priority=5)
             worker_pid = (worker_launcher or spawn_worker)(settings, database)
         return {"approval": row, "job_id": job_id, "worker_started": worker_pid is not None}
+
+    @app.get("/api/agents")
+    def agents() -> dict[str, Any]:
+        return agents_overview(database)
+
+    @app.get("/api/agents/goals/{goal_id}")
+    def agent_goal(goal_id: int) -> dict[str, Any]:
+        detail = goal_detail(database, goal_id)
+        if detail is None:
+            raise HTTPException(404, "no such goal")
+        return detail
+
+    @app.post("/api/agents/goals")
+    def start_agent_goal(body: GoalIn,
+                         x_nexus_token: str | None = Header(default=None)) -> dict[str, Any]:
+        from nexus.agents.workflows import start_goal
+        from nexus.autonomy.control import spawn_worker
+        from nexus.orchestrator.queue import JobQueue
+
+        require_token(x_nexus_token)
+        if len(body.reason.strip()) < 5:
+            raise HTTPException(400, "a reason of at least 5 characters is required")
+        if body.kind not in ("repo_review", "repair"):
+            raise HTTPException(400, "kind must be repo_review or repair")
+        with database.session() as s:
+            repo = s.scalars(select(Repository).where(
+                Repository.full_name == body.repository)).first()
+            if repo is None:
+                raise HTTPException(404, "repository is not in the inventory")
+            full = repo.full_name
+        params: dict[str, Any] = {"reason": body.reason.strip()[:300]}
+        if body.finding_id is not None:
+            params["finding_id"] = body.finding_id
+        if body.rescan:
+            params["rescan"] = True
+        goal_id, created = start_goal(settings, database, body.kind, full,
+                                      requested_by="dashboard", params=params)
+        job_id = JobQueue(database).enqueue("agents", priority=40, max_attempts=2)
+        worker_pid = (worker_launcher or spawn_worker)(settings, database)
+        return {"goal_id": goal_id, "created": created, "job_id": job_id,
+                "worker_started": worker_pid is not None}
+
+    @app.post("/api/agents/goals/{goal_id}/cancel")
+    def cancel_agent_goal(goal_id: int, body: ReasonIn,
+                          x_nexus_token: str | None = Header(default=None)) -> dict[str, Any]:
+        from nexus.agents.store import AgentStore
+
+        require_token(x_nexus_token)
+        if len(body.reason.strip()) < 5:
+            raise HTTPException(400, "a reason of at least 5 characters is required")
+        result = AgentStore(database).cancel_goal(goal_id, "dashboard", body.reason.strip())
+        if result == "missing":
+            raise HTTPException(404, "no such goal")
+        if result not in ("requested",):
+            raise HTTPException(409, f"goal is already {result}")
+        return {"goal_id": goal_id, "result": result}
 
     @app.get("/api/autonomy/history")
     def autonomy_history(limit: int = Query(default=50, ge=1, le=500)) -> list[dict[str, Any]]:

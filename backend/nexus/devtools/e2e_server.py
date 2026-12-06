@@ -10,13 +10,28 @@ import argparse
 import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import uvicorn
 
 from nexus import audit
+from nexus.agents.messages import (
+    DevOpsReport,
+    DocReport,
+    PatchProposal,
+    RepairStarted,
+    ResearchBrief,
+    ReviewVerdict,
+    SecurityReport,
+    VerificationReport,
+    encode,
+)
 from nexus.api.app import create_app
 from nexus.config import Settings
 from nexus.db.models import (
+    AgentGoal,
+    AgentMessage,
+    AgentTask,
     Approval,
     CycleRun,
     Job,
@@ -143,6 +158,7 @@ def seed(settings: Settings, db: Database) -> None:
                        status="rejected", requested_by="repair", decided_by="e2e",
                        decided_at=now - timedelta(minutes=2), reason="wait for the release",
                        expires_at=expires, created_at=now - timedelta(minutes=3)))
+        _seed_agents(s, now)
         audit.append(s, "e2e", "seeded", None, {"repos": len(REPOS)})
         s.add(CycleRun(trigger="scheduled", status="succeeded", pid=1,
                        started_at=now - timedelta(hours=10), heartbeat_at=now - timedelta(hours=9),
@@ -183,6 +199,95 @@ def seed(settings: Settings, db: Database) -> None:
                                            next_attempt_at=now + timedelta(days=1),
                                            last_error="toast failed" if status != "sent"
                                            else None))
+
+
+def _seed_agents(s: Any, now: datetime) -> None:
+    """One finished repair goal (every agent, typed messages) and one review in progress."""
+    fixture = f"{OWNER}/nexus-sandbox-fixture"
+    done = AgentGoal(kind="repair", target=fixture, status="succeeded", requested_by="planner",
+                     ai_calls_used=2, ai_calls_budget=8,
+                     summary={"result": "merged", "verdict": "approve",
+                              "tasks": {"succeeded": 8}, "ai_calls": 2},
+                     created_at=now - timedelta(minutes=40), started_at=now - timedelta(
+                         minutes=40), finished_at=now - timedelta(minutes=30))
+    s.add(done)
+    s.flush()
+    steps = [("manager", "plan", {"status": "planned"}),
+             ("research", "repair_brief", {"findings": 1, "history": 0}),
+             ("developer", "patch", {"applied": True, "model": "qwen3:4b"}),
+             ("tester", "verify", {"passed": True, "ran": True}),
+             ("security", "check_patch", {"verdict": "pass"}),
+             ("reviewer", "review_patch", {"verdict": "approve"}),
+             ("devops", "route", {"status": "merged"}),
+             ("documentation", "record", {"path": "data/reports/agents/goal-1-repair.md"})]
+    previous: int | None = None
+    ids: list[int] = []
+    for role, step, output in steps:
+        task = AgentTask(goal_id=done.id, role=role, step=step, status="succeeded",
+                         depends_on=[previous] if previous else [], attempts=1, output=output,
+                         started_at=now - timedelta(minutes=39),
+                         finished_at=now - timedelta(minutes=31))
+        s.add(task)
+        s.flush()
+        previous = task.id
+        ids.append(task.id)
+    context = {"full_name": fixture, "repo_id": 5, "default_branch": "main", "private": False,
+               "size_kb": 1, "finding": {"tool": "ruff", "rule": "F821", "severity": "high",
+                                         "message": "Undefined name `totl`",
+                                         "path": "calc/stats.py", "line": 9},
+               "fingerprint": "fp5", "scan_head": "a" * 40, "baseline": ["fp5"],
+               "baseline_coverage": 1.0, "related": [], "category": "lint"}
+    digest = "e" * 64
+    messages = [
+        (ids[0], "manager", RepairStarted(repair_job_id=1, finding_id=5, context=context)),
+        (ids[1], "research", ResearchBrief(repository=fixture, facts={"language": "Python"},
+                                           notes=["no earlier attempts at this finding"])),
+        (ids[2], "developer", PatchProposal(repair_job_id=1, attempt=1, applied=True,
+                                            diff_hash=digest, files=1, lines=2,
+                                            risk_tier="low", model="qwen3:4b",
+                                            explanation="Use the defined variable `total`.")),
+        (ids[3], "tester", VerificationReport(repair_job_id=1, attempt=1, passed=True,
+                                              diff_hash=digest, target_fixed=True,
+                                              coverage=1.0, baseline_coverage=1.0)),
+        (ids[4], "security", SecurityReport(repository=fixture, subject="patch", verdict="pass",
+                                            repair_job_id=1, diff_hash=digest)),
+        (ids[5], "reviewer", ReviewVerdict(subject="patch", verdict="approve", repair_job_id=1,
+                                           diff_hash=digest, ai_model="qwen3:4b",
+                                           independent_model=False)),
+        (ids[6], "devops", DevOpsReport(repository=fixture, subject="patch", status="merged",
+                                        outcome={"job_id": 1, "status": "merged"})),
+        (ids[7], "documentation", DocReport(path="data/reports/agents/goal-1-repair.md")),
+    ]
+    for task_id, role, message in messages:
+        type_name, payload = encode(message)
+        s.add(AgentMessage(goal_id=done.id, sender_task_id=task_id, sender_role=role,
+                           type=type_name, payload=payload, dedupe_key=f"t{task_id}:{type_name}:",
+                           created_at=now - timedelta(minutes=35)))
+    review = AgentGoal(kind="repo_review", target=f"{OWNER}/orbit-api", status="running",
+                       active_key=f"repo_review:{OWNER}/orbit-api".lower(),
+                       requested_by="dashboard", ai_calls_budget=4,
+                       created_at=now - timedelta(minutes=3), started_at=now - timedelta(minutes=3))
+    s.add(review)
+    s.flush()
+    plan = AgentTask(goal_id=review.id, role="manager", step="plan", status="succeeded",
+                     attempts=1, output={"status": "planned"})
+    s.add(plan)
+    s.flush()
+    research = AgentTask(goal_id=review.id, role="research", step="collect", status="succeeded",
+                         depends_on=[plan.id], attempts=1)
+    s.add(research)
+    s.flush()
+    scan = AgentTask(goal_id=review.id, role="analyst", step="scan", status="running",
+                     depends_on=[research.id], attempts=1, lease_owner="e2e",
+                     resources=[f"clone:{OWNER}/orbit-api".lower()],
+                     started_at=now - timedelta(minutes=1),
+                     lease_expires_at=now + timedelta(days=1))
+    s.add(scan)
+    s.add(AgentTask(goal_id=review.id, role="devops", step="inspect_ci", status="succeeded",
+                    depends_on=[research.id], attempts=1))
+    s.flush()
+    s.add(AgentTask(goal_id=review.id, role="architect", step="profile", status="waiting",
+                    depends_on=[scan.id]))
 
 
 def main() -> None:

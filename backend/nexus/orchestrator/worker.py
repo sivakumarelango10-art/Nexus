@@ -231,10 +231,19 @@ async def h_approval(sv: Services, job: ClaimedJob) -> dict[str, Any]:
     return {"approval_id": approval_id, "kind": row["kind"], "ok": ok, **result}
 
 
+async def h_agents(sv: Services, job: ClaimedJob) -> dict[str, Any]:
+    """Run every active agent goal until there is nothing left to do now."""
+    from nexus.agents.workflows import build_runtime
+
+    runtime = build_runtime(sv.settings, sv.db, sv)
+    return await runtime.run(until_idle=True,
+                             max_seconds=float(job.params.get("max_seconds", 6 * 3600)))
+
+
 HANDLERS: dict[str, Handler] = {
     "discover": h_discover, "scan": h_scan, "repair": h_repair,
     "merge_pending": h_merge_pending, "create_project": h_create_project,
-    "approval": h_approval,
+    "approval": h_approval, "agents": h_agents,
 }
 NON_RETRYABLE = (PolicyViolation, ValueError)
 
@@ -375,12 +384,20 @@ def plan_daily_cycle(settings: Settings, db: Database) -> list[int]:
                                           r.last_scanned_at or datetime.min.replace(tzinfo=UTC)))
     for repo in oldest[: settings.daily_scan_limit]:
         ids.append(queue.enqueue("scan", repo.full_name, priority=50))
-    repairing = []
+    # Repairs are agent goals (manager → research → developer → tester → security →
+    # reviewer → devops → documentation); one `agents` job runs every active goal.
+    from nexus.agents.workflows import active_goal_count, start_goal
+
+    repairing, new_goals = [], 0
     for repo in repos:
         pol = effective.get(repo.full_name.lower())
         if pol is not None and pol.permission("propose_patch") == "allow":
             repairing.append(repo.full_name)
-            ids.append(queue.enqueue("repair", repo.full_name, priority=60, delay_s=1))
+            _goal, created = start_goal(settings, db, "repair", repo.full_name,
+                                        requested_by="planner")
+            new_goals += int(created)
+    if active_goal_count(db):
+        ids.append(queue.enqueue("agents", priority=60, delay_s=1, max_attempts=2))
     ids.append(queue.enqueue("merge_pending", priority=70))
     with db.session() as s:
         approved = list(s.scalars(select(Approval.id).where(Approval.status == "approved")))
@@ -394,6 +411,7 @@ def plan_daily_cycle(settings: Settings, db: Database) -> list[int]:
     with db.session() as s:
         audit.append(s, ACTOR, "cycle.planned", None, {
             "jobs": len([i for i in ids if i]), "repair_candidates": len(repairing),
+            "repair_goals_started": new_goals,
             "approvals_expired": expired, "approved_waiting": len(approved)})
     return [i for i in ids if i]
 
