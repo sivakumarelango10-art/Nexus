@@ -142,7 +142,7 @@ test("notification centre: unread badge, delivery status and acknowledge round-t
   void consoleErrors;
   await page.goto("/notifications");
   await ready(page);
-  const badge = page.locator(".nav-badge");
+  const badge = page.locator(".nav-link[href='/notifications'] .nav-badge");
   await expect(badge).toHaveText("3"); // seeded: CRITICAL, ERROR, WARNING unread
   await expect(badge).toHaveAttribute("data-severity", "CRITICAL");
   const list = page.locator("[data-panel='notifications']");
@@ -251,4 +251,88 @@ test("finding triage is refused from another origin and validated", async ({ req
   const direct = await request.post(`${API}/api/findings/1/triage`,
     { data: { status: "false_positive", reason: "no token here" } });
   expect(direct.status()).toBe(401);
+});
+
+test("autonomy: approve a pending pull request with a reason; badge and list update", async ({
+  page, request, consoleErrors }) => {
+  void consoleErrors;
+  await page.goto("/autonomy");
+  await ready(page);
+  const badge = page.locator(".nav-link[href='/autonomy'] .nav-badge");
+  await expect(badge).toHaveText("2");
+  const panel = page.locator("[data-panel='approvals']");
+  await expect(panel.locator("[data-approval-status='pending']")).toHaveCount(2);
+  const card = panel.locator("[data-approval-kind='open_pr']");
+  await expect(card).toContainText("risk medium");
+  await card.getByText("Diff (pinned: this exact change)").click();
+  await expect(card.locator(".diff")).toContainText("15.0.4");
+  const group = card.getByRole("group");
+  await expect(group.getByRole("button", { name: "Approve" })).toBeDisabled(); // reason first
+  await group.getByLabel("Reason (kept in the audit log)").fill("patched version, CI will run");
+  await group.getByRole("button", { name: "Approve" }).click();
+  await expect(page.locator("[data-autonomy-message]")).toContainText("Approved #");
+  await expect(panel.locator("[data-approval-status='pending']")).toHaveCount(1);
+  await expect(badge).toHaveText("1");
+  const all = await (await request.get(`${API}/api/approvals`)).json() as { kind: string;
+    status: string }[];
+  expect(all.find((a) => a.kind === "open_pr")?.status).toBe("approved");
+  const jobs = await (await request.get(`${API}/api/jobs`)).json() as { kind: string }[];
+  expect(jobs.some((j) => j.kind === "approval")).toBe(true); // queued for the worker
+});
+
+test("autonomy: repository policy is changed and audited", async ({ page, consoleErrors }) => {
+  void consoleErrors;
+  await page.goto("/autonomy");
+  await ready(page);
+  const table = page.locator("[data-panel='repo-policies']");
+  await table.getByRole("button", { name: "lumen-ai" }).click();
+  const editor = page.locator("[data-panel='policy-editor']");
+  await expect(editor).toContainText("3 · Assist");
+  await editor.getByLabel("Mode").selectOption("1");
+  await editor.getByLabel("Reason (kept in the audit log)").fill("pause this repo for now");
+  await editor.getByRole("button", { name: "Save" }).click();
+  await expect(page.locator("[data-autonomy-message]")).toContainText("Saved the policy");
+  await expect(table.locator("tr", { hasText: "lumen-ai" })).toContainText("1 · Observe");
+  await expect(page.locator("[data-panel='autonomy-history']"))
+    .toContainText("pause this repo for now");
+});
+
+test("autonomy actions are refused from another origin and validated", async ({ request }) => {
+  const cross = await request.post("/control/autonomy", {
+    headers: { Origin: "http://evil.example" }, data: { action: "kill", reason: "from evil" } });
+  expect(cross.status()).toBe(403);
+  for (const data of [{ action: "global", mode: 9, reason: "bad mode" },
+    { action: "repo", repo: "../../etc", reason: "path", fields: {} },
+    { action: "repo", repo: "a/b", reason: "bad field", fields: { colour: "red" } },
+    { action: "decide", id: "1; drop", decision: "approve", reason: "x" },
+    { action: "teleport", reason: "unknown action" }]) {
+    expect((await request.post("/control/autonomy", { data })).status(), JSON.stringify(data))
+      .toBe(400);
+  }
+  const noReason = await request.post("/control/autonomy",
+    { data: { action: "global", mode: 3, reason: "" } });
+  expect(noReason.status()).toBe(400); // the API requires a reason too
+  const direct = await request.post(`${API}/api/autonomy/kill`, { data: { reason: "no token" } });
+  expect(direct.status()).toBe(401);
+});
+
+test("autonomy: kill switch needs confirmation, stops the agent and lowers the limit", async ({
+  page, request, consoleErrors }) => {
+  void consoleErrors;
+  await page.goto("/autonomy");
+  await ready(page);
+  const kill = page.locator("[data-panel='autonomy-kill']");
+  await kill.getByRole("button", { name: "Engage kill switch…" }).click();
+  const confirm = kill.getByRole("group", { name: "Confirm kill switch" });
+  await expect(confirm.getByRole("button", { name: "Confirm" })).toBeDisabled();
+  await confirm.getByLabel("Reason (kept in the audit log)").fill("end-to-end kill switch test");
+  await confirm.getByRole("button", { name: "Confirm" }).click();
+  await expect(page.locator("[data-agent-state]")).toHaveAttribute("data-agent-state", "stopped");
+  await expect(kill.locator("[data-kill-state]")).toHaveAttribute("data-kill-state", "engaged");
+  await expect(kill).toContainText("1 · Observe");
+  await expect(kill).toContainText("Before kill switch");
+  // restore for any later test: resume, then raise the limit again (an explicit act)
+  expect((await request.post("/control/resume")).status()).toBe(200);
+  expect((await request.post("/control/autonomy",
+    { data: { action: "global", mode: 5, reason: "restore after test" } })).status()).toBe(200);
 });

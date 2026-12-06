@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { Empty, Skeleton } from "@/components/Lists";
 import { Panel } from "@/components/Panel";
 import { StatusPill } from "@/components/StatusPill";
@@ -38,7 +39,8 @@ export default function Security() {
           policy.status === "error" ? <Empty>{`Could not load policy: ${policy.error}`}</Empty> : (
             <dl className="facts">
               <dt>Write scope</dt><dd>{policy.data.write_scope.join(", ")}</dd>
-              <dt>Automatic merge</dt><dd>{policy.data.auto_merge ? "low-risk, verified, SHA-pinned only" : "disabled"}</dd>
+              <dt>Automatic merge</dt><dd>{policy.data.auto_merge ? "private fixture only: low-risk, verified, SHA-pinned; real repositories need your approval" : "disabled: every merge needs your approval"}</dd>
+              <dt>Autonomy modes</dt><dd><Link href="/autonomy">Autonomy &amp; approvals</Link></dd>
               <dt>Daily PR cap</dt><dd className="num">{policy.data.max_prs_per_day}</dd>
               <dt>New repositories</dt><dd>{policy.data.max_new_repos_per_week}/week, {policy.data.new_repo_visibility}</dd>
               <dt>Sandbox</dt><dd>{policy.data.sandbox.cpus} CPU · {policy.data.sandbox.memory} · {policy.data.sandbox.timeout_s}s, no network for code</dd>

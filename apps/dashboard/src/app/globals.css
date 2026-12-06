@@ -273,6 +273,33 @@ code { font-family: "Cascadia Code", "JetBrains Mono", ui-monospace, monospace; 
 .pill-scanning { color: var(--warn); border-color: rgba(245, 158, 11, 0.4); }
 .pill-not_applicable, .pill-empty { color: var(--muted); }
 
+/* ---------------------------------------------------------------- autonomy */
+.pill-allow, .pill-approved, .pill-executed { color: var(--good); border-color: rgba(52, 211, 153, 0.4); }
+.pill-approval, .pill-awaiting_approval, .pill-expired { color: var(--warn);
+  border-color: rgba(245, 158, 11, 0.4); }
+.pill-deny, .pill-rejected { color: var(--bad); border-color: rgba(248, 113, 113, 0.4); }
+.form-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px 14px; }
+.form-grid label { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
+.form-grid select, .autonomy-form select { font: inherit; font-size: 13px; color: var(--text);
+  background: var(--bg-2); border: 1px solid var(--line-2); border-radius: 8px; padding: 5px 8px; }
+.facts.compact { grid-template-columns: 140px minmax(0, 1fr); gap: 6px 12px; font-size: 13px; }
+.op-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; font-size: 12px; }
+.op-list li { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.cat-set { border: 1px solid var(--line); border-radius: 8px; margin: 0; padding: 8px 10px;
+  display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; }
+.cat-set legend { color: var(--muted); padding: 0 4px; }
+.check { display: inline-flex; gap: 6px; align-items: center; }
+.approval details summary { cursor: pointer; font-size: 12px; color: var(--muted); }
+.approval .diff { max-height: 220px; margin-top: 6px; }
+.approval-title { overflow-wrap: anywhere; }
+.matrix td, .matrix th { text-align: left; }
+.matrix th:first-child { width: 150px; }
+.history-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 72px; }
+.reason { flex: 1 1 200px; min-width: 0; width: auto; }
+.scroll.mid { height: 380px; }
+.approval-cards { grid-template-columns: repeat(auto-fill, minmax(400px, 1fr)); }
+.approval .triage-form .reason { flex-basis: 160px; }
+
 /* ---------------------------------------------------------------- responsive */
 @media (max-width: 1100px) {
   .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }

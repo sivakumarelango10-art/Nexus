@@ -19,7 +19,7 @@ export const STATE_STATION: Record<AgentState, Station> = {
 };
 
 export const ROUTE_STATION: Record<string, Station> = {
-  "/": "core", "/repositories": "scanner", "/tasks": "forge", "/projects": "lab",
+  "/": "core", "/repositories": "scanner", "/tasks": "forge", "/autonomy": "review", "/projects": "lab",
   "/providers": "core", "/security": "vault", "/notifications": "vault",
 };
 

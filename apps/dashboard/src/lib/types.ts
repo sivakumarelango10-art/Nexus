@@ -46,6 +46,50 @@ export interface NexusState {
     by_category: Record<string, number>;
   };
   notifications?: NotificationSummary;
+  autonomy?: { mode: number; mode_name: string; default_mode: number; pending_approvals: number };
+}
+
+export type Permission = "allow" | "approval" | "deny";
+export interface OperationDecision { permission: Permission; reasons: string[] }
+
+export interface RepoPolicyStored {
+  mode: number | null; operations: Record<string, string>; repair_categories: string[] | null;
+  max_risk: string | null; max_files: number | null; max_lines: number | null;
+  max_prs_per_day: number | null; rollback: string | null; note: string | null;
+  updated_at: string | null; updated_by: string;
+}
+
+export interface EffectivePolicy {
+  full_name: string; mode: number; mode_name: string; source: "repository" | "default" | "fixture";
+  global_mode: number; write_authorized: boolean; operations: Record<string, OperationDecision>;
+  repair_categories: string[]; max_risk: string; max_files: number; max_lines: number;
+  max_prs_per_day: number; rollback: string; policy: RepoPolicyStored | null;
+}
+
+export interface AutonomyOverview {
+  global: { mode: number; mode_name: string; default_mode: number; default_mode_name: string;
+    operations: Record<string, string>; mode_before_kill: number | null; stop: boolean;
+    source: string };
+  create_repo: OperationDecision;
+  modes: { mode: number; name: string; summary: string; operations: Record<string, Permission> }[];
+  operations: string[];
+  categories: string[];
+  defaults: { max_risk: string; max_files: number; max_lines: number; max_prs_per_day: number;
+    rollback: string; repair_categories: string[] };
+  repositories: EffectivePolicy[];
+}
+
+export interface ApprovalRow {
+  id: number; kind: "open_pr" | "merge" | "create_repo"; repository: string;
+  subject_id: number | null; pin: string; risk_tier: string | null; title: string;
+  details: Record<string, unknown>; status: string; requested_by: string; created_at: string;
+  expires_at: string; decided_by: string | null; decided_at: string | null; reason: string | null;
+  executed_at: string | null; error: string | null; diff: string | null;
+}
+
+export interface AutonomyEvent {
+  id: number; at: string; actor: string; action: string; target: string | null;
+  details: Record<string, unknown>;
 }
 
 export type Severity = "INFO" | "SUCCESS" | "WARNING" | "ERROR" | "CRITICAL";

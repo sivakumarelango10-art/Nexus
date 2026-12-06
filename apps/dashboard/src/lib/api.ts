@@ -46,6 +46,27 @@ export async function triageFinding(id: number, status: TriageStatus, reason: st
   return response.json();
 }
 
+export type AutonomyAction =
+  | { action: "global"; reason: string; mode?: number; default_mode?: number;
+      operations?: Record<string, string> }
+  | { action: "repo"; repo: string; reason: string; fields: Record<string, unknown> }
+  | { action: "reset"; repo: string; reason: string }
+  | { action: "kill"; reason: string }
+  | { action: "decide"; id: number; decision: "approve" | "reject"; reason: string };
+
+/** Autonomy changes and approval decisions go through the dashboard server (token stays
+ *  server-side). Errors carry the API's message so the page can say why. */
+export async function autonomyAction<T = unknown>(body: AutonomyAction): Promise<T> {
+  const response = await fetch("/control/autonomy", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  const data = (await response.json().catch(() => ({}))) as { detail?: string; error?: string };
+  if (!response.ok) {
+    throw new ApiError(response.status, data.detail ?? data.error ?? `${body.action} failed`);
+  }
+  return data as T;
+}
+
 export function relativeTime(iso: string | null, now = Date.now()): string {
   if (!iso) return "—";
   const t = Date.parse(iso.endsWith("Z") || iso.includes("+") ? iso : `${iso}Z`);
