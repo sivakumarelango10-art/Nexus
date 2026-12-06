@@ -1,0 +1,180 @@
+"""Idea generation, deterministic scoring, name checks and private-repository creation."""
+
+from __future__ import annotations
+
+import logging
+import re
+from dataclasses import dataclass
+from typing import Any
+
+from sqlalchemy import select
+
+from nexus import audit
+from nexus.ai.models import AIRequest
+from nexus.ai.router import AIRouter
+from nexus.ai.structured import generate_json
+from nexus.core.policy import PolicyViolation, WritePolicy
+from nexus.creator.templates import TEMPLATES, IdeaText, render
+from nexus.db.models import ProjectIdea, Repository
+from nexus.db.session import Database
+from nexus.github.client import GitHubClient
+from nexus.github.writer import GitHubWriter
+
+log = logging.getLogger(__name__)
+ACTOR = "creator"
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{2,38}[a-z0-9]$")
+SYSTEM = ("You propose small, genuinely useful software projects a solo developer can build in "
+          "2-6 weeks. Prefer ideas that complement (not duplicate) the existing portfolio.")
+
+
+class CreatorError(RuntimeError):
+    pass
+
+
+@dataclass
+class ScoredIdea:
+    idea: IdeaText
+    template: str
+    score: float
+    reasons: list[str]
+    raw: dict[str, Any]
+
+
+def _tokens(text: str) -> set[str]:
+    parts = re.findall(r"[a-z0-9]+", re.sub(r"([a-z])([A-Z])", r"\1 \2", text).lower())
+    return {p for p in parts if len(p) > 2}
+
+
+def _clamp(value: Any, lo: int = 1, hi: int = 5) -> int:
+    try:
+        return max(lo, min(hi, int(value)))
+    except (TypeError, ValueError):
+        return lo
+
+
+def score_idea(raw: dict[str, Any], portfolio: list[str]) -> ScoredIdea:
+    name = str(raw.get("name", "")).strip().lower()
+    if not NAME_RE.match(name) or "--" in name:
+        raise CreatorError(f"invalid repository name {name!r}")
+    template = str(raw.get("template", "python-cli"))
+    if template not in TEMPLATES:
+        template = "python-cli"
+    idea = IdeaText(
+        name=name, title=str(raw.get("title", name))[:100],
+        problem=str(raw.get("problem", ""))[:600], audience=str(raw.get("audience", ""))[:200],
+        features=tuple(str(x) for x in raw.get("features", []) if isinstance(x, str))[:8],
+        roadmap=tuple(str(x) for x in raw.get("roadmap", []) if isinstance(x, str))[:12])
+    usefulness, novelty = _clamp(raw.get("usefulness")), _clamp(raw.get("novelty"))
+    fit, difficulty = _clamp(raw.get("portfolio_fit")), _clamp(raw.get("difficulty"))
+    score = usefulness * 0.35 + novelty * 0.25 + fit * 0.25 + (6 - difficulty) * 0.15
+    reasons = [f"usefulness {usefulness}, novelty {novelty}, fit {fit}, difficulty {difficulty}"]
+    mine = _tokens(f"{name} {idea.title}")
+    overlap = max((len(mine & _tokens(p)) / max(1, len(mine | _tokens(p))) for p in portfolio),
+                  default=0.0)
+    if overlap >= 0.5:
+        score -= 2.0
+        reasons.append(f"overlaps an existing repository ({overlap:.0%})")
+    if not idea.problem or len(idea.features) < 2:
+        score -= 1.0
+        reasons.append("underspecified (problem/features)")
+    return ScoredIdea(idea, template, round(score, 2), reasons, raw)
+
+
+async def generate_ideas(router: AIRouter, db: Database, count: int = 5) -> list[int]:
+    with db.session() as s:
+        repos = list(s.scalars(select(Repository)))
+        portfolio = [r.name for r in repos]  # all names: used locally for overlap scoring only
+        public = [r.name for r in repos if not r.is_private]  # only these may reach a cloud model
+        categories = sorted({r.category for r in repos})
+    prompt = (
+        f"Existing public repositories: {', '.join(public[:80])}.\n"
+        f"Categories: {', '.join(categories)}.\n"
+        f"Propose {count} NEW project ideas. Reply with JSON only: {{\"ideas\": [{{"
+        '"name": "kebab-case-repo-name", "title": "...", "problem": "...", "audience": "...", '
+        '"features": ["..."], "roadmap": ["milestone ..."], "template": '
+        f'"one of {"|".join(TEMPLATES)}", "usefulness": 1-5, "novelty": 1-5, '
+        '"portfolio_fit": 1-5, "difficulty": 1-5}]}'
+    )
+    data, _resp = await generate_json(
+        router, AIRequest("project_ideas", prompt, system=SYSTEM, complexity="medium",
+                          privacy="public", max_output_tokens=3000, temperature=0.7,
+                          timeout_s=300), ("ideas",))
+    raw_ideas = data.get("ideas")
+    if not isinstance(raw_ideas, list):
+        raise CreatorError("model returned no idea list")
+    ids: list[int] = []
+    with db.session() as s:
+        for raw in raw_ideas[:count]:
+            if not isinstance(raw, dict):
+                continue
+            try:
+                scored = score_idea(raw, portfolio)
+            except CreatorError as exc:
+                log.info("idea skipped: %s", exc)
+                continue
+            row = ProjectIdea(name=scored.idea.name, title=scored.idea.title,
+                              template=scored.template, payload=scored.raw, score=scored.score,
+                              score_reasons=scored.reasons, roadmap=list(scored.idea.roadmap))
+            s.add(row)
+            s.flush()
+            ids.append(row.id)
+        audit.append(s, ACTOR, "ideas.generated", None, {"count": len(ids)})
+    return ids
+
+
+async def name_available(reader: GitHubClient, db: Database, owner: str, name: str) -> bool:
+    with db.session() as s:
+        taken = s.scalars(select(Repository.id).where(
+            Repository.full_name == f"{owner}/{name}")).first()
+    if taken is not None:
+        return False
+    return await reader.get_json(f"/repos/{owner}/{name}", allow=(404,)) is None
+
+
+def best_idea(db: Database, min_score: float = 3.0) -> int | None:
+    with db.session() as s:
+        row = s.scalars(select(ProjectIdea).where(
+            ProjectIdea.status == "proposed", ProjectIdea.score >= min_score).order_by(
+            ProjectIdea.score.desc(), ProjectIdea.id)).first()
+        return row.id if row else None
+
+
+async def create_project(db: Database, idea_id: int, *, writer: GitHubWriter,
+                         reader: GitHubClient) -> str:
+    """Create a private repository from a stored idea and commit the starter template."""
+    policy: WritePolicy = writer.policy
+    owner = policy.settings.github_owner
+    with db.session() as s:
+        row = s.get(ProjectIdea, idea_id)
+        if row is None or row.status != "proposed":
+            raise CreatorError(f"idea {idea_id} is not a proposed idea")
+        scored = score_idea({**row.payload, "name": row.name, "template": row.template}, [])
+    full = f"{owner}/{scored.idea.name}"
+    try:
+        policy.check_new_repo(scored.idea.name, private=True)
+        if not await name_available(reader, db, owner, scored.idea.name):
+            raise CreatorError(f"{full} already exists")
+        await writer.create_private_repository(scored.idea.name, scored.idea.title)
+        head = None
+        for _ in range(10):
+            head = await writer.ref_sha(full, "main")
+            if head:
+                break
+        if not head:
+            raise CreatorError("new repository has no main branch")
+        files: dict[str, str | None] = dict(render(scored.template, scored.idea))
+        await writer.commit_files(full, "main", "main", head, files,
+                                  "chore: starter project scaffolded by NEXUS AI")
+    except (CreatorError, PolicyViolation) as exc:
+        with db.session() as s:
+            row2 = s.get(ProjectIdea, idea_id)
+            if row2 is not None and isinstance(exc, CreatorError):
+                row2.status, row2.error = "rejected", str(exc)
+        raise
+    with db.session() as s:
+        row3 = s.get(ProjectIdea, idea_id)
+        if row3 is not None:
+            row3.status, row3.repo_full_name = "created", full
+        audit.append(s, ACTOR, "project.created", full, {"idea_id": idea_id,
+                                                          "template": scored.template})
+    return full

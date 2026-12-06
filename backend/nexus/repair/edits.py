@@ -1,0 +1,138 @@
+"""Search/replace edits proposed by a model, applied defensively to a job working copy.
+
+Model output is untrusted data: every path is resolved inside the job root, symlinks and
+binary files are refused, and each `search` must match exactly once.
+"""
+
+from __future__ import annotations
+
+import difflib
+import hashlib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from nexus.core.policy import FileChange
+
+MAX_EDITS = 8
+MAX_FILE_BYTES = 400_000
+
+
+class EditError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class Edit:
+    path: str
+    search: str
+    replace: str
+
+    @classmethod
+    def parse_many(cls, raw: Any) -> list[Edit]:
+        if not isinstance(raw, list) or not raw:
+            raise EditError("`edits` must be a non-empty list")
+        if len(raw) > MAX_EDITS:
+            raise EditError(f"too many edits ({len(raw)} > {MAX_EDITS})")
+        out: list[Edit] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                raise EditError("each edit must be an object")
+            path, search, replace = item.get("path"), item.get("search"), item.get("replace")
+            if not (isinstance(path, str) and isinstance(search, str)
+                    and isinstance(replace, str)):
+                raise EditError("edit needs string path/search/replace")
+            if search == replace:
+                raise EditError(f"no-op edit for {path}")
+            path = path.strip()
+            out.append(cls(path[2:] if path.startswith("./") else path, search, replace))
+        return out
+
+
+@dataclass
+class PatchResult:
+    changes: list[FileChange]
+    contents: dict[str, str]
+    diff: str
+
+    @property
+    def diff_hash(self) -> str:
+        return hashlib.sha256(self.diff.encode("utf-8")).hexdigest()
+
+
+def _resolve(root: Path, rel: str) -> Path:
+    rel = rel.replace("\\", "/")
+    parts = rel.split("/")
+    if not rel or rel.startswith("/") or ".." in parts or parts[0] == ".git":
+        raise EditError(f"refused path {rel!r}")
+    target = (root / rel)
+    resolved = target.resolve()
+    if not resolved.is_relative_to(root.resolve()):
+        raise EditError(f"path escapes the working copy: {rel!r}")
+    if target.is_symlink():
+        raise EditError(f"refusing to edit a symlink: {rel!r}")
+    return target
+
+
+def _normalise(text: str) -> str:
+    return text.replace("\r\n", "\n")
+
+
+def apply_edits(root: Path, edits: list[Edit]) -> PatchResult:
+    originals: dict[str, str] = {}
+    current: dict[str, str] = {}
+    for edit in edits:
+        target = _resolve(root, edit.path)
+        rel = edit.path.replace("\\", "/")
+        if rel not in current:
+            if target.exists():
+                if target.stat().st_size > MAX_FILE_BYTES:
+                    raise EditError(f"{rel} is too large to edit")
+                raw = target.read_bytes()
+                if b"\0" in raw[:8000]:
+                    raise EditError(f"{rel} is binary")
+                text = _normalise(raw.decode("utf-8", errors="strict"))
+            elif edit.search == "":
+                text = ""
+            else:
+                raise EditError(f"{rel} does not exist")
+            originals[rel] = current[rel] = text
+        text = current[rel]
+        search = _normalise(edit.search)
+        if search == "":
+            if text:
+                raise EditError(f"empty search only allowed when creating {rel}")
+            current[rel] = _normalise(edit.replace)
+            continue
+        count = text.count(search)
+        if count == 0:
+            # tolerate trailing-whitespace drift from the model, never fuzzier than that
+            stripped = "\n".join(line.rstrip() for line in search.split("\n"))
+            text_stripped = "\n".join(line.rstrip() for line in text.split("\n"))
+            if text_stripped.count(stripped) == 1 and text_stripped != text:
+                text, search, count = text_stripped, stripped, 1
+        if count != 1:
+            raise EditError(f"search text must match exactly once in {rel} (matched {count})")
+        current[rel] = text.replace(search, _normalise(edit.replace), 1)
+
+    changes: list[FileChange] = []
+    diff_parts: list[str] = []
+    contents: dict[str, str] = {}
+    for rel, new in current.items():
+        old = originals[rel]
+        if new == old:
+            continue
+        lines = list(difflib.unified_diff(old.splitlines(keepends=True),
+                                          new.splitlines(keepends=True),
+                                          f"a/{rel}", f"b/{rel}", n=3))
+        added = sum(1 for x in lines if x.startswith("+") and not x.startswith("+++"))
+        removed = sum(1 for x in lines if x.startswith("-") and not x.startswith("---"))
+        changes.append(FileChange(rel, added, removed, created=old == ""))
+        diff_parts.append("".join(lines))
+        contents[rel] = new
+        target = _resolve(root, rel)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(new, encoding="utf-8", newline="\n")
+    if not changes:
+        raise EditError("edits produced no change")
+    return PatchResult(changes, contents, "\n".join(diff_parts))

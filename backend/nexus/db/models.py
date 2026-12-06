@@ -202,3 +202,82 @@ class AIUsage(Base):
     input_tokens: Mapped[int | None] = mapped_column(Integer)
     output_tokens: Mapped[int | None] = mapped_column(Integer)
     error: Mapped[str | None] = mapped_column(String(300))
+
+
+class RepairJob(Base):
+    """One attempt to fix one finding: patch → sandbox verification → branch/PR → merge gate."""
+
+    __tablename__ = "repair_jobs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    repository_id: Mapped[int] = mapped_column(
+        ForeignKey("repositories.id", ondelete="CASCADE"), index=True
+    )
+    finding_id: Mapped[int | None] = mapped_column(
+        ForeignKey("scan_findings.id", ondelete="SET NULL"), index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow)
+    # generating|verifying|failed|proposed|pr_opened|merged|rolled_back|blocked
+    status: Mapped[str] = mapped_column(String(16), default="generating", index=True)
+    base_sha: Mapped[str | None] = mapped_column(String(64))
+    risk_tier: Mapped[str | None] = mapped_column(String(16))
+    risk_reasons: Mapped[list[Any]] = mapped_column(default=list)
+    explanation: Mapped[str | None] = mapped_column(Text)
+    diff: Mapped[str | None] = mapped_column(Text)
+    diff_hash: Mapped[str | None] = mapped_column(String(64))
+    verification: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    provider: Mapped[str | None] = mapped_column(String(64))
+    model: Mapped[str | None] = mapped_column(String(128))
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    branch: Mapped[str | None] = mapped_column(String(128))
+    head_sha: Mapped[str | None] = mapped_column(String(64))
+    pr_number: Mapped[int | None] = mapped_column(Integer)
+    pr_url: Mapped[str | None] = mapped_column(String(300))
+    merge_sha: Mapped[str | None] = mapped_column(String(64))
+    gate: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    error: Mapped[str | None] = mapped_column(Text)
+
+
+class ProjectIdea(Base):
+    """Phase 7: AI-proposed project ideas, deterministic scores and the resulting repository."""
+
+    __tablename__ = "project_ideas"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow, index=True)
+    name: Mapped[str] = mapped_column(String(64), index=True)
+    title: Mapped[str] = mapped_column(String(200))
+    template: Mapped[str] = mapped_column(String(32))
+    payload: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    score: Mapped[float] = mapped_column(default=0.0)
+    score_reasons: Mapped[list[Any]] = mapped_column(default=list)
+    status: Mapped[str] = mapped_column(String(16), default="proposed")  # proposed|created|rejected
+    repo_full_name: Mapped[str | None] = mapped_column(String(255))
+    roadmap: Mapped[list[Any]] = mapped_column(default=list)
+    error: Mapped[str | None] = mapped_column(Text)
+
+
+class Job(Base):
+    """Durable work item (Phase 9). Leased by one worker at a time; expired leases are requeued."""
+
+    __tablename__ = "jobs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    kind: Mapped[str] = mapped_column(String(32), index=True)
+    target: Mapped[str | None] = mapped_column(String(255), index=True)
+    params: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    # queued|running|succeeded|failed|cancelled
+    status: Mapped[str] = mapped_column(String(16), default="queued", index=True)
+    priority: Mapped[int] = mapped_column(Integer, default=100)
+    run_after: Mapped[datetime] = mapped_column(default=utcnow, index=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3)
+    lease_owner: Mapped[str | None] = mapped_column(String(64))
+    lease_expires_at: Mapped[datetime | None]
+    checkpoint: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    result: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow)
+    finished_at: Mapped[datetime | None]

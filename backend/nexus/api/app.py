@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from collections import Counter
 from collections.abc import AsyncIterator, Callable
@@ -10,14 +11,22 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import or_, select
 
 from nexus import __version__, audit
 from nexus.config import Settings
-from nexus.db.models import DiscoveryRun, Repository, RepositoryScan
+from nexus.db.models import (
+    DiscoveryRun,
+    Job,
+    ProjectIdea,
+    RepairJob,
+    Repository,
+    RepositoryScan,
+)
 from nexus.db.session import Database
 from nexus.github.auth import resolve_credential
 from nexus.github.client import GitHubClient
@@ -125,6 +134,50 @@ class FindingOut(BaseModel):
     first_seen_at: datetime
 
 
+AGENT_STATES = {"discover": "discovering", "scan": "scanning", "repair": "repairing",
+                "merge_pending": "reviewing", "create_project": "creating"}
+
+
+def build_state(settings: Settings, database: Database) -> dict[str, Any]:
+    """Everything the command center renders, derived only from real backend records."""
+    with database.session() as s:
+        running = s.scalars(select(Job).where(Job.status == "running").order_by(Job.id)).first()
+        jobs = list(s.scalars(select(Job).order_by(Job.id.desc()).limit(12)))
+        repairs = list(s.scalars(select(RepairJob).order_by(RepairJob.id.desc()).limit(8)))
+        ideas = list(s.scalars(select(ProjectIdea).order_by(ProjectIdea.score.desc()).limit(5)))
+        repos = list(s.scalars(select(Repository).where(
+            Repository.access_status == "accessible")))
+        counts: dict[str, int] = {}
+        for (status,) in s.execute(select(Job.status)).all():
+            counts[status] = counts.get(status, 0) + 1
+        names = {r.id: r.full_name for r in repos}
+        stopped = settings.stop_file.exists()
+        agent = "stopped" if stopped else (
+            AGENT_STATES.get(running.kind, "working") if running else "idle")
+        scored = [r.health_score for r in repos if r.health_score is not None]
+        return {
+            "version": __version__,
+            "agent": {"state": agent, "job": running.kind if running else None,
+                      "target": running.target if running else None,
+                      "since": running.updated_at.isoformat() if running else None},
+            "stop": stopped,
+            "queue": counts,
+            "jobs": [{"id": j.id, "kind": j.kind, "target": j.target, "status": j.status,
+                      "attempts": j.attempts, "error": (j.error or "")[:200],
+                      "updated_at": j.updated_at.isoformat()} for j in jobs],
+            "repairs": [{"id": r.id, "repository": names.get(r.repository_id), "status": r.status,
+                         "risk": r.risk_tier, "pr_url": r.pr_url, "model": r.model,
+                         "updated_at": r.updated_at.isoformat()} for r in repairs],
+            "ideas": [{"id": i.id, "name": i.name, "title": i.title, "score": i.score,
+                       "status": i.status, "repository": i.repo_full_name} for i in ideas],
+            "portfolio": {
+                "repositories": len(repos), "scanned": len(scored),
+                "average_health": round(sum(scored) / len(scored), 1) if scored else None,
+                "by_category": dict(Counter(r.category for r in repos).most_common()),
+            },
+        }
+
+
 ClientFactory = Callable[[Settings], GitHubClient]
 
 
@@ -151,7 +204,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         CORSMiddleware,
         allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
         allow_methods=["GET", "POST"],
-        allow_headers=["*"],
+        allow_headers=["Content-Type", "X-Nexus-Token"],
     )
 
     @app.get("/api/health")
@@ -261,6 +314,77 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
                 rate_reserve=settings.rate_limit_reserve,
             )
         return result.to_dict()
+
+    def require_token(token: str | None) -> None:
+        if settings.api_token and token != settings.api_token:
+            raise HTTPException(401, "missing or invalid X-Nexus-Token")
+
+    @app.get("/api/state")
+    def state() -> dict[str, Any]:
+        return build_state(settings, database)
+
+    @app.get("/api/events")
+    async def events(request: Request) -> StreamingResponse:
+        async def stream() -> AsyncIterator[str]:
+            last = ""
+            ticks = 0
+            while not await request.is_disconnected():
+                payload = json.dumps(await asyncio.to_thread(build_state, settings, database),
+                                     default=str)
+                if payload != last:
+                    last = payload
+                    yield f"event: state\ndata: {payload}\n\n"
+                elif ticks % 10 == 0:
+                    yield ": keep-alive\n\n"
+                ticks += 1
+                await asyncio.sleep(2)
+
+        return StreamingResponse(stream(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    @app.get("/api/jobs")
+    def jobs(limit: int = Query(default=50, ge=1, le=500)) -> list[dict[str, Any]]:
+        with database.session() as s:
+            return [{"id": j.id, "kind": j.kind, "target": j.target, "status": j.status,
+                     "attempts": j.attempts, "max_attempts": j.max_attempts, "error": j.error,
+                     "result": j.result, "created_at": j.created_at, "updated_at": j.updated_at}
+                    for j in s.scalars(select(Job).order_by(Job.id.desc()).limit(limit))]
+
+    @app.get("/api/repairs")
+    def repairs(limit: int = Query(default=50, ge=1, le=500)) -> list[dict[str, Any]]:
+        with database.session() as s:
+            return [{"id": r.id, "repository_id": r.repository_id, "finding_id": r.finding_id,
+                     "status": r.status, "risk_tier": r.risk_tier, "risk_reasons": r.risk_reasons,
+                     "explanation": r.explanation, "diff": r.diff, "pr_url": r.pr_url,
+                     "merge_sha": r.merge_sha, "gate": r.gate, "verification": r.verification,
+                     "model": r.model, "error": r.error, "updated_at": r.updated_at}
+                    for r in s.scalars(select(RepairJob).order_by(RepairJob.id.desc())
+                                       .limit(limit))]
+
+    @app.get("/api/ideas")
+    def ideas() -> list[dict[str, Any]]:
+        with database.session() as s:
+            return [{"id": i.id, "name": i.name, "title": i.title, "template": i.template,
+                     "score": i.score, "score_reasons": i.score_reasons, "status": i.status,
+                     "repository": i.repo_full_name, "roadmap": i.roadmap}
+                    for i in s.scalars(select(ProjectIdea).order_by(ProjectIdea.score.desc()))]
+
+    @app.post("/api/control/stop")
+    def stop(x_nexus_token: str | None = Header(default=None)) -> dict[str, Any]:
+        require_token(x_nexus_token)
+        settings.stop_file.parent.mkdir(parents=True, exist_ok=True)
+        settings.stop_file.write_text("stopped from dashboard\n", encoding="utf-8")
+        with database.session() as s:
+            audit.append(s, "api", "emergency.stop", None, {})
+        return {"stop": True}
+
+    @app.post("/api/control/resume")
+    def resume(x_nexus_token: str | None = Header(default=None)) -> dict[str, Any]:
+        require_token(x_nexus_token)
+        settings.stop_file.unlink(missing_ok=True)
+        with database.session() as s:
+            audit.append(s, "api", "emergency.resume", None, {})
+        return {"stop": False}
 
     @app.get("/api/audit/verify")
     def verify_audit() -> dict[str, Any]:

@@ -153,6 +153,154 @@ async def _ai(settings: Settings, db: Database, args: argparse.Namespace) -> int
     return 0
 
 
+async def _repair_cmd(settings: Settings, db: Database, args: argparse.Namespace) -> int:
+    from nexus.ai.router import AIRouter
+    from nexus.core.policy import WritePolicy
+    from nexus.github.writer import GitHubWriter
+    from nexus.intelligence.scan_service import scan_repository
+    from nexus.repair.fixture import ensure_fixture, next_fixable, seed_defect
+    from nexus.repair.service import repair_finding, try_merge
+
+    credential = resolve_credential(settings.github_auth_mode, os.environ)
+    if not credential.authenticated:
+        print("GitHub authentication is required (run `gh auth login`)", file=sys.stderr)
+        return 4
+    reader = GitHubClient(credential, settings.github_api_url, settings.http_timeout_s)
+    writer = GitHubWriter(credential, WritePolicy(settings, db), db, settings.github_api_url)
+    async with reader, writer:
+        login = await writer.login()
+        if login.lower() != settings.github_owner.lower():
+            print(f"authenticated as {login}, expected {settings.github_owner}", file=sys.stderr)
+            return 2
+        router = AIRouter(settings, db)
+
+        async def repair(full_name: str, finding_id: int | None, dry: bool) -> dict[str, object]:
+            fid = finding_id or next_fixable(db, full_name)
+            if fid is None:
+                return {"status": "nothing_to_fix", "repository": full_name}
+            out = await repair_finding(settings, db, fid, router=router,
+                                       writer=None if dry else writer,
+                                       reader=None if dry else reader)
+            return {"finding_id": fid, **out.to_dict()}
+
+        if args.command == "repair":
+            result = await repair(_full(settings, args.repo), args.finding, args.dry_run)
+            print(json.dumps(result, indent=2, default=str))
+            return 0 if result.get("status") in ("merged", "pr_opened", "proposed",
+                                                 "nothing_to_fix") else 1
+        if args.command == "merge-pending":
+            from nexus.db.models import RepairJob
+
+            with db.session() as s:
+                ids = list(s.scalars(select(RepairJob.id).where(RepairJob.status == "pr_opened")))
+            for job_id in ids:
+                out = await try_merge(settings, db, job_id, writer=writer, reader=reader)
+                print(json.dumps(out.to_dict(), default=str))
+            print(f"{len(ids)} open NEXUS PRs evaluated")
+            return 0
+
+        # fixture create | seed | e2e
+        full = settings.fixture_full_name
+        created = await ensure_fixture(writer, reader, settings)
+        print(f"fixture {full}: {'created (private)' if created else 'exists'}")
+        if args.action == "create":
+            return 0
+        sha = await seed_defect(writer, settings)
+        print(f"seeded known defect at {sha[:12]}")
+        if args.action == "seed":
+            return 0
+        summary = await run_discovery(db, reader, settings.github_owner, enrich=True,
+                                      rate_reserve=settings.rate_limit_reserve)
+        print(f"inventory refreshed: {summary.status}, {summary.repos_seen} repositories")
+        before = await asyncio.to_thread(scan_repository, settings, db, full)
+        print(f"scan before: {before.status} health={before.health_score} {before.counts}")
+        result = await repair(full, None, False)
+        for _ in range(20):  # third-party checks (e.g. security apps) may still be running
+            if result.get("status") != "pr_opened" or not result.get("job_id"):
+                break
+            await asyncio.sleep(15)
+            merged = await try_merge(settings, db, int(str(result["job_id"])), writer=writer,
+                                     reader=reader)
+            result = {**result, **{k: v for k, v in merged.to_dict().items() if v is not None}}
+        print(json.dumps(result, indent=2, default=str))
+        after = await asyncio.to_thread(scan_repository, settings, db, full)
+        print(f"scan after : {after.status} health={after.health_score} {after.counts}")
+        report = settings.data_dir / "reports" / "fixture_e2e.json"
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text(json.dumps({"before": before.to_dict(), "repair": result,
+                                      "after": after.to_dict()}, indent=2, default=str),
+                          encoding="utf-8")
+        print(f"report: {report}")
+        return 0 if result.get("status") == "merged" else 1
+
+
+async def _ops(settings: Settings, db: Database, args: argparse.Namespace) -> int:
+    from nexus.orchestrator.queue import JobQueue
+    from nexus.orchestrator.worker import plan_daily_cycle, run_worker
+
+    if args.command == "stop":
+        settings.stop_file.parent.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(UTC).isoformat()
+        settings.stop_file.write_text(f"stopped {stamp}\n", encoding="utf-8")
+        cancelled = JobQueue(db).cancel_queued() if args.cancel else 0
+        with db.session() as s:
+            audit.append(s, "cli", "emergency.stop", None, {"cancelled": cancelled})
+        print(f"STOP active ({settings.stop_file}); {cancelled} queued jobs cancelled")
+        return 0
+    if args.command == "resume":
+        settings.stop_file.unlink(missing_ok=True)
+        with db.session() as s:
+            audit.append(s, "cli", "emergency.resume", None, {})
+        print("STOP cleared")
+        return 0
+    if args.command == "jobs":
+        from nexus.db.models import Job
+
+        with db.session() as s:
+            rows = list(s.scalars(select(Job).order_by(Job.id.desc()).limit(args.limit)))
+            for j in rows:
+                print(f"#{j.id:<5} {j.status:<10} {j.kind:<15} {(j.target or '-')[:45]:<45} "
+                      f"try {j.attempts}/{j.max_attempts} {(j.error or '')[:60]}")
+        print(json.dumps(JobQueue(db).counts()))
+        return 0
+    if args.command == "cycle":
+        ids = plan_daily_cycle(settings, db)
+        print(f"planned {len(ids)} jobs")
+    stats = await run_worker(settings, db, max_jobs=getattr(args, "max_jobs", None))
+    print(json.dumps(stats))
+    return 0 if not stats.get("failed") else 1
+
+
+async def _creator(settings: Settings, db: Database, args: argparse.Namespace) -> int:
+    from nexus.creator.service import best_idea, create_project, generate_ideas
+    from nexus.db.models import ProjectIdea
+
+    if args.command == "ideas" and args.action == "generate":
+        from nexus.ai.router import AIRouter
+
+        ids = await generate_ideas(AIRouter(settings, db), db, args.count)
+        print(f"{len(ids)} ideas stored")
+    if args.command == "ideas":
+        with db.session() as s:
+            for row in s.scalars(select(ProjectIdea).order_by(ProjectIdea.score.desc())):
+                print(f"#{row.id:<4} {row.score:>5.2f} {row.status:<9} {row.template:<16} "
+                      f"{row.name:<28} {row.title[:50]}")
+        return 0
+    from nexus.orchestrator.worker import Services
+
+    sv = Services(settings, db)
+    try:
+        idea = args.idea or best_idea(db, settings.min_idea_score)
+        if idea is None:
+            print("no proposed idea above the score threshold", file=sys.stderr)
+            return 1
+        full = await create_project(db, idea, writer=await sv.writer(), reader=await sv.reader())
+        print(f"created private repository {full}")
+        return 0
+    finally:
+        await sv.aclose()
+
+
 def _full(settings: Settings, repo: str) -> str:
     return repo if "/" in repo else f"{settings.github_owner}/{repo}"
 
@@ -192,6 +340,26 @@ def main(argv: list[str] | None = None) -> int:
     fi = sub.add_parser("findings", help="open findings from the latest scan")
     fi.add_argument("repo")
     fi.add_argument("--all", action="store_true", help="include smells and info")
+    rp = sub.add_parser("repair", help="fix one confirmed/probable finding (policy-gated)")
+    rp.add_argument("repo")
+    rp.add_argument("--finding", type=int, default=None, help="finding id (default: top one)")
+    rp.add_argument("--dry-run", action="store_true", help="verify locally, never write")
+    sub.add_parser("merge-pending", help="re-evaluate the merge gate for open NEXUS PRs")
+    fx = sub.add_parser("fixture", help="private sandbox fixture: create | seed | e2e")
+    fx.add_argument("action", choices=["create", "seed", "e2e"])
+    sub.add_parser("cycle", help="plan the daily cycle and run the worker until idle")
+    wk = sub.add_parser("worker", help="run queued jobs until the queue is empty")
+    wk.add_argument("--max-jobs", type=int, default=None)
+    jb = sub.add_parser("jobs", help="list recent jobs")
+    jb.add_argument("--limit", type=int, default=30)
+    st = sub.add_parser("stop", help="emergency stop: no new side effects")
+    st.add_argument("--cancel", action="store_true", help="also cancel queued jobs")
+    sub.add_parser("resume", help="clear the emergency stop")
+    idp = sub.add_parser("ideas", help="project ideas: list | generate")
+    idp.add_argument("action", choices=["list", "generate"], nargs="?", default="list")
+    idp.add_argument("--count", type=int, default=5)
+    cr = sub.add_parser("create", help="create a private starter repo from the best idea")
+    cr.add_argument("idea", type=int, nargs="?", default=None)
     srv = sub.add_parser("serve", help="run the local API")
     srv.add_argument("--port", type=int, default=None)
     args = parser.parse_args(argv)
@@ -230,6 +398,12 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"    {f.message[:160]}")
             print(f"{len(rows)} findings")
             return 0
+        if args.command in ("cycle", "worker", "jobs", "stop", "resume"):
+            return asyncio.run(_ops(settings, db, args))
+        if args.command in ("ideas", "create"):
+            return asyncio.run(_creator(settings, db, args))
+        if args.command in ("repair", "merge-pending", "fixture"):
+            return asyncio.run(_repair_cmd(settings, db, args))
         if args.command == "serve":
             import uvicorn
 

@@ -1,0 +1,214 @@
+"""Policy-gated GitHub writer (Phase 5+). Protected path: NEXUS may never patch this file itself.
+
+Design rules (SECURITY_MODEL §2):
+- Every mutating call is checked by `WritePolicy` *before* the request is sent.
+- Commits are built with the Git Data API (blobs → tree → commit → ref). The token never reaches a
+  git process, a remote URL or a command line.
+- Ref updates are always `force: false`. The default branch is never written, except for the initial
+  content of a repository this writer created itself, and for the dedicated sandbox fixture.
+- Branch deletion is limited to `nexus/*` branches (rollback / post-merge cleanup).
+- There is no code path that deletes a repository, rewrites history or edits branch protection.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import logging
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import quote
+
+import httpx
+
+from nexus import __version__, audit
+from nexus.core.policy import PolicyViolation, WritePolicy
+from nexus.db.session import Database
+from nexus.github.auth import GitHubCredential
+from nexus.github.client import API_VERSION, GitHubError
+
+log = logging.getLogger(__name__)
+ACTOR = "github-writer"
+MAX_FILE_BYTES = 1_000_000
+
+
+@dataclass(frozen=True)
+class CommitResult:
+    sha: str
+    tree: str
+    files: int
+
+
+class GitHubWriter:
+    def __init__(self, credential: GitHubCredential, policy: WritePolicy, db: Database,
+                 base_url: str = "https://api.github.com", timeout_s: float = 30.0,
+                 transport: httpx.AsyncBaseTransport | None = None) -> None:
+        if not credential.authenticated:
+            raise PolicyViolation("writes require an authenticated GitHub credential")
+        self.policy = policy
+        self.db = db
+        self._created: set[str] = set()
+        self._http = httpx.AsyncClient(
+            base_url=base_url, timeout=timeout_s, transport=transport,
+            headers={"Accept": "application/vnd.github+json",
+                     "X-GitHub-Api-Version": API_VERSION,
+                     "User-Agent": f"nexus-ai/{__version__}", **credential.headers()})
+
+    async def __aenter__(self) -> GitHubWriter:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self._http.aclose()
+
+    # ------------------------------------------------------------------ plumbing
+    async def _call(self, method: str, path: str, json: dict[str, Any] | None = None,
+                    ok: tuple[int, ...] = (200, 201), retries: int = 0) -> Any:
+        for attempt in range(retries + 1):
+            try:
+                resp = await self._http.request(method, path, json=json)
+            except httpx.TransportError as exc:
+                raise GitHubError(0, f"network error: {exc.__class__.__name__}", path) from exc
+            if resp.status_code in ok:
+                return resp.json() if resp.content else {}
+            if attempt < retries and resp.status_code in (404, 409, 502, 503):
+                await asyncio.sleep(1.5 * (attempt + 1))  # fresh repos need a moment
+                continue
+            try:
+                message = str(resp.json().get("message", ""))[:300]
+            except ValueError:
+                message = resp.text[:300]
+            raise GitHubError(resp.status_code, message, path)
+        raise GitHubError(0, "unreachable", path)  # pragma: no cover
+
+    def _audit(self, action: str, target: str, details: dict[str, Any]) -> None:
+        with self.db.session() as s:
+            audit.append(s, ACTOR, action, target, details)
+
+    @staticmethod
+    def _repo(full_name: str) -> str:
+        owner, name = full_name.split("/", 1)
+        return f"/repos/{quote(owner)}/{quote(name)}"
+
+    # ------------------------------------------------------------------ reads used by writes
+    async def ref_sha(self, full_name: str, branch: str) -> str | None:
+        try:
+            data = await self._call(
+                "GET", f"{self._repo(full_name)}/git/ref/heads/{quote(branch, safe='/')}")
+        except GitHubError as exc:
+            if exc.status == 404:
+                return None
+            raise
+        return str(data["object"]["sha"])
+
+    async def login(self) -> str:
+        return str((await self._call("GET", "/user"))["login"])
+
+    # ------------------------------------------------------------------ repositories
+    async def create_private_repository(self, name: str, description: str) -> dict[str, Any]:
+        self.policy.check_new_repo(name, private=True)
+        full_name = f"{self.policy.settings.github_owner}/{name}"
+        data = await self._call("POST", "/user/repos", {
+            "name": name, "description": description[:300], "private": True,
+            "auto_init": True, "has_wiki": False})
+        if str(data.get("owner", {}).get("login", "")).lower() != \
+                self.policy.settings.github_owner.lower():
+            raise PolicyViolation("repository was created under an unexpected owner")
+        self._created.add(full_name.lower())
+        action = "github.fixture_created" if name == self.policy.settings.fixture_repo \
+            else "github.repo_created"
+        self._audit(action, full_name, {"private": True})
+        return data
+
+    # ------------------------------------------------------------------ branches & commits
+    def _check_write(self, full_name: str, branch: str, default_branch: str) -> None:
+        fresh = full_name.lower() in self._created
+        if fresh and branch == default_branch:
+            self.policy.check_stop()  # initial content of a repo this writer just created
+            return
+        if branch == default_branch and full_name.lower() == \
+                self.policy.settings.fixture_full_name.lower():
+            self.policy.check_stop()  # sandbox fixture: seeding test defects is its purpose
+            return
+        if not fresh:
+            self.policy.check_repo(full_name)
+        self.policy.check_branch(branch, default_branch)
+
+    async def create_branch(self, full_name: str, branch: str, from_sha: str,
+                            default_branch: str) -> None:
+        self.policy.check_repo(full_name)
+        self.policy.check_branch(branch, default_branch)
+        await self._call("POST", f"{self._repo(full_name)}/git/refs",
+                         {"ref": f"refs/heads/{branch}", "sha": from_sha})
+        self._audit("github.branch_created", full_name, {"branch": branch, "from": from_sha})
+
+    async def commit_files(self, full_name: str, branch: str, default_branch: str,
+                           expected_head: str, files: dict[str, str | None],
+                           message: str) -> CommitResult:
+        """Commit text files (None = delete) on top of `expected_head`; refuses if it moved."""
+        self._check_write(full_name, branch, default_branch)
+        if not files:
+            raise PolicyViolation("empty commit refused")
+        for path in files:
+            if path.startswith("/") or ".." in path.split("/") or path.startswith(".git/"):
+                raise PolicyViolation(f"refused path {path!r}")
+        repo = self._repo(full_name)
+        current = await self.ref_sha(full_name, branch)
+        if current != expected_head:
+            raise PolicyViolation(f"{branch} moved ({current} != {expected_head}); not committing")
+        base_commit = await self._call("GET", f"{repo}/git/commits/{expected_head}", retries=3)
+        entries: list[dict[str, Any]] = []
+        for path, content in sorted(files.items()):
+            if content is None:
+                entries.append({"path": path, "mode": "100644", "type": "blob", "sha": None})
+                continue
+            raw = content.encode("utf-8")
+            if len(raw) > MAX_FILE_BYTES:
+                raise PolicyViolation(f"{path} exceeds {MAX_FILE_BYTES} bytes")
+            blob = await self._call("POST", f"{repo}/git/blobs", {
+                "content": base64.b64encode(raw).decode("ascii"), "encoding": "base64"})
+            entries.append({"path": path, "mode": "100644", "type": "blob", "sha": blob["sha"]})
+        tree = await self._call("POST", f"{repo}/git/trees",
+                                {"base_tree": base_commit["tree"]["sha"], "tree": entries})
+        commit = await self._call("POST", f"{repo}/git/commits", {
+            "message": message, "tree": tree["sha"], "parents": [expected_head]})
+        await self._call("PATCH", f"{repo}/git/refs/heads/{quote(branch, safe='/')}",
+                         {"sha": commit["sha"], "force": False})
+        self._audit("github.commit", full_name, {"branch": branch, "sha": commit["sha"],
+                                                 "files": sorted(files)})
+        return CommitResult(str(commit["sha"]), str(tree["sha"]), len(files))
+
+    async def delete_branch(self, full_name: str, branch: str, default_branch: str) -> None:
+        self.policy.check_branch(branch, default_branch)  # nexus/* only, never the default
+        await self._call("DELETE",
+                         f"{self._repo(full_name)}/git/refs/heads/{quote(branch, safe='/')}",
+                         ok=(204, 200, 422))
+        self._audit("github.branch_deleted", full_name, {"branch": branch})
+
+    # ------------------------------------------------------------------ pull requests
+    async def open_pull_request(self, full_name: str, head: str, base: str, title: str,
+                                body: str) -> dict[str, Any]:
+        self.policy.check_repo(full_name)
+        self.policy.check_branch(head, base)
+        self.policy.check_pr_budget()
+        pr = await self._call("POST", f"{self._repo(full_name)}/pulls", {
+            "title": title[:240], "head": head, "base": base, "body": body[:60_000],
+            "draft": False, "maintainer_can_modify": False})
+        self._audit("github.pr_opened", full_name, {"number": pr["number"], "head": head})
+        return pr
+
+    async def comment(self, full_name: str, number: int, body: str) -> None:
+        self.policy.check_repo(full_name)
+        await self._call("POST", f"{self._repo(full_name)}/issues/{number}/comments",
+                         {"body": body[:60_000]})
+
+    async def merge_pull_request(self, full_name: str, number: int, expected_head_sha: str,
+                                 title: str) -> str:
+        """Squash-merge, pinned to the verified head SHA (GitHub refuses if it changed)."""
+        self.policy.check_merge_allowed(full_name)
+        data = await self._call("PUT", f"{self._repo(full_name)}/pulls/{number}/merge", {
+            "merge_method": "squash", "sha": expected_head_sha, "commit_title": title[:240]})
+        if not data.get("merged"):
+            raise GitHubError(409, str(data.get("message", "not merged")), "merge")
+        self._audit("github.pr_merged", full_name, {"number": number, "sha": data.get("sha"),
+                                                    "head": expected_head_sha})
+        return str(data["sha"])

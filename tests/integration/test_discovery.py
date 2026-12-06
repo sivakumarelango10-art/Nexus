@@ -263,3 +263,26 @@ def test_additive_migration_adds_new_nullable_column(tmp_path) -> None:  # type:
     cols = {row[1] for row in con.execute("PRAGMA table_info(repositories)")}
     con.close()
     assert "stack_signals" in cols
+
+
+def test_state_and_control_endpoints(db, tmp_path) -> None:  # type: ignore[no-untyped-def]
+    from nexus.orchestrator.queue import JobQueue
+
+    settings = Settings.load(env={"NEXUS_DATA_DIR": str(tmp_path), "NEXUS_API_TOKEN": "t0k"},
+                             root=tmp_path)
+    queue = JobQueue(db)
+    queue.enqueue("scan", f"{OWNER}/a")
+    queue.claim()
+    app = create_app(settings, db)
+    with TestClient(app) as http:
+        state = http.get("/api/state").json()
+        assert state["agent"]["state"] == "scanning" and state["queue"] == {"running": 1}
+        assert http.post("/api/control/stop").status_code == 401
+        assert http.post("/api/control/stop", headers={"X-Nexus-Token": "t0k"}).json()["stop"]
+        assert settings.stop_file.exists()
+        assert http.get("/api/state").json()["agent"]["state"] == "stopped"
+        assert not http.post("/api/control/resume",
+                             headers={"X-Nexus-Token": "t0k"}).json()["stop"]
+        assert http.get("/api/jobs").json()[0]["kind"] == "scan"
+        assert http.get("/api/repairs").json() == [] and http.get("/api/ideas").json() == []
+        assert http.get("/api/audit/verify").json()["ok"] is True

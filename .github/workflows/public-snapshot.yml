@@ -1,0 +1,27 @@
+# Hybrid hosting (docs/HYBRID_DEPLOYMENT.md): a weekly, read-only, anonymous snapshot of PUBLIC
+# repository metadata. No secrets are used; private repositories are never visible here.
+name: public-snapshot
+on:
+  schedule:
+    - cron: "30 20 * * 0"   # Sunday 20:30 UTC = Monday 02:00 IST
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GITHUB_AUTH_MODE: anonymous
+      NEXUS_DATA_DIR: ${{ runner.temp }}/nexus-data
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --frozen
+      - run: uv run nexus discover --no-enrich
+      - run: uv run nexus inventory --json > public-inventory.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: public-inventory
+          path: public-inventory.json
+          retention-days: 30

@@ -60,6 +60,10 @@ class Settings:
     max_new_repos_per_week: int = 1
     max_prs_per_day: int = 3
     cloud_ai_allowed_repos: tuple[str, ...] = ()
+    # --- scheduler (Phase 9) ---
+    daily_scan_limit: int = 5
+    auto_create_projects: bool = True
+    min_idea_score: float = 3.0
     api_token: str | None = field(default=None, repr=False)
     # Raw merged environment (may contain API keys): never printed.
     env: Mapping[str, str] = field(default_factory=dict, repr=False, compare=False)
@@ -116,6 +120,9 @@ class Settings:
             max_new_repos_per_week=int(merged.get("NEXUS_MAX_NEW_REPOS_PER_WEEK") or 1),
             max_prs_per_day=int(merged.get("NEXUS_MAX_PRS_PER_DAY") or 3),
             cloud_ai_allowed_repos=_csv(merged.get("NEXUS_CLOUD_AI_ALLOWED_REPOS")),
+            daily_scan_limit=int(merged.get("NEXUS_DAILY_SCAN_LIMIT") or 5),
+            auto_create_projects=_bool(merged.get("NEXUS_AUTO_CREATE_PROJECTS"), True),
+            min_idea_score=float(merged.get("NEXUS_MIN_IDEA_SCORE") or 3.0),
             api_token=(merged.get("NEXUS_API_TOKEN") or "").strip() or None,
             env=dict(merged),
         )
