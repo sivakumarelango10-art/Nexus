@@ -72,3 +72,39 @@ to their last checkpoint. A dashboard button (Phase 8) writes the same file.
 Patches NEXUS writes to its own code may never touch: `backend/nexus/core/policy/`,
 `backend/nexus/redaction.py`, `backend/nexus/audit/`, `docs/SECURITY_MODEL.md`, or the git wrapper.
 Those changes always require human review regardless of risk tier.
+
+## 8. Write path guarantees (Phases 5–9, implemented and tested)
+
+- **Separate writer.** `github/client.py` stays read-only. All writes go through
+  `github/writer.py`, and `WritePolicy` approves every call *before* any request is sent.
+  Tests show refused calls send zero requests.
+- **Write scope.** Only the private fixture and `NEXUS_WRITE_ALLOWLIST`. The owner must match, and
+  other repositories get local proposals only.
+- **No git transport.** Commits use the Git Data API. The token never reaches a git process, a
+  remote URL or a command line.
+- **Ref updates.** Always `force: false` and fast-forward only, and refused if the branch moved since
+  verification.
+- **Branch names.** Only `nexus/[a-z0-9._/-]+`. The default branch is refused, except for the
+  initial content of a repository NEXUS just created and for the fixture.
+- **Model output is data.**
+  - Edits are path-contained: no `..`, absolute paths, `.git/` or symlinks, and each search text
+    must match exactly once.
+  - Generated project text is reduced to plain Markdown; templates hold the only code.
+- **Risk tiers.**
+  - `critical`: CI workflows, secrets, key material, NEXUS's own policy, audit, redaction and writer
+    files.
+  - `high`: auth, payments, migrations, infrastructure.
+  - Neither is ever committed automatically; the job is `blocked` for human review.
+- **Merge gate.** All of these must hold:
+  - risk `low` and verification passed
+  - open, not a draft, opened by NEXUS, not from a fork, expected head/base
+  - head SHA equals the verified SHA, and files and line counts match the patch
+  - mergeable
+  - all check runs and statuses green (pending → wait)
+  - GitHub enforces branch protection at merge
+- **Budgets.** `NEXUS_MAX_PRS_PER_DAY` and `NEXUS_MAX_NEW_REPOS_PER_WEEK`, counted from the audit
+  log. New repositories are private.
+- **Emergency stop.** `data/STOP` blocks every write before the request and stops the worker before
+  its next job. Queued jobs can be cancelled.
+- **Dashboard control.** `/control/*` is a server route, and `NEXUS_API_TOKEN` never reaches the
+  browser. The browser API proxy is read-only and allow-listed.

@@ -4,17 +4,46 @@ Phases are sequential. Each ends with a phase report containing real command out
 
 | Phase | Scope | Status |
 |---|---|---|
-| 0 | Environment audit, research, architecture, security model, docs | ✅ 2026-12-06 |
-| 1 | GitHub auth resolution, read-only discovery, paginated inventory, SQLite, audit chain, API + CLI | ✅ implemented · ⏳ authenticated run pending `gh auth login` |
-| 2 | Clone manager, technology detection, Docker sandbox, scanner selection & execution, findings | next |
-| 3 | AI router + Gemini/Groq/Ollama adapters, quota manager, credential store, benchmarks | |
-| 4 | Bug confirmation + minimal patch generation + rollback in sandbox | |
-| 5 | Git wrapper, branches, commits, PRs on a disposable fixture repository | |
-| 6 | Risk classifier + merge gate (diff pinning, checks, branch protection), fixture repo only | |
-| 7 | Project Creator (research, scoring, naming, scaffolding, roadmap continuity) | |
-| 8 | 3D command center per `MOTION_VFX_STANDARD.md` | |
-| 9 | Scheduler, persistent queue, checkpoints, GitHub App, hybrid hosting | |
-| 10 | Controlled pilot on 2–3 repos → portfolio-wide rollout, perf + security validation | |
+| 0 | Environment audit, research, architecture, security model, docs | ✅ |
+| 1 | GitHub auth, read-only discovery, inventory, SQLite, audit chain, API + CLI | ✅ 42 repos discovered (authenticated) |
+| 2 | Clone manager, stack profile, Docker sandbox, scanners, findings, coverage | ✅ pilots: Typing-Agent, fixture |
+| 3 | AI router (Gemini/Groq/Ollama), quota groups, keyring keys, benchmark | ✅ Ollama live; cloud keys optional |
+| 4 | AI patch (search/replace), sandbox verification, rollback | ✅ |
+| 5 | Policy-gated GitHub writer (Git Data API), branches, commits, PRs | ✅ fixture PR #1 |
+| 6 | Risk classifier + merge gate (SHA pinning, file/line match, CI, mergeability) | ✅ fixture PR #1 merged |
+| 7 | Project creator (ideas, scoring, name check, sanitised templates, weekly cap) | ✅ tested against fake GitHub |
+| 8 | 3D command center per `MOTION_VFX_STANDARD.md` | ✅ 10 UI gates green |
+| 9 | Durable job queue, worker, daily cycle, STOP file, Task Scheduler, Actions | ✅ |
+| 10 | E2E on fixture, docs, final verification | ✅ |
+
+## Evidence (2026-12-06)
+
+- **Discovery:** 43 repositories (42 + the fixture), authenticated via `gh`, read-only.
+- **Pilot scan, Typing-Agent:** ruff, bandit and pip-audit ran (37 smells); the project dependency
+  install (PySide6/opencv/evdev) hit the 900 s limit, so only pytest was skipped. Result: status
+  `partial`, coverage 0.75. Old findings are never closed by a partial scan.
+- **Fixture end to end** (`nexus fixture e2e`):
+  1. Created the private `nexus-sandbox-fixture` and seeded an undefined-name bug with a failing test.
+  2. Scan: health 92, three findings.
+  3. Local `qwen3:4b` produced a search/replace fix; the sandbox re-run showed the target gone and
+     nothing new; risk `low`.
+  4. Opened PR #1. The gate waited for a third-party check (GitGuardian), then squash-merged pinned to
+     the verified SHA and deleted the branch.
+  5. Rescan: health 100, 0 findings.
+- **Tests:**
+  - Backend: 143 passed (ruff and pyright clean).
+  - Dashboard: 9 unit tests, 23 Playwright gate tests (2 consecutive green runs), and the GPU
+    frame-time gate (p95 16.8 ms at tier `medium` on the RTX A2000).
+
+## Known limits
+
+- The procedural avatar is stylised. A realistic avatar needs a licensed GLB at
+  `apps/dashboard/public/models/avatar.glb` (clips named after states: idle, scanning, repairing…),
+  then a rebuild.
+- Visual-regression baselines are Windows-specific. CI runs lint, types, unit tests and the build;
+  the browser gates run locally.
+- Small local models sometimes need the second attempt (verification feedback is fed back). Cloud
+  models are used only for repositories in `NEXUS_CLOUD_AI_ALLOWED_REPOS`.
 
 ## Phase 1 — acceptance criteria
 - [x] Credential resolution env → gh → anonymous, token never persisted or logged
@@ -30,7 +59,7 @@ Phases are sequential. Each ends with a phase report containing real command out
 - [x] Local API (127.0.0.1) and CLI
 - [ ] Authenticated full-portfolio run (blocked: GitHub CLI not logged in)
 
-## Phase 2 — plan (next)
+## Phase 2 — original plan (done)
 1. `workspace/repositories/<owner>__<name>` clone manager: size pre-check, shallow clone, fetch-only updates,
    never touches a dirty tree.
 2. Technology detector over manifests (package.json, pyproject, requirements, pom, go.mod, Cargo.toml,

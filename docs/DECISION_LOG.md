@@ -75,3 +75,24 @@ as AI until the Phase 2 source scan.
 - **AI adapters:** Gemini, Groq and Ollama are called over plain REST with httpx, not vendor SDKs.
   This keeps one timeout/redaction/rate-limit path and lets tests use `MockTransport`. The benchmark
   judges model patches by parsing them with `ast`; model output is never executed on the host.
+
+### ADR-014 · 2026-12-06 · Commits through the Git Data API, not `git push`
+Keeps the token out of git processes, remotes and argv. It makes fast-forward-only updates and
+"refuse if the branch moved" explicit per call, and lets tests replay the whole write path against
+an in-memory GitHub.
+
+### ADR-015 · 2026-12-06 · Search/replace edits instead of unified diffs from the model
+Measured: the local 4B models fail strict unified-diff output but handle exact search/replace
+reliably. NEXUS computes the diff itself (difflib) for risk scoring, the PR body and pinning.
+
+### ADR-016 · 2026-12-06 · Merge only with green CI or, without CI, the sandbox as the required check
+Free accounts may not have Actions minutes for private repositories, and the fixture has no
+workflow. When a repository has any CI, all of it must pass. Third-party checks (seen live:
+GitGuardian) are waited for, never skipped.
+
+### ADR-017 · 2026-12-06 · Dashboard: same-origin runtime proxy, CSS entry motion, procedural avatar
+- `NEXT_PUBLIC_*` values are frozen at build time, so the browser talks only to the Next server,
+  which reads `NEXUS_API_URL` at runtime and streams SSE.
+- Entry transitions are CSS keyframes. They honour `prefers-reduced-motion` before hydration; a JS
+  hook cannot, and the reduced-motion gate measured that.
+- No paid 3D generation: a procedural avatar driven by real job state, with a slot for a licensed GLB.

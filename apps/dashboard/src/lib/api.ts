@@ -1,0 +1,34 @@
+/** Same-origin: the dashboard server proxies /api/* to the local NEXUS API at runtime. */
+export const API_BASE = "";
+
+export class ApiError extends Error {
+  constructor(public readonly status: number, message: string) {
+    super(message);
+  }
+}
+
+export async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
+  const response = await fetch(`${API_BASE}${path}`, { signal, cache: "no-store" });
+  if (!response.ok) throw new ApiError(response.status, `${path} → HTTP ${response.status}`);
+  return (await response.json()) as T;
+}
+
+/** Control actions go through the dashboard's own server route so the API token never
+ *  reaches the browser. */
+export async function control(action: "stop" | "resume"): Promise<boolean> {
+  const response = await fetch(`/control/${action}`, { method: "POST" });
+  if (!response.ok) throw new ApiError(response.status, `control ${action} failed`);
+  const body = (await response.json()) as { stop: boolean };
+  return body.stop;
+}
+
+export function relativeTime(iso: string | null, now = Date.now()): string {
+  if (!iso) return "—";
+  const t = Date.parse(iso.endsWith("Z") || iso.includes("+") ? iso : `${iso}Z`);
+  if (Number.isNaN(t)) return "—";
+  const s = Math.max(0, Math.round((now - t) / 1000));
+  if (s < 60) return `${s}s ago`;
+  if (s < 3600) return `${Math.round(s / 60)}m ago`;
+  if (s < 86400) return `${Math.round(s / 3600)}h ago`;
+  return `${Math.round(s / 86400)}d ago`;
+}

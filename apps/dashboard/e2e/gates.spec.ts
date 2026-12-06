@@ -1,0 +1,137 @@
+import AxeBuilder from "@axe-core/playwright";
+import { API, expect, ready, ROUTES, test, trackCls } from "./fixtures";
+
+test.describe("gate 1 + 2: no errors, no layout shift, no overflow", () => {
+  for (const route of ROUTES) {
+    test(`route ${route}`, async ({ page, consoleErrors }) => {
+      void consoleErrors;
+      await trackCls(page);
+      await page.goto(route);
+      await ready(page);
+      await page.waitForTimeout(3000); // live SSE updates + data fetches settle
+      const cls = await page.evaluate(() => (window as unknown as { __cls: number }).__cls);
+      expect(cls).toBe(0);
+    });
+  }
+
+  for (const size of [{ width: 1280, height: 720 }, { width: 1440, height: 900 },
+    { width: 1920, height: 1080 }, { width: 768, height: 1024 }]) {
+    test(`no horizontal overflow at ${size.width}x${size.height}`, async ({ page, consoleErrors }) => {
+      void consoleErrors;
+      await page.setViewportSize(size);
+      for (const route of ROUTES) {
+        await page.goto(route);
+        await ready(page);
+        const overflow = await page.evaluate(() =>
+          document.documentElement.scrollWidth - document.documentElement.clientWidth);
+        expect(overflow, route).toBeLessThanOrEqual(0);
+      }
+    });
+  }
+});
+
+test.describe("gate 3: visual regression (3D canvas and timestamps masked)", () => {
+  for (const route of ROUTES) {
+    test(`visual ${route}`, async ({ page, consoleErrors }) => {
+      void consoleErrors;
+      await page.goto(route);
+      await ready(page);
+      await page.waitForTimeout(1500);
+      const name = route === "/" ? "overview" : route.slice(1);
+      await expect(page).toHaveScreenshot(`${name}.png`, {
+        fullPage: true,
+        mask: [page.locator(".stage"), page.locator(".ts"), page.locator(".conn")],
+      });
+    });
+  }
+});
+
+test("gate 4: WebGL context loss falls back to 2D and recovers", async ({ page, consoleErrors }) => {
+  void consoleErrors;
+  await page.goto("/?gl=force");
+  await ready(page);
+  const stage = page.locator(".stage");
+  await expect(stage).toHaveAttribute("data-mode", "3d");
+  await expect(page.locator("canvas")).toBeVisible();
+  await page.waitForTimeout(1500);
+  await page.evaluate(() => {
+    const canvas = document.querySelector("canvas") as HTMLCanvasElement;
+    const gl = (canvas.getContext("webgl2") ?? canvas.getContext("webgl")) as WebGLRenderingContext;
+    const ext = gl.getExtension("WEBGL_lose_context");
+    (window as unknown as { __lose: unknown }).__lose = ext;
+    ext?.loseContext();
+  });
+  await expect(stage).toHaveAttribute("data-mode", "2d");
+  await expect(stage).toHaveAttribute("data-gl", "lost");
+  await expect(page.locator("[data-fallback='2d']")).toBeVisible();
+  await page.evaluate(() => (window as unknown as { __lose: { restoreContext(): void } })
+    .__lose.restoreContext());
+  await expect(stage).toHaveAttribute("data-mode", "3d");
+  await page.waitForTimeout(1500); // scene renders again without errors
+});
+
+test("gate 6: reduced motion — no animation longer than 150 ms", async ({ page, consoleErrors }) => {
+  void consoleErrors;
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  for (const route of ["/", "/tasks", "/repositories"]) {
+    await page.goto(route);
+    await ready(page);
+    await expect(page.locator(".stage")).toHaveAttribute("data-reduced-motion", "true");
+    const longest = await page.evaluate(() => Math.max(0, ...document.getAnimations().map((a) => {
+      const timing = a.effect?.getComputedTiming();
+      return Number(timing?.duration ?? 0) * Number(timing?.iterations === Infinity ? 1 :
+        timing?.iterations ?? 1);
+    })));
+    expect(longest, route).toBeLessThanOrEqual(150);
+  }
+});
+
+test("gate 8: accessibility — zero serious/critical axe violations", async ({ page, consoleErrors }) => {
+  void consoleErrors;
+  for (const route of ROUTES) {
+    await page.goto(route);
+    await ready(page);
+    await page.waitForTimeout(800);
+    const results = await new AxeBuilder({ page }).exclude("canvas").analyze();
+    const serious = results.violations.filter((v) => v.impact === "serious" || v.impact === "critical")
+      .map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(" ")).slice(0, 3).join(", ")}`);
+    expect(serious, route).toEqual([]);
+  }
+});
+
+test.describe("gate 9: a failing panel does not take down the dashboard", () => {
+  test.use({ allowErrors: /injected fault in activity|The above error occurred/ });
+  test("activity panel fault", async ({ page, consoleErrors }) => {
+    void consoleErrors;
+    await page.addInitScript(() => window.localStorage.setItem("nexus:fault", "activity"));
+    await page.goto("/");
+    await ready(page);
+    await expect(page.locator("[data-fallback='Activity']")).toBeVisible();
+    await expect(page.locator("[data-panel='repairs'] .rows")).toBeVisible();
+    await page.getByRole("link", { name: "Repositories" }).click();
+    await expect(page.locator("table")).toBeVisible();
+  });
+});
+
+test("gate 10: avatar state equals the backend's real job state", async ({ page, request,
+  consoleErrors }) => {
+  void consoleErrors;
+  const state = await (await request.get(`${API}/api/state`)).json();
+  expect(state.agent.state).toBe("scanning"); // seeded running scan job
+  await page.goto("/?gl=force");
+  await ready(page);
+  await expect(page.locator("[data-agent-state]")).toHaveAttribute("data-agent-state",
+    state.agent.state);
+  await expect(page.locator(".stage-caption-agent")).toHaveText("agent at Scanner");
+});
+
+test("emergency stop round-trip through the dashboard", async ({ page, consoleErrors }) => {
+  void consoleErrors;
+  await page.goto("/security");
+  await ready(page);
+  await page.getByRole("button", { name: "Emergency stop" }).click();
+  await expect(page.locator("[data-agent-state]")).toHaveAttribute("data-agent-state", "stopped");
+  await expect(page.locator(".stage-caption-agent")).toHaveText("agent at Audit vault");
+  await page.getByRole("button", { name: "Resume agent" }).click();
+  await expect(page.locator("[data-agent-state]")).toHaveAttribute("data-agent-state", "scanning");
+});

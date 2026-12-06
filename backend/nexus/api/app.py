@@ -369,6 +369,35 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
                      "repository": i.repo_full_name, "roadmap": i.roadmap}
                     for i in s.scalars(select(ProjectIdea).order_by(ProjectIdea.score.desc()))]
 
+    @app.get("/api/policy")
+    def policy() -> dict[str, Any]:
+        from nexus.core.policy import WritePolicy
+
+        return {
+            "write_scope": sorted(WritePolicy(settings, database).write_scope()),
+            "auto_merge": settings.auto_merge, "max_prs_per_day": settings.max_prs_per_day,
+            "max_new_repos_per_week": settings.max_new_repos_per_week,
+            "new_repo_visibility": settings.new_repo_visibility,
+            "sandbox": {"cpus": settings.sandbox_cpus, "memory": settings.sandbox_memory,
+                        "timeout_s": settings.sandbox_timeout_s},
+            "stop": settings.stop_file.exists(),
+        }
+
+    ai_cache: dict[str, Any] = {}
+
+    @app.get("/api/ai/status")
+    async def ai_status() -> dict[str, Any]:
+        """Provider health (cached 60 s so the dashboard never hammers providers)."""
+        import time
+
+        from nexus.ai.router import AIRouter
+
+        now = time.monotonic()
+        if ai_cache.get("at", -1e9) + 60 < now:
+            router = AIRouter(settings, database)
+            ai_cache.update(at=now, providers=await router.status())
+        return {"providers": ai_cache["providers"]}
+
     @app.post("/api/control/stop")
     def stop(x_nexus_token: str | None = Header(default=None)) -> dict[str, Any]:
         require_token(x_nexus_token)
