@@ -34,6 +34,7 @@ _ENV_FILE = re.compile(r"(^|/)\.env(\.[A-Za-z0-9_-]+)?$")
 _ENV_TEMPLATE = re.compile(r"\.(example|sample|template|dist)$")
 _PLACEHOLDER = re.compile(r"(?i)(xxxx|your[_-]?|example|placeholder|dummy|changeme|<[^>]+>)")
 _DB_URL = re.compile(r"://(?P<user>[^:\s/]+):(?P<password>[^@\s/]+)@(?P<host>[^:/\s'\"]+)")
+_VENDOR_PREFIX = re.compile(r"^npg_", re.IGNORECASE)
 _PLACEHOLDER_PASSWORDS = {"password", "passwd", "pass", "postgres", "secret", "pwd", "root",
                           "admin", "test", "mypassword", "123456"}
 
@@ -43,8 +44,10 @@ def _is_placeholder(rule: str, value: str) -> bool:
         return True
     if rule == "postgres-url-with-password":
         m = _DB_URL.search(value)
-        if m and (m["password"].lower() in _PLACEHOLDER_PASSWORDS
-                  or m["password"].startswith(("$", "{", "[", "%"))):
+        # a vendor prefix (Neon's `npg_`) in front of a placeholder word is still a placeholder
+        password = _VENDOR_PREFIX.sub("", m["password"]) if m else ""
+        if m and (password.lower() in _PLACEHOLDER_PASSWORDS
+                  or password.startswith(("$", "{", "[", "%"))):
             return True  # documentation value such as user:password@localhost
     return False
 

@@ -474,3 +474,16 @@ def test_cli_output_never_crashes_on_characters_the_console_lacks() -> None:
     piped.write("finding: ❯ Object.<anonymous>\n")  # cp1252 has no ❯
     piped.flush()
     assert piped.buffer.getvalue().decode("utf-8").startswith("finding: ❯")  # type: ignore[attr-defined]
+
+
+def test_vendor_prefixed_placeholder_passwords_are_placeholders() -> None:
+    from nexus.intelligence.secrets_scan import is_placeholder
+
+    rule = "postgres-url-with-password"
+    # Neon-style example URLs with a placeholder word behind the real `npg_` prefix
+    # (found in qraftly's .env.example, which the scanner had flagged as probable)
+    assert is_placeholder(rule, "postgresql://neondb_owner:npg_password@ep-x.neon.tech/db")
+    assert is_placeholder(rule, "postgresql://neondb_owner:NPG_secret@ep-x.neon.tech/db")
+    # a generated-looking password behind the prefix is still a secret
+    assert not is_placeholder(rule, "postgresql://neondb_owner:npg_Q7rT2xLm9KpW@ep-x.neon.tech/db")
+    assert not is_placeholder(rule, "postgresql://app:hunter2hunter@prod/db")
