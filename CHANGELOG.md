@@ -24,6 +24,14 @@ All notable changes to NEXUS AI. Dates are commit dates (UTC).
 - The project creator asks for approval before creating a repository.
 - `NEXUS_AUTO_MERGE=false` now means "merges need approval" rather than "never merge".
 
+### Fixed
+- An approval requested only because of the repository's mode no longer reports an empty reason
+  ("approval #N requested: "); found in the first real-GitHub approval run on the fixture.
+
+### Verified
+- First approved action on real GitHub: the private fixture at repository mode 3 opened PR #2 and
+  merged it (`d2bea17`) only after two approvals given from the Autonomy page.
+
 ## Unreleased: master audit (2026-12-06)
 
 ### Added

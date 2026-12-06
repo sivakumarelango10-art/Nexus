@@ -268,12 +268,15 @@ async def test_assist_mode_waits_for_approval_then_publishes(
     head = remote.add_repo(FIXTURE, {"calc.py": BUGGY})
     patch_env(monkeypatch, tmp_path, head)
     finding_id = seed_db(db, head)
-    settings = settings_for(tmp_path, NEXUS_AUTONOMY_MODE="3")
+    settings = settings_for(tmp_path)
+    # Mode 3 on the repository itself (as in the live proof run): the mode is the only reason.
+    AutonomyPolicy(settings, db).set_repository(FIXTURE, "test", WHY, fields={"mode": 3})
     async with writer_for(remote, settings, db) as w, reader_for(remote) as r:
         out = await repair_service.repair_finding(settings, db, finding_id,
                                                   router=FakeRouter([GOOD]),  # type: ignore[arg-type]
                                                   writer=w, reader=r)
         assert out.status == "awaiting_approval", out.reasons
+        assert out.reasons[0].split("requested: ", 1)[1].strip(), out.reasons  # never blank
         assert remote.writes() == []
         [pending] = approvals.list_approvals(db, "pending")
         assert pending["kind"] == "open_pr" and pending["subject_id"] == out.job_id

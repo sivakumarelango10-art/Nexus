@@ -280,8 +280,9 @@ async def repair_finding(settings: Settings, db: Database, finding_id: int, *,
                          "why": decision.reasons, "explanation": proposal.explanation[:1000]}))
             _update(db, job_id, status="awaiting_approval")
             outcome.status = "awaiting_approval"
-            outcome.reasons = [f"approval #{approval_id} requested: "
-                               + "; ".join(decision.reasons[1:][-3:])]
+            # The specific reasons follow the mode line; when the mode alone asks, say so.
+            why = decision.reasons[1:][-3:] or decision.reasons[:1]
+            outcome.reasons = [f"approval #{approval_id} requested: " + "; ".join(why)]
             return outcome
         if writer is None or reader is None:
             outcome.reasons = ["dry run: no GitHub writer configured"]
