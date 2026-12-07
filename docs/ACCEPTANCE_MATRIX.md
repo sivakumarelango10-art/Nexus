@@ -1,7 +1,7 @@
 # Acceptance matrix
 
 Every requirement of the completion mission, with its status and evidence. Checked on
-2026-12-07. The workflow-level detail (A–Q) is in [TESTING_AND_QA §3](TESTING_AND_QA.md), and the
+2026-12-07 (updated 12:00 IST). The workflow-level detail (A–Q) is in [TESTING_AND_QA §3](TESTING_AND_QA.md), and the
 earlier stage-by-stage record is in [IMPLEMENTATION_TRACKER](IMPLEMENTATION_TRACKER.md).
 
 | Status | Meaning |
@@ -10,7 +10,7 @@ earlier stage-by-stage record is in [IMPLEMENTATION_TRACKER](IMPLEMENTATION_TRAC
 | ✅ tested | Implemented and covered by automated tests with fakes. Not yet observed against the real service. |
 | 🟡 partial | Part of it is verified; the rest is stated |
 | 🔒 blocked | Implemented, but verification needs something only the owner can give (a credential, a decision, a night on mains power) |
-| ⏳ running | Verification is under way |
+| ⏳ running / pending | Verification is under way, or waits for a scheduled time that has not come yet |
 
 "Implementation" and "operational verification" are scored separately in the
 [FINAL_COMPLETION_REPORT](FINAL_COMPLETION_REPORT.md).
@@ -33,12 +33,12 @@ earlier stage-by-stage record is in [IMPLEMENTATION_TRACKER](IMPLEMENTATION_TRAC
 | 12 | AI circuit breaker and 429 back-off | ✅ tested | `test_ai_router.py` |
 | 13 | Quota scope `provider` kept; no key rotation to get around limits | ✅ real | setting unchanged; `test_429_never_rotates_to_another_project_or_account_by_default` |
 | 14 | Project creator: templates install, build and test | ✅ real (sandbox) | `pytest -m docker`: 4 passed; a broken Node test script found and fixed |
-| 15 | Project creator: create a real repository | 🔒 blocked | approval #3 (`create_repo`) waits for the owner's decision |
+| 15 | Project creator: create a real repository | 🔒 blocked (owner decision) | approval #3 (`create_repo`, private `mindvault-cli`, 9 starter files, no secrets found, name free on GitHub) is pending, expires 2026-12-14 03:07 UTC |
 | 16 | Shared dependency cache, size cap enforced | ✅ real + ✅ tested | live hit 12.1 s → 5.4 s; cap after every cycle (`test_unattended_cycle.py`) |
 | 17 | 3D command centre shows real backend state live | ✅ real API, seeded data | Workflow O e2e test; gate 10 ([3D_COMMAND_CENTRE §4](3D_COMMAND_CENTRE.md)) |
 | 18 | UI gates: zero console errors, CLS 0, WebGL loss recovery, reduced motion, axe | ✅ real (Chromium) | `npm run e2e`; result in [TESTING_AND_QA §2](TESTING_AND_QA.md) |
 | 19 | Frame-time budget on the target GPU | ✅ real | gate 7: p95 16.80 ms at tier medium on this PC, 2026-12-07 |
-| 20 | Fleet scan state and refresh | ⏳ running | fleet rescan with the fixed sandbox ([FLEET_FINDINGS](FLEET_FINDINGS.md)) |
+| 20 | Fleet scan state and refresh | ✅ real | rescan jobs #98–#124: 27 succeeded, 0 failed, 0 retried; fleet 38 fresh, 2 partial, 2 empty, 1 outdated (NEXUS, new commits); Qraftly and Storeside verdicts confirmed on unchanged commits ([FLEET_FINDINGS](FLEET_FINDINGS.md)) |
 | 21 | Hybrid deployment: local installation + secret-free cloud job | ✅ real | `public-snapshot` scheduled run succeeded on 2026-12-07; CI green ([DEPLOYMENT](DEPLOYMENT.md)) |
 
 ## 2. Operations
@@ -47,15 +47,15 @@ earlier stage-by-stage record is in [IMPLEMENTATION_TRACKER](IMPLEMENTATION_TRAC
 |---|---|---|---|
 | 22 | Daily cycle runs unattended from Task Scheduler | ✅ real (catch-up) | cycle #1, 2026-12-07, with backup, plan and worker ([SCHEDULER_OPERATIONS](SCHEDULER_OPERATIONS.md)) |
 | 22a | Scheduled tasks start even while the API holds `nexus.exe` | ✅ real | wrapper uses `--no-sync`; run by hand with the exe held: exit 0; `test_windows_scripts.py` |
-| 23 | An on-time 02:00 run | 🔒 blocked | the 2026-12-07 slot was skipped on battery, as designed. Needs the PC on mains power at 02:00. The power policy is not changed. |
-| 24 | Reboot / sign-out survival | 🔒 blocked | a real reboot has not been done in this pass |
+| 23 | An on-time 02:00 run | ⏳ pending | the 2026-12-07 slot was skipped on battery, as designed. The next slot, 2026-12-08 02:00, had not come when this was written; task still mains-only, PC on mains. Not simulated. |
+| 24 | Reboot / sign-out survival | 🔒 blocked (owner) | **simulated** restart drill on a copy of the live database passed ([SCHEDULER_OPERATIONS §6a](SCHEDULER_OPERATIONS.md)); a real Windows reboot needs the owner's go-ahead, plan in the same section |
 | 25 | Missed and interrupted cycles detected, never reported as success | ✅ real | Workflow Q drill; `test_unattended_cycle.py` |
 | 26 | Docker down → scans postponed, one alert | ✅ real + ✅ tested | found by cycle #1; `JobQueue.defer` tests |
 | 27 | Backups every cycle, verified restore | ✅ real | `nexus backup --verify-restore`; restore into a separate folder ([BACKUP_AND_RECOVERY §3](BACKUP_AND_RECOVERY.md)) |
-| 28 | Recovery after interruption: no duplicate or destructive action | ✅ real (scratch data) | Workflow Q: 3 jobs, 43 distinct repositories, audit chain OK; defect found and fixed (`b168659`) |
+| 28 | Recovery after interruption: no duplicate or destructive action | ✅ real (scratch data) | Workflow Q: 3 jobs, 43 distinct repositories, audit chain OK; defect found and fixed (`b168659`). Restart drill: replayed publish/merge of both merged repairs refused with 0 GitHub calls |
 | 29 | Notifications: dashboard and desktop | ✅ real | 39 desktop deliveries, 0 failed ([NOTIFICATIONS](NOTIFICATIONS.md)) |
 | 29a | Notification events: failed scans and repairs, approvals, PRs opened, merges, scheduler, backup and provider failures, cycle summaries | ✅ tested | `test_repair.py` (repair, PR, merge events), `test_notifications.py`, `test_unattended_cycle.py` |
-| 30 | Notifications: email and Telegram | 🔒 blocked | code tested with fakes; owner credentials needed for one real send |
+| 30 | Notifications: email and Telegram | 🔒 blocked (credentials) | code tested with fakes; configuration validated by `nexus notify check` (2026-12-07: not configured, no secrets stored); one real send each needs the owner's SMTP account and bot token |
 | 31 | Observability: one health report | ✅ real | `nexus doctor`, `/api/diagnostics`, Platform health panel |
 | 32 | Audit log: hash-chained and readable | ✅ real | `nexus audit-verify` OK; `nexus audit-log` |
 

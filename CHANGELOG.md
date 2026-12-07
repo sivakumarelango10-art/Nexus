@@ -6,6 +6,10 @@ release is in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 ## Unreleased: completion audit (2026-12-07)
 
 ### Added
+- `nexus notify check` and a `nexus doctor` warning: email and Telegram configuration is
+  validated (half-configured channel, token without chat id and the reverse, malformed address
+  or chat id, unknown minimum severity) without printing any value. Tests never read the
+  owner's Credential Manager.
 - Notifications for repair outcomes: `repair_failed` (a fix that failed or was rolled back),
   `pr_opened` and `pr_merged`, raised wherever the outcome happens (worker, agent goals,
   approved actions). Previously only the audit log recorded them.

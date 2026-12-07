@@ -15,7 +15,11 @@ stripped of control characters and length-limited.
 | Telegram bot | **no** | **Not live-tested.** Code and unit tests only (mocked HTTP). Needs a bot token and chat id. |
 
 Email and Telegram stay "not live-tested" until you configure them and a real test alert arrives
-(section 4).
+(section 4). On 2026-12-07 `nexus notify check` reported neither configured (no SMTP or Telegram
+settings, neither secret stored): the live test is **blocked on the owner's credentials**.
+Failure handling (retry with backoff, permanent failures not retried, a broken channel never
+stopping a cycle) and duplicate prevention (dedupe window, escalation re-sent) are verified by
+`tests/unit/test_notifications.py` with fake SMTP and HTTP, not against the real services.
 
 ## 2. Events
 
@@ -63,8 +67,9 @@ uv run nexus keys set NEXUS_TELEGRAM_BOT_TOKEN
 **Email checklist:**
 1. Use an SMTP account you own. Gmail needs 2-step verification and an *app password*.
 2. Set the four `.env` values above and store `NEXUS_SMTP_PASSWORD` with `nexus keys set`.
-3. Restart the API.
-4. Send a test (section 4) and confirm the mail arrives.
+3. Run `uv run nexus notify check`. It names any missing or malformed setting, never a value.
+4. Restart the API.
+5. Send a test (section 4) and confirm the mail arrives.
 
 **Telegram checklist:**
 1. Create a bot with @BotFather.
@@ -72,7 +77,7 @@ uv run nexus keys set NEXUS_TELEGRAM_BOT_TOKEN
 3. Send the bot any message from the account or group that should get alerts.
 4. Run `uv run nexus notify telegram-chats` and put the id it prints in `.env` as
    `NEXUS_TELEGRAM_CHAT_ID`. The token is never printed.
-5. Restart the API and send a test.
+5. Run `uv run nexus notify check`, restart the API and send a test.
 
 Desktop toasts use the built-in Windows PowerShell 5.1, so nothing is installed. Focus or Do not
 disturb hides the banner, but the toast still lands in the notification centre (Win+N).
@@ -85,7 +90,15 @@ Other settings:
 - `NEXUS_NOTIFY_RETENTION_DAYS=90`: acknowledged alerts older than this are deleted.
   Unacknowledged alerts are kept.
 
-## 4. Test delivery
+## 4. Check and test delivery
+
+```powershell
+uv run nexus notify check
+```
+Lists the channels that are on and any configuration problem: a half-configured channel (for
+example an SMTP host without `NEXUS_NOTIFY_EMAIL_TO`, which leaves email off), a stored token
+without a chat id or the reverse, a malformed address or chat id, an unknown minimum severity.
+It never prints a value. Exit code 1 when there is a problem; `nexus doctor` shows the first one.
 
 ```powershell
 uv run nexus notify test --severity ERROR

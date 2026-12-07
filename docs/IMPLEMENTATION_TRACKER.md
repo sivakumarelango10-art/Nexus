@@ -26,7 +26,7 @@ the "Next step" line whenever work lands. Status: ✅ done and verified · 🟡 
 | 1 | Cancel a **running** scan | ✅ | `nexus jobs --cancel ID`, `POST /api/jobs/{id}/cancel`; stops between sandbox steps, stored as `cancelled` (`test_scan_coverage.py`) |
 | 1 | Package-manager compatibility (pnpm 9–12, npm, workspaces) | ✅ | config env vars instead of version-specific flags; workspace members installed by the root |
 | 1 | Shared, integrity-checked dependency cache for slow networks | ✅ | `execution/depcache.py`: install steps only, no repository code runs; integrity error wipes and reruns; size cap enforced after every cycle (`8430829`); live hit 12.1 s → 5.4 s ([DOCKER_SANDBOX](DOCKER_SANDBOX.md)) |
-| 1 | Fleet state of every repository (fresh/partial/empty/failed/legacy/outdated/running/never) and refresh of the stale ones | ✅ code / ⏳ refresh | `intelligence/fleet.py`, `nexus fleet [--refresh]`, `GET /api/fleet`, `tests/unit/test_fleet.py`. 2026-12-07 01:34 local: 43 repositories: 9 fresh (6 clean, 3 findings), 2 partial, 2 empty, 30 legacy; 34 scans queued for the 02:00 cycle. Results recorded here only once the cycle has run |
+| 1 | Fleet state of every repository (fresh/partial/empty/failed/legacy/outdated/running/never) and refresh of the stale ones | ✅ (refresh done 2026-12-07: 27/27 rescans, `docs/FLEET_FINDINGS.md`) | `intelligence/fleet.py`, `nexus fleet [--refresh]`, `GET /api/fleet`, `tests/unit/test_fleet.py`. 2026-12-07 01:34 local: 43 repositories: 9 fresh (6 clean, 3 findings), 2 partial, 2 empty, 30 legacy; 34 scans queued for the 02:00 cycle. Results recorded here only once the cycle has run |
 | 1 | Qraftly, Theervu AI, Storeside findings investigated with evidence-backed proposals (no repository modified) | ✅ | `docs/FLEET_FINDINGS.md`: qraftly = scanner false positive (fixed `52abd6f`); theervu-ai = unused Prisma 7/8 mismatch (2 proposals); storeside = ESLint lint-scope gap, reclassified low (`0b3663c`) + repo proposal; storeside root test = stale-scan artifact (rescan #92) |
 | 2 | Security findings with evidence | ✅ | `secrets_scan.classify`, `ScanFinding.evidence` |
 | 2 | False-positive / accepted-risk management | ✅ | `intelligence/triage.py`; CLI, API, dashboard form via `/control/findings` (e2e: triage round-trip, cross-origin refused) |
@@ -94,4 +94,5 @@ Scanner bugs found and fixed by this rescan:
    Nightly cycle runs). Stage 18.
 2. Owner decisions: approval #3 (`create_repo`), email/Telegram credentials and one real test
    send, the quota groups (stage 3).
-3. Record the remaining fleet rescan results in `docs/FLEET_FINDINGS.md` as they finish.
+3. Fleet rescan done (27/27, 2026-12-07). Next refresh comes from the daily cycle.
+4. A real Windows reboot test, with the owner (plan: `docs/SCHEDULER_OPERATIONS.md` §6a).

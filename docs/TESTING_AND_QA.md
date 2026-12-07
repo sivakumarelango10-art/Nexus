@@ -33,7 +33,7 @@ the reason, never skipped silently. While a scan worker holds `.venv\Scripts\nex
 | Suite | Result |
 |---|---|
 | ruff, pyright | clean |
-| pytest | **411 passed**, 5 deselected (1 live, 4 docker) |
+| pytest | **413 passed**, 5 deselected (1 live, 4 docker) |
 | pytest -m docker | **4 passed** |
 | pytest -m live | **1 passed** (read-only calls to the owner's GitHub account) |
 | ESLint, tsc | clean |
@@ -58,14 +58,14 @@ the in-memory GitHub and fake providers in the test suite.
 | G | Merge | **verified (real, fixture)** | PR #1 merged by the merge gate; PR #2 merged after a separate merge approval |
 | H | Memory | **verified (real)** | 16 entries (architecture, bug, execution, policy), all embedded with `nomic-embed-text`. 5 were recalled and used by later agent tasks on 2026-12-06 (`use_count` 1, Qraftly and Theervu AI goals). Use in replanning is covered by `test_agents.py`. |
 | I | Multi-agent | **verified (real)** | 8 goals succeeded (7 reviews, 1 repair), including 4 reviews started together; lease recovery after a real Modern Standby (goal 2) |
-| J | Fleet refresh | **in progress** | Fleet rescan of 28 repositories with the fixed sandbox; section 4 |
-| K | Project creation | **build/test verified; live creation blocked** | All 3 templates install, build and pass their tests in the sandbox (`pytest -m docker`, found and fixed a broken Node test script). Creating a real repository waits for owner approval #3. |
+| J | Fleet refresh | **verified (real)** | 27 rescan jobs, all succeeded on the first attempt (25 complete, 2 partial); fleet 38 fresh of 43; section 4 |
+| K | Project creation | **build/test verified; live creation blocked** | All 3 templates install, build and pass their tests in the sandbox (`pytest -m docker`, found and fixed a broken Node test script). Creating a real repository waits for owner approval #3 (private `mindvault-cli`, 9 starter files, no secrets; [FINAL_COMPLETION_REPORT §F](FINAL_COMPLETION_REPORT.md)). |
 | L | Hybrid AI | **verified (real)** | Local `qwen3:4b` 86.9 s; Groq 899 ms; Ollama made unreachable → public request fell back to Groq in 1,198 ms, private request failed cleanly ([AI_PROVIDER_ROUTING §4](AI_PROVIDER_ROUTING.md)) |
-| M | Scheduler | **verified (real), with one caveat** | Cycle #1 (`scheduled`, slot 2026-12-07) ran with backup, plan and worker, and its durable record is in `cycle_runs`. It ran as the catch-up after the 02:00 slot was skipped **on battery**, as designed. A clean on-time 02:00 run is still to be observed. |
+| M | Scheduler | **verified (real), with one caveat** | Cycle #1 (`scheduled`, slot 2026-12-07) ran with backup, plan and worker, and its durable record is in `cycle_runs`. It ran as the catch-up after the 02:00 slot was skipped **on battery**, as designed. A clean on-time 02:00 run is still to be observed: the next slot is 2026-12-08 02:00, after this record was written, so it is **pending**, not verified. |
 | N | Backup and restore | **verified (real)** | Backup, restore drill, and NEXUS started against a restored copy in a separate folder ([BACKUP_AND_RECOVERY §3](BACKUP_AND_RECOVERY.md)) |
 | O | 3D command centre | **verified (real API, seeded data)** | E2E: stop and resume through the API while the page only watches; the avatar follows over SSE with no navigation. Gate 10: avatar state equals the backend's job state. |
-| P | Notifications | **desktop verified (real); email and Telegram blocked** | 39 real desktop deliveries, 0 failed. Email and Telegram are not configured (owner credentials needed) ([NOTIFICATIONS §1](NOTIFICATIONS.md)) |
-| Q | Recovery | **verified (real, scratch data)** | Drill below |
+| P | Notifications | **desktop verified (real); email and Telegram blocked** | 39 real desktop deliveries, 0 failed. Email and Telegram are not configured: `nexus notify check` on 2026-12-07 found no settings and no stored secrets. Live sends are blocked on owner credentials; failure handling and duplicate prevention are tested with fakes ([NOTIFICATIONS §1](NOTIFICATIONS.md)) |
+| Q | Recovery | **verified (real, scratch data)**; real reboot not done | Drill below, and a simulated restart drill on a copy of the live database ([SCHEDULER_OPERATIONS §6a](SCHEDULER_OPERATIONS.md)). A real Windows reboot needs the owner. |
 
 ### Workflow Q drill (2026-12-07)
 
@@ -93,4 +93,4 @@ creation and notification channels off. The live database was not touched.
 
 ## 4. Fleet rescan (Workflow J)
 
-See [FLEET_FINDINGS](FLEET_FINDINGS.md) for the results per repository once the rescan completes.
+Completed 2026-12-07 06:27 UTC. Per-repository results (scan, commit, coverage, confidence, health, findings) and the Qraftly and Storeside verifications: [FLEET_FINDINGS](FLEET_FINDINGS.md).

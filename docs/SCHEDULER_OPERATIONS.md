@@ -147,6 +147,67 @@ To cancel one job (a running scan stops before its next step):
 uv run nexus jobs --cancel 123
 ```
 
+## 6a. After a restart or power loss
+
+Nothing needs doing by hand. What runs after Windows starts again:
+
+| When | What it recovers |
+|---|---|
+| Sign-in (health-check task, then every 5 min from the API) | A cycle whose process is gone → `interrupted` + `cycle_interrupted` alert. A discovery run left `running` → `interrupted`. |
+| First worker or cycle | Jobs whose lease ran out → `queued` again (a job whose lease is still valid waits until it expires, at most 1 h). Scans cut off mid-run → `failed` (interrupted). Repairs cut off while generating or verifying for over 6 h → `failed`, finding reopened. Agent tasks whose lease ran out → re-run from their checkpoint (or `failed` when out of attempts), their clone locks released. |
+| Every publish and merge | Re-checked against the stored state: a repair already `pr_opened` or `merged` is never published or merged again. |
+
+### Simulated restart drill (2026-12-07)
+
+**This was a simulation, not a Windows reboot.** It ran on a copy of the live database (SQLite
+backup API, live file untouched; copy deleted afterwards). Desktop alerts and auto-recovery were
+off, and any GitHub call would have failed the drill. Into the copy it injected what a power
+loss leaves behind, then ran the sign-in health check exactly as the scheduled task does
+(`uv run --no-sync nexus health-check`) and the worker's start-up recovery.
+
+| Check | Result |
+|---|---|
+| Database integrity (`PRAGMA integrity_check`) | `ok` |
+| Cycle running with a dead process | `interrupted` ("ended without finishing (Windows shutdown or restart, crash…)"); never `succeeded`; no rerun (auto-recover off) |
+| Discovery run left `running` | `interrupted` |
+| Job with an expired lease / with a valid lease | re-queued ("lease expired; requeued from last checkpoint") / left running until the lease ends |
+| Scan row left `running` | `failed`, "interrupted: the worker stopped before this scan finished" |
+| Repair cut off while `generating` (7 h old) | `failed`; its finding back to `open` |
+| Agent task, 1 of 3 attempts / 3 of 3 | `ready` (re-run from its checkpoint) / `failed` (no attempts left) |
+| Agent clone lock held by the dead task | released (0 left) |
+| Publish and merge replayed for both merged repairs | all 4 refused before any GitHub call (0 calls); PR numbers and merge SHAs unchanged |
+| API `/api/health` on the recovered copy | `status ok`, `database ok` |
+| Audit chain | OK, 537 → 542 entries (the recovery steps are audited) |
+
+`nexus doctor` on the copy reported `backups` and `scheduler` as failing. Both are correct for that
+copy: its scratch folder has no backups, and its newest cycle was the injected interrupted one.
+
+### Verifying a real reboot
+
+Not done yet: it needs the owner to restart the PC. Plan, with nothing running that matters
+(no cycle, no repair goal; check with `uv run nexus jobs` and `uv run nexus agents status`):
+
+1. Before: `uv run nexus backup`, `uv run nexus audit-verify` (note the entry count),
+   `uv run nexus doctor`.
+2. Restart Windows (Start → Power → Restart), sign in, wait 2 minutes for the health-check task.
+3. After:
+   ```powershell
+   uv run nexus doctor
+   ```
+   ```powershell
+   uv run nexus audit-verify
+   ```
+   ```powershell
+   Get-ScheduledTask 'NEXUS AI health check' | Get-ScheduledTaskInfo
+   ```
+   Expect: database OK and the audit chain continuing from the noted count; the health-check task
+   ran at sign-in with result 0; API and dashboard up (`scripts\windows\start_nexus.ps1
+   -CheckOnly`); no job `running` without a live worker after its lease; the daily task still
+   *Start only if on AC power*, next run 02:00.
+4. Optional, for leftover work: restart while `uv run nexus worker` is processing a scan, then
+   check after the reboot that the scan's job is re-queued once its lease expires and runs again,
+   with no duplicate job.
+
 ## 7. Settings
 
 | Setting | Default | Meaning |
