@@ -126,6 +126,25 @@ test("gate 10: avatar state equals the backend's real job state", async ({ page,
   await expect(page.locator(".stage-caption-agent")).toHaveText("agent at Scanner");
 });
 
+test("platform health shows the backend's real diagnostics", async ({ page, request,
+  consoleErrors }) => {
+  void consoleErrors;
+  const report = await (await request.get(`${API}/api/diagnostics`)).json() as {
+    checks: { name: string; status: string; summary: string }[] };
+  const problems = report.checks.filter((c) => c.status !== "ok");
+  await page.goto("/");
+  await ready(page);
+  const panel = page.getByRole("list", { name: "Platform health checks" });
+  await expect(panel).toBeVisible();
+  for (const c of problems) {  // every non-ok check is listed with its own status and summary
+    const row = panel.locator(".row").filter({
+      has: page.locator(".row-main", { hasText: new RegExp(`^${c.name}$`) }) });
+    await expect(row.locator(".pill")).toHaveText(c.status);
+    await expect(row).toContainText(c.summary.slice(0, 40));
+  }
+  if (!problems.length) await expect(panel).toContainText(`All ${report.checks.length} checks ok.`);
+});
+
 test("emergency stop round-trip through the dashboard", async ({ page, consoleErrors }) => {
   void consoleErrors;
   await page.goto("/security");

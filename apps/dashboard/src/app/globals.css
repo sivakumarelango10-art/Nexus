@@ -172,14 +172,14 @@ code { font-family: "Cascadia Code", "JetBrains Mono", ui-monospace, monospace; 
 .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px;
   border: 1px solid var(--line-2); color: var(--muted); text-transform: capitalize;
   max-width: 100%; }
-.pill-succeeded, .pill-merged, .pill-healthy, .pill-verified, .pill-armed, .pill-created,
+.pill-succeeded, .pill-ok, .pill-merged, .pill-healthy, .pill-verified, .pill-armed, .pill-created,
 .pill-stable_production, .pill-fixed, .pill-fix { color: var(--good); border-color: rgba(52, 211, 153, 0.4); }
 .pill-running, .pill-pr_opened, .pill-verifying, .pill-generating, .pill-active_development,
 .pill-proposed, .pill-instruction, .pill-decision { color: var(--accent-2); border-color: rgba(56, 189, 248, 0.4); }
 .pill-failed, .pill-broken, .pill-unreachable, .pill-stopped, .pill-confirmed, .pill-blocked,
-.pill-failed_fix {
+.pill-failed_fix, .pill-fail {
   color: var(--bad); border-color: rgba(248, 113, 113, 0.4); }
-.pill-queued, .pill-probable, .pill-rolled_back, .pill-experimental, .pill-bug { color: var(--warn);
+.pill-queued, .pill-probable, .pill-rolled_back, .pill-experimental, .pill-bug, .pill-warn { color: var(--warn);
   border-color: rgba(245, 158, 11, 0.4); }
 
 /* ---------------------------------------------------------------- notifications */
@@ -371,3 +371,5 @@ h3.sub { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; col
 .memory-content { margin: 0; font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; }
 .memory-actions { display: flex; gap: 14px; }
 .memory-text { width: 100%; min-height: 64px; resize: vertical; line-height: 1.4; }
+
+.health-hint { display: block; color: var(--muted); font-size: 12px; margin-top: 2px; }

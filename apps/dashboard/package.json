@@ -10,7 +10,8 @@
     "lint": "eslint . --max-warnings 0",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "e2e": "playwright test",
+    "e2e:build": "node scripts/e2e-build.mjs",
+    "e2e": "npm run e2e:build && playwright test",
     "e2e:perf": "playwright test --project=perf"
   },
   "dependencies": {

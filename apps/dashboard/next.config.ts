@@ -1,6 +1,9 @@
 import type { NextConfig } from "next";
 
 const config: NextConfig = {
+  // The e2e suite builds into its own folder (NEXT_DIST_DIR=.next-e2e) so it never replaces
+  // the build a running dashboard is serving.
+  distDir: process.env.NEXT_DIST_DIR || ".next",
   reactStrictMode: true,
   poweredByHeader: false,
   transpilePackages: ["three"],

@@ -270,3 +270,12 @@ export interface ProviderStatus {
   cooldown_s?: number | null;
   error?: string | null;
 }
+
+export type CheckStatus = "ok" | "warn" | "fail";
+
+/** GET /api/diagnostics: the `nexus doctor` report. */
+export interface DiagnosticsReport {
+  generated_at: string;
+  status: CheckStatus;
+  checks: { name: string; status: CheckStatus; summary: string; hint?: string | null }[];
+}

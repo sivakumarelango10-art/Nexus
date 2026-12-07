@@ -6,7 +6,7 @@ const WEB_PORT = 3100;
 export default defineConfig({
   testDir: "./e2e",
   timeout: 60_000,
-  expect: { timeout: 10_000, toHaveScreenshot: { maxDiffPixelRatio: 0.01, animations: "disabled" } },
+  expect: { timeout: 10_000, toHaveScreenshot: { maxDiffPixelRatio: 0.002, threshold: 0.05, animations: "disabled" } },
   fullyParallel: false,
   workers: 1,
   retries: 0,
@@ -37,9 +37,11 @@ export default defineConfig({
       timeout: 120_000,
     },
     {
+      // its own build folder: `npm run e2e:build` first; a running dashboard keeps .next
       command: `npx next start --port ${WEB_PORT}`,
       url: `http://127.0.0.1:${WEB_PORT}`,
-      env: { NEXUS_API_URL: `http://127.0.0.1:${API_PORT}`, NEXUS_API_TOKEN: "nexus-e2e-token" },
+      env: { NEXUS_API_URL: `http://127.0.0.1:${API_PORT}`, NEXUS_API_TOKEN: "nexus-e2e-token",
+        NEXT_DIST_DIR: ".next-e2e" },
       reuseExistingServer: false,
       timeout: 120_000,
     },
