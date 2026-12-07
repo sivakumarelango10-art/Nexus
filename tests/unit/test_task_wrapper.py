@@ -80,6 +80,7 @@ def _run(cmd: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str
 
 
 def _hidden_console() -> dict[str, Any]:
+    assert sys.platform == "win32"  # also tells the type checker on Linux CI
     info = subprocess.STARTUPINFO()
     info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
     info.wShowWindow = 0  # SW_HIDE
@@ -122,6 +123,7 @@ def _wait_for_text(log: Path, needle: str, timeout: float = 30.0) -> None:
 
 
 def _alive(pid: int) -> bool:
+    assert sys.platform == "win32"
     handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
     if not handle:
         return False
@@ -173,6 +175,7 @@ def test_timeout_stops_the_whole_process_tree(tmp_path: Path) -> None:
 @pytest.mark.parametrize(("event", "name"), [(0, "ctrl_c"), (1, "ctrl_break")])
 def test_console_cancel_is_recorded_and_the_run_still_finishes(
         tmp_path: Path, event: int, name: str) -> None:
+    assert sys.platform == "win32"
     root, uv = _setup(tmp_path)
     proc = subprocess.Popen(_command(root, uv),  # noqa: S603 - fixed arguments
                             env=_env(tmp_path, FAKE_MODE="slow", FAKE_SECONDS="6"),
