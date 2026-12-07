@@ -741,6 +741,12 @@ def main(argv: list[str] | None = None) -> int:
     i = sub.add_parser("inventory", help="print the stored inventory")
     i.add_argument("--json", action="store_true")
     sub.add_parser("audit-verify", help="verify the audit hash chain")
+    al = sub.add_parser("audit-log", help="read the audit history, newest first (read-only)")
+    al.add_argument("--limit", type=int, default=30)
+    al.add_argument("--action", help="action prefix, e.g. approval. or autonomy.")
+    al.add_argument("--target", help="target contains, e.g. a repository name")
+    al.add_argument("--actor", help="actor contains")
+    al.add_argument("--json", action="store_true")
     sc = sub.add_parser("scan", help="clone + sandboxed scan of one repository (read-only)")
     sc.add_argument("repo", nargs="?", help="owner/name or name")
     sc.add_argument("--deep", action="store_true", help="also run builds")
@@ -879,6 +885,13 @@ def main(argv: list[str] | None = None) -> int:
             return _inventory(db, args.json)
         if args.command == "audit-verify":
             return _audit_verify(db)
+        if args.command == "audit-log":
+            from nexus.ops.audit_view import audit_history, render
+
+            rows = audit_history(db, limit=args.limit, action=args.action, target=args.target,
+                                 actor=args.actor)
+            print(json.dumps(rows, indent=2, default=str) if args.json else render(rows))
+            return 0
         if args.command == "scan":
             from nexus.intelligence.scan_service import reassess_partial_scans, scan_repository
 
