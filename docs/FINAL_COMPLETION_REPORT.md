@@ -7,7 +7,7 @@ Updated 2026-12-07 15:50 IST (10:20 UTC), after a real Windows restart and the a
 | | |
 |---|---|
 | **Final status** | **IMPLEMENTATION COMPLETE, OPERATIONAL VERIFICATION BLOCKED** (section G) |
-| **Completion** | Implementation **100 %** of the mandatory criteria (49 / 49). Operational verification **96 %** (47 / 49 verified; 1 failed a check on a real restart and needs another one, 1 waiting for its scheduled time). Criterion 30 closed 2026-12-07 ~22:00 IST. Every criterion has equal weight; section B lists all of them. |
+| **Completion** | Implementation **100 %** of the mandatory criteria (49 / 49). Operational verification **98 %** (48 / 49 verified; 1 failed a check on a real restart and needs another one). Criterion 23 closed 2026-12-08 02:00 IST by the real scheduled cycle. Criterion 30 closed 2026-12-07 ~22:00 IST. Every criterion has equal weight; section B lists all of them. |
 | **Release version** | `0.1.0` (untagged: a tag on the public repository needs the owner's approval) |
 | **Release commit** | `63c7a2d` on `main` (CI run 47789207885 green). This pass's fixes follow it; their CI is recorded in [operations/RELEASE_EVIDENCE](operations/RELEASE_EVIDENCE.md) after the push |
 | **Release date** | 2026-12-07 |
@@ -72,7 +72,7 @@ and links: [ACCEPTANCE_MATRIX](ACCEPTANCE_MATRIX.md).
 | 21 | Hybrid deployment (local + cloud job) | yes | — | `public-snapshot` scheduled run succeeded | — | ✅ |
 | 22 | Unattended daily cycle | yes | `test_unattended_cycle.py` | cycle #1 (scheduled catch-up) | — | ✅ |
 | 22a | Scheduled tasks start while the API runs | yes | `test_windows_scripts.py` | wrapper run with `nexus.exe` held: exit 0 | — | ✅ |
-| 23 | On-time 02:00 run | yes | — | not yet: next slot 2026-12-08 02:00 | **time** | ⏳ |
+| 23 | On-time 02:00 run | yes | — | task fired 2026-12-08 02:00:01 IST, result 0; cycle #2 scheduled, succeeded ([CYCLE_2026-12-08_REPORT](operations/CYCLE_2026-12-08_REPORT.md)) | — | ✅ |
 | 24 | Reboot / sign-out survival | yes | restart drill (simulated), wrapper trace test | **real restart 2026-12-07 13:14**: 22 of 23 checks passed; sign-in health check 0xC000013A ([operations/REAL_REBOOT_VERIFICATION](operations/REAL_REBOOT_VERIFICATION.md)) | **one more restart** | ❌ |
 | 25 | Missed / interrupted cycles never shown as success | yes | `test_unattended_cycle.py` | Workflow Q drill; restart drill | — | ✅ |
 | 26 | Docker down → postponed, one alert | yes | queue tests | found live by cycle #1 | — | ✅ |
@@ -205,10 +205,10 @@ owner's words as reason), #547 `github.repo_created` {private: true}, #548 `gith
 
 **IMPLEMENTATION COMPLETE, OPERATIONAL VERIFICATION BLOCKED.**
 
-Every mandatory requirement is implemented and tested, and 47 of 49 are verified in real
+Every mandatory requirement is implemented and tested, and 48 of 49 are verified in real
 operation. It is not VERIFIED COMPLETE:
 - 24 failed one check on a real restart and needs another;
-- 23 needs the 2026-12-08 02:00 run to happen.
+- 23 passed on 2026-12-08 at 02:00 IST.
 
 No critical defect is known or hidden, so it is not RELEASE BLOCKED.
 

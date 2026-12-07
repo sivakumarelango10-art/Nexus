@@ -19,8 +19,20 @@ and wake unchanged, API and dashboard answering.
 
 ## Criterion 23: scheduled cycle, slot 2026-12-08 02:00 IST
 
-**Not run yet.** To be filled in from the records after the run (`SESSION_HANDOVER.md`,
-step 1, and `docs/operations/CYCLE_2026-12-08_REPORT.md`).
+**✅ Passed**, checked from the records at about 02:40 IST with `scripts/cycle_evidence.py`
+(read-only), `nexus audit-verify` and `nexus doctor`. Full table:
+`docs/operations/CYCLE_2026-12-08_REPORT.md`.
+
+| Check | Result |
+|---|---|
+| On time | task LastRunTime 2026-12-08 02:00:01 IST, missed 0; cycle row started 02:00:03.9 IST |
+| Result | LastTaskResult 0; wrapper end marker exit 0 after 472 s; log `{"cycle_exit": 0}` |
+| One row | cycle #2, trigger `scheduled`, slot `2026-12-08`, status `succeeded`; one row for the slot |
+| Work | backup `nexus-20261207-203003.db` (2.3 MB); 8 jobs succeeded, 0 failed; 5 scans (3 succeeded, 2 empty); 1 repair goal succeeded; queue empty afterwards |
+| Notifications | `cycle_started` and `cycle_completed` recorded in the dashboard; no external send, because the owner's routing starts at WARNING (desktop) and ERROR (email, Telegram) |
+| Audit | chain OK, 592 entries |
+| Services | API 200, dashboard 200 |
+| Task settings | unchanged: AC-only, stop on battery, wake, IgnoreNew, PT6H, daily 02:00 |
 
 ## Criterion 24: controlled restart
 

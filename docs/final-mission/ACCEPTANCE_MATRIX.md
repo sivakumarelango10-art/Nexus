@@ -3,15 +3,15 @@
 Two separate scores, as the mission requires. The UI checks are **not** merged into the
 operational denominator.
 
-## Operational acceptance: 47 / 49
+## Operational acceptance: 48 / 49
 
 The full table with evidence for all 49 criteria is the canonical
 [`docs/ACCEPTANCE_MATRIX.md`](../ACCEPTANCE_MATRIX.md). This mission changed no verified
-criterion. Open:
+criterion. Closed during the mission: 23. Open: 24.
 
 | # | Criterion | Status | What closes it |
 |---|---|---|---|
-| 23 | An on-time 02:00 run | ⏳ pending | the real scheduled run of 2026-12-08 02:00 IST, checked from the task's and the database's own records (`SESSION_HANDOVER.md`, step 1). No manual or simulated run counts |
+| 23 | An on-time 02:00 run | ✅ real | task fired 2026-12-08 02:00:01 IST, result 0; cycle #2 scheduled, slot 2026-12-08, one row, succeeded 02:07:54; 8/8 jobs; audit OK (`docs/operations/CYCLE_2026-12-08_REPORT.md`) |
 | 24 | Reboot / sign-out survival | ⏳ pending (last attempt ❌ on one check) | one controlled restart after 23 passes, graceful, no forced closing; the armed collector records recovery (`SESSION_HANDOVER.md`, step 2) |
 
 Criterion 30 (email and Telegram) stays ✅ real, with one security caveat: the Gmail app

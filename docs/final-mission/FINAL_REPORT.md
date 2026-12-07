@@ -2,12 +2,12 @@
 
 **Decision: CONDITIONALLY READY.**
 
-NEXUS is not called production ready, and no score here is 100 %, because two real events and
+NEXUS is not called production ready, and no score here is 100 %, because one real event and
 one owner action are still outstanding:
 
-1. **Criterion 23**: the scheduled 02:00 IST cycle of 2026-12-08 has not run yet. It cannot be
-   simulated or replaced by a manual run.
-2. **Criterion 24**: the controlled restart is authorised only after criterion 23 passes.
+1. ~~Criterion 23~~: **passed**. The scheduled cycle started by itself at 02:00:01 IST on
+   2026-12-08 and succeeded (`docs/operations/CYCLE_2026-12-08_REPORT.md`).
+2. **Criterion 24**: the controlled restart, authorised now that criterion 23 has passed.
 3. **Security**: the exposed Gmail app password must be rotated by the owner.
 
 The steps for each are in `SESSION_HANDOVER.md`. No `v0.1.0` tag was created.
@@ -16,7 +16,7 @@ The steps for each are in `SESSION_HANDOVER.md`. No `v0.1.0` tag was created.
 
 | Score | Value | Source |
 |---|---|---|
-| Operational acceptance | **47 / 49** (23 and 24 pending) | `ACCEPTANCE_MATRIX.md`, canonical `docs/ACCEPTANCE_MATRIX.md` |
+| Operational acceptance | **48 / 49** (24 pending) | `ACCEPTANCE_MATRIX.md`, canonical `docs/ACCEPTANCE_MATRIX.md` |
 | UI acceptance (separate) | **22 / 23** pass, 1 partial (UI-04: configuration in the terminal by design) | same |
 
 ## What this mission delivered

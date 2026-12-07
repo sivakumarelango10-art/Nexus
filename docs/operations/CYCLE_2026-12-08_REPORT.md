@@ -5,8 +5,8 @@ the cycle on its own, at its slot, under its real settings. This file is filled 
 task's and the database's own records after the run. Nothing here is simulated, and a manual
 `nexus cycle` would not count.
 
-**Status: not run yet.** Written 2026-12-07 15:30 IST, before the slot; readiness checked again
-at 16:55–17:05 IST (below).
+**Status: ✅ passed.** The task started the cycle on its own at 02:00:01 IST on 2026-12-08 and it
+succeeded at 02:07:54 IST. Checked from the records at about 02:40 IST (Result, below).
 
 ## Preflight (2026-12-07, about 15:10–15:30 IST, read-only)
 
@@ -63,16 +63,18 @@ uv run nexus audit-verify
 
 | Item | Value |
 |---|---|
-| Task LastRunTime / LastTaskResult | |
-| Wrapper `start` / `end` lines | |
-| Cycle id, trigger, scheduled_slot | |
-| Started / finished (UTC) | |
-| Backup file, size, verified | |
-| Jobs planned / succeeded / failed / deferred | |
-| Scans completed / failed / skipped | |
-| Notifications created / delivered | |
-| Agent goals executed | |
-| Memory changes | |
-| Audit chain after the run | |
-| On time? (started within the slot, not a catch-up) | |
-| **Overall** | |
+| Task LastRunTime / LastTaskResult | 2026-12-08 02:00:01 IST / **0**; missed runs 0; next run 2026-12-09 02:00 |
+| Wrapper `start` / `end` lines | start 02:00:02.7 IST (pid 34480, interactive session 1); end 02:07:54.7 IST, 472 s, **exit 0**, console handler installed |
+| Cycle id, trigger, scheduled_slot | #2, `scheduled`, `2026-12-08`; **one** row for the slot (no duplicate) |
+| Started / finished (UTC) | 2026-12-07 20:30:03.9 / 20:37:54.4 (02:00:03.9 / 02:07:54.4 IST); log ends `{"cycle_exit": 0}` |
+| Backup file, size, verified | `nexus-20261207-203003.db`, 2,322,432 bytes, present in `data/backups/`; 11 kept, none removed; `nexus doctor` quick_check ok |
+| Jobs planned / succeeded / failed / deferred | 8 / 8 / 0 / 0 (discover 1, scan 5, agents 1, merge_pending 1); 0 retried, 0 stopped; queue 0 queued, 0 running afterwards |
+| Scans completed / failed / skipped | 5 finished: 3 succeeded, 2 empty repositories (skipped by design), 0 failed. Docker engine reachable, not restarted |
+| Notifications created / delivered | 2 created (#46 `cycle_started` INFO, #47 `cycle_completed` SUCCESS), both in the dashboard's notification centre. No external delivery, by the owner's routing: desktop starts at WARNING, email and Telegram at ERROR. Nothing at WARNING or above was raised |
+| Agent goals executed | 1 `repair` goal, succeeded (audit `agent.goal_created`, `agent.task_started`, `agent.task_succeeded`, `agent.goal_succeeded`) |
+| Memory changes | none recorded in the audit during the run; `nexus doctor`: 16 entries, all embedded |
+| Audit chain after the run | `nexus audit-verify`: chain OK, 592 entries |
+| On time? (started within the slot, not a catch-up) | **yes**: task fired at 02:00:01, the cycle row started 02:00:03.9 |
+| Task settings after the run | Ready; AC-only true, stop on battery true, wake true, IgnoreNew, PT6H, trigger 02:00 daily: unchanged |
+| API / dashboard | `:8765/api/health` 200, `:3000` 200 |
+| **Overall** | **✅ criterion 23 passes.** `nexus doctor` overall WARN only for fleet freshness (38 fresh, 4 not fresh), which is not part of this criterion |

@@ -9,14 +9,16 @@ background observation is claimed after that point.
 
 | Item | State |
 |---|---|
-| Operational acceptance | 47 / 49. Open: **23** (on-time 02:00 cycle) and **24** (restart recovery) |
+| Operational acceptance | 48 / 49. Criterion 23 **passed** (2026-12-08 02:00 cycle, checked ~02:40 IST). Open: **24** (restart recovery) |
 | UI acceptance | 22 / 23 pass, 1 partial (UI-04), scored separately (`ACCEPTANCE_MATRIX.md`) |
 | Code | 3D command centre `044af43`; Integrations, tier fix, leak gate, docs `971db53`; pushed, CI green |
 | Tests | pytest 474 passed; vitest 26; Playwright 52 gates + perf + soak (`FUNCTIONAL_TEST_REPORT.md`) |
 | Owner's running services | API on :8765 and dashboard on :3000 (started from the Startup shortcut). Do not stop them for tests: the e2e suite uses :8799 and :3100 |
 | Release | **No `v0.1.0` tag.** It needs 49 / 49 and the owner's explicit approval |
 
-## Next step 1: criterion 23 (after the 02:00 IST run on 2026-12-08)
+## Step 1 (done): criterion 23 (after the 02:00 IST run on 2026-12-08)
+
+**Passed**: see `docs/operations/CYCLE_2026-12-08_REPORT.md`. Kept below for the record.
 
 The Windows task `\NEXUS AI daily cycle` starts by itself at 02:00 if the laptop is plugged in
 and the owner is signed in (locked is fine). Do not start a cycle by hand: a manual or
