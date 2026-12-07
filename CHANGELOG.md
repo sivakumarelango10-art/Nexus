@@ -18,6 +18,12 @@ stored as failed scans inside succeeded jobs, and the cycle reported "39 succeed
   `scripts/windows/update_task_action.ps1` changes only the tasks' command, never their
   triggers or power conditions.
 
+- `nexus doctor [--json] [--no-probe]` and `GET /api/diagnostics[?probe=true]`: one read-only
+  report (ok / warn / fail with a hint) over the database and audit chain, backups, the
+  scheduler (last cycle, the Windows task's last result and next run, mains power), the job
+  queue (postponed work, expired leases), Docker and the dependency cache, local and cloud AI,
+  fleet coverage, agents and pending approvals, memory, notification delivery, safety switches
+  and disk space. Exit code 1 when any section fails.
 - Shared dependency cache (`execution/depcache.py`, `nexus cache status|prune|clear`): one
   versioned Docker volume per ecosystem (npm, pnpm, and pip for NEXUS's own scanner tools),
   mounted only into install steps in which no repository code runs (lockfile installs with

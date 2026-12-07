@@ -323,6 +323,14 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
             s.execute(select(1))
         return {"status": "ok", "version": __version__, "database": "ok"}
 
+    @app.get("/api/diagnostics")
+    def diagnostics(probe: bool = Query(default=False)) -> dict[str, Any]:
+        """The `nexus doctor` report. Without `probe` it reads the database and files only;
+        with it, it also asks Docker, Ollama and Windows Task Scheduler (a few seconds)."""
+        from nexus.ops.diagnostics import collect
+
+        return collect(settings, database, probe=probe)
+
     @app.get("/api/repositories", response_model=list[RepositoryOut])
     def list_repositories(
         category: str | None = None,

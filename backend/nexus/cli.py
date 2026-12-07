@@ -855,6 +855,10 @@ def main(argv: list[str] | None = None) -> int:
     me.add_argument("--reason", default="", help="correct/forget: why (audited)")
     me.add_argument("--limit", type=int, default=20)
     me.add_argument("--all", action="store_true", help="list: include replaced entries")
+    dr = sub.add_parser("doctor", help="read-only health report of the whole platform")
+    dr.add_argument("--json", action="store_true")
+    dr.add_argument("--no-probe", action="store_true",
+                    help="database and files only: do not contact Docker, Ollama or Windows")
     ca = sub.add_parser("cache", help="shared dependency cache: status | prune | clear")
     ca.add_argument("action", choices=["status", "prune", "clear"], nargs="?",
                     default="status")
@@ -927,6 +931,12 @@ def main(argv: list[str] | None = None) -> int:
             return _memory_cmd(settings, db, args)
         if args.command == "fleet":
             return _fleet_cmd(settings, db, args)
+        if args.command == "doctor":
+            from nexus.ops.diagnostics import collect, render
+
+            report = collect(settings, db, probe=not args.no_probe)
+            print(json.dumps(report, indent=2, default=str) if args.json else render(report))
+            return 1 if report["status"] == "fail" else 0
         if args.command == "cache":
             from nexus.execution.depcache import DependencyCache
 
