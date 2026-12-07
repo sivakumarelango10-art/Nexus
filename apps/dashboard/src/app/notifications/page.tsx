@@ -47,7 +47,7 @@ function NotificationItem({ row, now, busy, onAck }: {
       <span className="notif-delivery" title={deliveryLabel(row)}>
         {row.deliveries.length === 0 ? "dashboard only" : row.deliveries.map((d) => (
           <span key={d.channel} className={`pill pill-${d.status}`}
-            title={d.last_error ?? undefined}>
+            title={d.last_error ?? d.receipt ?? undefined}>
             {`${d.channel} ${d.status}${d.attempts > 1 ? ` ×${d.attempts}` : ""}`}
           </span>
         ))}

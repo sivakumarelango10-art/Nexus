@@ -155,9 +155,11 @@ export interface NotificationSummary {
 
 export interface DeliveryRow {
   channel: string;
-  status: "pending" | "sent" | "failed" | "cancelled";
+  status: "pending" | "sending" | "sent" | "failed" | "cancelled";
   attempts: number;
   last_error: string | null;
+  /** What the provider confirmed (SMTP acceptance, Telegram message id); null before 2026-12-07. */
+  receipt?: string | null;
 }
 
 export interface NotificationRow {

@@ -62,6 +62,9 @@ class Category(StrEnum):
 
 
 MAX_ATTEMPTS = 5
+# How long a claimed delivery ("sending") belongs to the process that claimed it. Longer than
+# any channel's own timeout; after it, a row whose sender died is due again.
+SEND_LEASE = timedelta(minutes=10)
 TITLE_MAX = 160
 MESSAGE_MAX = 2000
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
@@ -205,35 +208,92 @@ def deliver_pending(db: Database, settings: Settings, *,
             channels = build_channels(settings)
         now = now or datetime.now(UTC)
         with db.session() as s:
-            query = select(NotificationDelivery).where(
-                NotificationDelivery.status == "pending",
+            query = select(NotificationDelivery.id).where(
+                NotificationDelivery.status.in_(("pending", "sending")),
                 NotificationDelivery.next_attempt_at <= now)
             if notification_ids is not None:
                 query = query.where(NotificationDelivery.notification_id.in_(notification_ids))
             due = list(s.scalars(query.order_by(NotificationDelivery.id).limit(50)))
-            for delivery in due:
-                outcome = _attempt(delivery, channels.get(delivery.channel), now)
+        for delivery_id in due:
+            outcome = _deliver_one(db, delivery_id, channels, now)
+            if outcome is not None:
                 stats[outcome] += 1
     except Exception:  # noqa: BLE001
         log.exception("notification delivery pass failed")
     return stats
 
 
-def _attempt(delivery: NotificationDelivery, channel: Channel | None, now: datetime) -> str:
-    delivery.attempts += 1
+def _deliver_one(db: Database, delivery_id: int, channels: Mapping[str, Channel],
+                 now: datetime) -> str | None:
+    """Claim one delivery, send it, record the result: three steps, each committed.
+
+    The claim is a compare-and-set on the row, so when the API, the worker and the sign-in
+    check deliver at the same moment only one of them sends. The attempt count is saved before
+    sending: a process that dies mid-send (restart, sign-out) still uses up an attempt, and its
+    row comes back as due once SEND_LEASE has passed. That retry can repeat a message the
+    provider had already accepted (at least once, never silently lost), and it stops after
+    MAX_ATTEMPTS like any other failure. Returns None when another process took the row.
+    """
+    with db.session() as s:
+        row = s.get(NotificationDelivery, delivery_id)
+        if row is None or row.status not in ("pending", "sending") or row.next_attempt_at > now:
+            return None
+        previous, attempts = row.status, row.attempts
+        result = s.execute(update(NotificationDelivery).where(
+            NotificationDelivery.id == delivery_id,
+            NotificationDelivery.status == previous,
+            NotificationDelivery.attempts == attempts).values(
+                status="sending", attempts=attempts + 1,
+                next_attempt_at=now + SEND_LEASE))
+        if getattr(result, "rowcount", 0) != 1:
+            return None
+        attempts += 1
+        channel_name = row.channel
+        notification = s.get(Notification, row.notification_id)
+        if previous == "sending":
+            log.warning("delivery %s via %s: the previous attempt was interrupted before its "
+                        "result was recorded; trying again", delivery_id, channel_name)
+            if attempts > MAX_ATTEMPTS:
+                s.execute(update(NotificationDelivery).where(
+                    NotificationDelivery.id == delivery_id).values(
+                        status="failed", attempts=attempts - 1,
+                        last_error=f"gave up: {MAX_ATTEMPTS} attempts were interrupted"))
+                return "failed"
+        if notification is not None:
+            s.expunge(notification)  # read by the channel after this session is closed
+
+    receipt: str | None = None
+    error: Exception | None = None
     try:
+        channel = channels.get(channel_name)
         if channel is None:
-            raise DeliveryError(f"channel {delivery.channel} is not configured", permanent=True)
-        receipt = channel.send(delivery.notification)
+            raise DeliveryError(f"channel {channel_name} is not configured", permanent=True)
+        if notification is None:
+            raise DeliveryError("notification no longer exists", permanent=True)
+        receipt = channel.send(notification)
     except Exception as exc:  # noqa: BLE001 - recorded on the delivery row
-        permanent = isinstance(exc, DeliveryError) and exc.permanent
-        delivery.last_error = clean(f"{exc.__class__.__name__}: {exc}", 300)
-        if permanent or delivery.attempts >= MAX_ATTEMPTS:
+        error = exc
+
+    with db.session() as s:
+        row = s.get(NotificationDelivery, delivery_id)
+        if row is None:
+            return None
+        return _record_outcome(row, attempts, receipt, error, now)
+
+
+def _record_outcome(delivery: NotificationDelivery, attempts: int, receipt: str | None,
+            error: Exception | None, now: datetime) -> str:
+    delivery.attempts = attempts
+    if error is not None:
+        permanent = isinstance(error, DeliveryError) and error.permanent
+        delivery.last_error = clean(f"{error.__class__.__name__}: {error}", 300)
+        if permanent or attempts >= MAX_ATTEMPTS:
             delivery.status = "failed"
             log.warning("delivery %s via %s failed permanently: %s", delivery.id,
                         delivery.channel, delivery.last_error)
             return "failed"
-        delivery.next_attempt_at = now + backoff(delivery.attempts)
+        delivery.status = "pending"
+        delivery.next_attempt_at = now + backoff(attempts)
         return "retry"
     delivery.status = "sent"
     delivery.delivered_at = now

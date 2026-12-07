@@ -10,12 +10,12 @@ stripped of control characters and length-limited.
 | Channel | Configured here | Evidence |
 |---|---|---|
 | Dashboard notification centre | always on | in daily use |
-| Windows desktop toast | yes (`NEXUS_NOTIFY_DESKTOP=true`) | **39 real deliveries, 0 failed** (`notification_deliveries`) |
+| Windows desktop toast | yes (`NEXUS_NOTIFY_DESKTOP=true`) | **40 real deliveries, 0 failed** (`notification_deliveries`, 2026-12-07 17:00 IST; all 40 predate the receipt column, so their `receipt` is empty, and the history is intact after the additive migration) |
 | Email (SMTP) | **no** | **Not live-tested.** Code and unit tests only (mocked SMTP). Needs your SMTP account. |
 | Telegram bot | **no** | **Not live-tested.** Code and unit tests only (mocked HTTP). Needs a bot token and chat id. |
 
 Email and Telegram stay "not live-tested" until you configure them and a real test alert arrives
-(section 4). On 2026-12-07 `nexus notify check` reported neither configured (no SMTP or Telegram
+(section 4). On 2026-12-07 (15:30 and again 17:00 IST) `nexus notify check` reported neither configured (no SMTP or Telegram
 settings, neither secret stored): the live test is **blocked on the owner's credentials**.
 Failure handling (retry with backoff, permanent failures not retried, a broken channel never
 stopping a cycle) and duplicate prevention (dedupe window, escalation re-sent) are verified by
@@ -139,6 +139,19 @@ arrive. Record both in section 1.
   Hover to see the error.
 - Recording and delivering alerts never raises an error, so a broken channel cannot stop the
   worker, the scheduler or a cycle.
+- **Each delivery is claimed, sent and recorded in three separate steps.** The claim marks the
+  row `sending` and saves the attempt count before anything is sent. Only one process can
+  claim a row (compare-and-set), so when the API, the worker and the sign-in check deliver at the
+  same moment, each alert is sent by one of them. If NEXUS stops mid-send (restart, sign-out), the row stays `sending` for 10 minutes
+  (`SEND_LEASE`), then it is due again. That retry can repeat a message the provider had already
+  accepted: delivery is *at least once*, never silently dropped. An alert whose attempts keep
+  being interrupted stops after 5, like any other failure (`gave up: 5 attempts were
+  interrupted`). Before 2026-12-07 one pass saved all its results at the end, so a stop
+  mid-pass re-sent everything already sent in that pass. A second pass running at the same time
+  waited 5 s on the database lock, then gave up silently (measured against the old code).
+- Hovering a sent channel on the dashboard shows the provider's receipt (for example
+  `telegram message_id 77`, or for email that the server *accepted* the message; acceptance is
+  not proof it reached the inbox).
 
 ## 6. Acknowledge
 

@@ -6,7 +6,9 @@ says what to do next:
 uv run nexus doctor
 ```
 The same report is on the dashboard (Overview → Platform health) and at `GET /api/diagnostics`.
-Logs are in `data\logs`: `scheduler.log`, `api.log`, `dashboard.log` and `startup.log`.
+Logs are in `data\logs`: `scheduler.log` (the task wrapper's start/signal/end lines),
+`scheduler-cycle.log` and `scheduler-health-check.log` (each command's output), `api.log`,
+`dashboard.log` and `startup.log`.
 
 ## Scheduler and cycles
 
@@ -14,7 +16,11 @@ Logs are in `data\logs`: `scheduler.log`, `api.log`, `dashboard.log` and `startu
 |---|---|
 | Task *Last Run Result* `2` | Not an error: the cycle finished with work postponed, usually because Docker was down. The jobs stay queued and run next time. |
 | Task *Last Run Result* `3` | Skipped: another cycle was running. |
-| Task *Last Run Result* `1` | The cycle failed or jobs failed. Look at the end of `scheduler.log`, then `uv run nexus jobs`. |
+| Task *Last Run Result* `1` | The cycle failed or jobs failed. Look at the end of `scheduler-cycle.log`, then `uv run nexus jobs`. |
+| Task *Last Run Result* `5` (health check) | It could not check: the database was not ready (locked, still starting) or a check failed. The output (`scheduler-health-check.log`) says `not_ready` or `check_failed` with the reason. Not a sign of corruption; `uv run nexus doctor` checks integrity. |
+| Task *Last Run Result* `124` | The wrapper's time bound was reached and it stopped the command. `scheduler.log` has `"timeout":true`. |
+| Task *Last Run Result* `125` | The wrapper could not start the command: its `end` line in `scheduler.log` has the `error` (NEXUS folder or `uv` not found). If the folder itself was missing, look in `%LOCALAPPDATA%\NEXUS\scheduler-wrapper.log`. |
+| Task *Last Run Result* `0xC000013A` | Windows sent the task's console a control event (closed, Ctrl+C, sign-out). `scheduler.log` has a `signal` line naming it ([REAL_REBOOT_VERIFICATION](operations/REAL_REBOOT_VERIFICATION.md)). A Task Scheduler stop shows `0x41306` instead. |
 | `267011` / `267009` | Windows codes for "has not run yet" and "running". Not errors. |
 | Scheduled cycle didn't run | The PC was asleep, signed out or **on battery**. The cycle runs on mains power only, by design. It catches up at the next wake or sign-in while plugged in ([SCHEDULER_OPERATIONS §3](SCHEDULER_OPERATIONS.md#3-when-the-cycle-can-run)). |
 | Missed-run alert after the PC was off | Expected. Acknowledge it and run `uv run nexus cycle`. |

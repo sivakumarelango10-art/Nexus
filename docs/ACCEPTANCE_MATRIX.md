@@ -48,15 +48,15 @@ earlier stage-by-stage record is in [IMPLEMENTATION_TRACKER](IMPLEMENTATION_TRAC
 |---|---|---|---|
 | 22 | Daily cycle runs unattended from Task Scheduler | ✅ real (catch-up) | cycle #1, 2026-12-07, with backup, plan and worker ([SCHEDULER_OPERATIONS](SCHEDULER_OPERATIONS.md)) |
 | 22a | Scheduled tasks start even while the API holds `nexus.exe` | ✅ real | wrapper uses `--no-sync`; run by hand with the exe held: exit 0; `test_windows_scripts.py` |
-| 23 | An on-time 02:00 run | ⏳ pending | the 2026-12-07 slot was skipped on battery, as designed. Next slot 2026-12-08 02:00; preflight passed at 15:30 IST (task Ready, mains-only unchanged, PC on mains, Docker up): [operations/CYCLE_2026-12-08_REPORT](operations/CYCLE_2026-12-08_REPORT.md). Not simulated. |
-| 24 | Reboot / sign-out survival | ❌ failed (1 check), retest needs a restart | **real** restart 2026-12-07 13:14 (NEXUS idle): data, API, dashboard, policy and audit chain intact; no duplicate PR or merge; but the sign-in health check ended 0xC000013A with no output, against the documented expectation of result 0 ([operations/REAL_REBOOT_VERIFICATION](operations/REAL_REBOOT_VERIFICATION.md)). The wrapper now leaves start/end markers. In-flight recovery is shown only by the **simulated** drill ([SCHEDULER_OPERATIONS §6a](SCHEDULER_OPERATIONS.md)) |
+| 23 | An on-time 02:00 run | ⏳ pending | the 2026-12-07 slot was skipped on battery, as designed. Next slot 2026-12-08 02:00; preflight passed at 15:30 IST (task Ready, mains-only unchanged, PC on mains, Docker up): [operations/CYCLE_2026-12-08_REPORT](operations/CYCLE_2026-12-08_REPORT.md). Readiness re-checked 17:00 IST (on mains, task settings unchanged, doctor OK). Not simulated. |
+| 24 | Reboot / sign-out survival | ❌ failed (1 check), retest needs a restart | **real** restart 2026-12-07 13:14 (NEXUS idle): data, API, dashboard, policy and audit chain intact; no duplicate PR or merge; but the sign-in health check ended 0xC000013A with no output, against the documented expectation of result 0 ([operations/REAL_REBOOT_VERIFICATION](operations/REAL_REBOOT_VERIFICATION.md)). The wrapper now leaves start/end markers. In-flight recovery is shown only by the **simulated** drill ([SCHEDULER_OPERATIONS §6a](SCHEDULER_OPERATIONS.md)). Investigated without a restart: not a Task Scheduler stop (that gives 0x41306, measured), not the task's setup (same task on demand: 0x0). The wrapper now records the console event and shields the command (D-10, D-13). Retest needs the owner's restart |
 | 25 | Missed and interrupted cycles detected, never reported as success | ✅ real | Workflow Q drill; `test_unattended_cycle.py` |
 | 26 | Docker down → scans postponed, one alert | ✅ real + ✅ tested | found by cycle #1; `JobQueue.defer` tests |
 | 27 | Backups every cycle, verified restore | ✅ real | `nexus backup --verify-restore`; restore into a separate folder ([BACKUP_AND_RECOVERY §3](BACKUP_AND_RECOVERY.md)) |
 | 28 | Recovery after interruption: no duplicate or destructive action | ✅ real (scratch data) | Workflow Q: 3 jobs, 43 distinct repositories, audit chain OK; defect found and fixed (`b168659`). Restart drill: replayed publish/merge of both merged repairs refused with 0 GitHub calls |
 | 29 | Notifications: dashboard and desktop | ✅ real | 39 desktop deliveries, 0 failed ([NOTIFICATIONS](NOTIFICATIONS.md)) |
 | 29a | Notification events: failed scans and repairs, approvals, PRs opened, merges, scheduler, backup and provider failures, cycle summaries | ✅ tested | `test_repair.py` (repair, PR, merge events), `test_notifications.py`, `test_unattended_cycle.py` |
-| 30 | Notifications: email and Telegram | 🔒 blocked (credentials) | code tested with fakes, including 13 failure classes (S-3); each send now stores a provider receipt (SMTP acceptance, Telegram `message_id`). `nexus notify check` (2026-12-07 15:20): neither channel configured, no secrets stored. One real send each needs the owner's SMTP account and bot token |
+| 30 | Notifications: email and Telegram | 🔒 blocked (credentials) | code tested with fakes, including 14 failure classes (S-3, plus a Telegram network timeout), and interrupted and overlapping deliveries (D-12); each send now stores a provider receipt (SMTP acceptance, Telegram `message_id`). `nexus notify check` (2026-12-07 15:20 and 17:00): neither channel configured, no secrets stored. One real send each needs the owner's SMTP account and bot token |
 | 31 | Observability: one health report | ✅ real | `nexus doctor`, `/api/diagnostics`, Platform health panel |
 | 32 | Audit log: hash-chained and readable | ✅ real | `nexus audit-verify` OK; `nexus audit-log` |
 
@@ -77,7 +77,7 @@ earlier stage-by-stage record is in [IMPLEMENTATION_TRACKER](IMPLEMENTATION_TRAC
 | # | Gate | Status | Result |
 |---|---|---|---|
 | 40 | ruff, pyright | ✅ | clean |
-| 41 | pytest (unit + integration) | ✅ | 431 passed, 5 deselected (marker tests, below) |
+| 41 | pytest (unit + integration) | ✅ | 452 passed, 5 deselected (marker tests, below); 2026-12-07 evening |
 | 42 | pytest -m docker | ✅ | 4 passed (re-run 2026-12-07 afternoon) |
 | 43 | pytest -m live | ✅ | 1 passed (read-only GitHub calls) |
 | 44 | ESLint, tsc, vitest, production build | ✅ | clean; 18 passed |

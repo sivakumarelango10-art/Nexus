@@ -102,7 +102,7 @@ documented expectation (health check result 0 at sign-in) was not met.
 
 | Suite | Result |
 |---|---|
-| Backend tests (`pytest`) | **431 passed**, 0 failed; 5 deselected by marker and run separately (afternoon pass) |
+| Backend tests (`pytest`) | **452 passed**, 0 failed; 5 deselected by marker and run separately (`-m docker` 4 passed, `-m live` 1 passed; evening pass) |
 | Sandbox tests (`pytest -m docker`) | **4 passed** (afternoon pass) |
 | Live GitHub (`pytest -m live`) | **1 passed** (afternoon pass) |
 | Frontend unit (vitest) | **18 passed** (3 files; release pass, dashboard unchanged since) |

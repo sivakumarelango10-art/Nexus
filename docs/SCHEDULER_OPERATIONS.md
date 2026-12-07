@@ -47,8 +47,18 @@ and still record a failed scan, and the report says so.
 scripts\windows\register_daily_task.ps1 -At 02:00 -HealthCheckAtLogon -WakeToRun
 ```
 
-This registers two per-user tasks. Both run `scripts\windows\run_nexus_task.ps1`, which appends
-UTF-8 output to `data\logs\scheduler.log` and passes on NEXUS's exit code.
+This registers two per-user tasks. Both run `scripts\windows\run_nexus_task.ps1`, which runs the
+command in its own hidden console, passes on NEXUS's exit code and writes UTF-8 logs:
+
+| File | Contents |
+|---|---|
+| `data\logs\scheduler-cycle.log`, `data\logs\scheduler-health-check.log` | the command's own output, one file per command (since 2026-12-07 17:00 IST; earlier output is in `scheduler.log`) |
+| `data\logs\scheduler.log` | one JSON line per wrapper event: `start` (time, pid, user, session, paths), `signal` (Windows sent the console `close`, `logoff`, `shutdown`, `ctrl_c` or `ctrl_break`), `skipped`, `end` (exit code, seconds, `timeout`, `error`, `previous_run_unfinished`) |
+
+Exit codes besides NEXUS's own: `3` the same command's wrapper was already running, `5` the
+health check could not check (database not ready, or a check failed), `124` the wrapper's time
+bound was reached (cycle 21 000 s, health check 540 s, both below the task limits) and the process
+tree was stopped, `125` the wrapper could not start the command (NEXUS folder or `uv` missing).
 
 | Task | Trigger | Power | Limits |
 |---|---|---|---|
@@ -94,7 +104,10 @@ and at `GET /api/diagnostics`.
 Get-ScheduledTask 'NEXUS AI daily cycle' | Get-ScheduledTaskInfo
 ```
 ```powershell
-Get-Content data\logs\scheduler.log -Tail 50
+Get-Content data\logs\scheduler-cycle.log -Tail 50
+```
+```powershell
+Get-Content data\logs\scheduler.log -Tail 10
 ```
 On the dashboard, Notifications → *Nightly cycle runs* lists each run with its summary.
 
@@ -187,9 +200,12 @@ copy: its scratch folder has no backups, and its newest cycle was the injected i
 One real restart has been checked so far (2026-12-07 13:14, NEXUS idle). NEXUS came back intact,
 but the sign-in health check ended with 0xC000013A and left no output, so the check is not
 passed. Full record: [operations/REAL_REBOOT_VERIFICATION.md](operations/REAL_REBOOT_VERIFICATION.md).
-Since then `run_nexus_task.ps1` writes a JSON `start` line before each scheduled command and an
-`end` line with the exit code after it, in `data/logs/scheduler.log`: a run Windows stops leaves
-a `start` without an `end`.
+Since then `run_nexus_task.ps1` writes a JSON `start` line before each scheduled command, a
+`signal` line when Windows sends the console a control event, and an `end` line with the exit
+code in a `finally` block, all in `data/logs/scheduler.log`. A run Windows kills leaves a `start`
+(and usually a `signal`) without an `end`, and the next run reports it as
+`previous_run_unfinished`. The investigation of the 0xC000013A result and the test plan for the
+next restart are in the reboot report.
 
 Plan for the next restart, with nothing running that matters
 (no cycle, no repair goal; check with `uv run nexus jobs` and `uv run nexus agents status`):

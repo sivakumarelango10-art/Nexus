@@ -11,7 +11,7 @@ For the person who owns the NEXUS installation. Day-to-day use of the dashboard 
 | Settings | `.env` (never committed). Secrets in Windows Credential Manager (`nexus keys`). |
 | Database | `data\database\nexus.db` (SQLite, WAL) |
 | Backups | `data\backups\` (14 kept) |
-| Logs | `data\logs\`: `scheduler.log`, `api.log`, `dashboard.log`, `startup.log` |
+| Logs | `data\logs\`: `scheduler.log` (task wrapper lines), `scheduler-cycle.log`, `scheduler-health-check.log`, `api.log`, `dashboard.log`, `startup.log` |
 | Reports, evidence | `data\reports\`, `data\evidence\` |
 | Clones of scanned repositories | `workspace\repositories\` (re-created on demand) |
 | Emergency stop flag | `data\STOP` |

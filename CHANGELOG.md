@@ -5,6 +5,25 @@ release is in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
 ## Unreleased: completion audit (2026-12-07)
 
+### Fixed (evening pass: operational reliability)
+- Scheduled-task wrapper (`run_nexus_task.ps1`), after the sign-in health check ended with
+  0xC000013A on a real restart. It now records any console control event Windows sends
+  (`signal` line), runs the command in its own hidden console so that event cannot cut it off,
+  bounds the run (exit 124), allows one run per command (exit 3), writes the `end` line in a
+  `finally` block, reports an earlier run that never finished, and reports a bad setup as
+  exit 125. Each command's output goes to its own file (`scheduler-cycle.log`,
+  `scheduler-health-check.log`): `cmd`'s `>>` kept `scheduler.log` locked for writing for a
+  whole run, so other lines, including a parallel health check's, were silently lost.
+- `nexus health-check` no longer prints all-zero counts with exit 0 when it could not check.
+  It waits briefly for the database, then reports `not_ready` or `check_failed` with exit 5,
+  never as corruption.
+- Notifications: each delivery is claimed, sent and recorded as separate steps. A restart
+  mid-pass no longer re-sends what was already sent in that pass, and an interrupted send still
+  uses up an attempt. A second process delivering at the same moment skips rows that are already
+  claimed, where before it waited 5 s on the database lock and then gave up without a word.
+  Delivery is at least once.
+- Dashboard: hovering a sent channel shows the provider's receipt.
+
 ### Fixed (afternoon pass, after a real Windows restart)
 - The test suite no longer writes into the live `data/logs/nexus.jsonl`. A CLI test pointed the
   root log handler at the real data directory and kept it for the session. A conftest guard

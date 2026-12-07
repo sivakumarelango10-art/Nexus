@@ -23,6 +23,10 @@ from nexus.logging_setup import configure_logging
 
 log = logging.getLogger("nexus")
 
+# `nexus health-check` exit code when it could not check (database not ready, a check failed):
+# not the same as "healthy" (0), and not a sign of corruption.
+HEALTH_NOT_CHECKED = 5
+
 
 def _client(settings: Settings) -> GitHubClient:
     credential = resolve_credential(settings.github_auth_mode, os.environ)
@@ -325,17 +329,20 @@ def _notify_cmd(settings: Settings, db: Database, args: argparse.Namespace) -> i
 
     if args.command == "health-check":
         allow_recover = bool(getattr(args, "recover", False))
+        errors: list[str] = []
         if settings.cycle_auto_recover or allow_recover:
             rec = asyncio.run(recover_missed_cycles(db, settings, allow_disabled=allow_recover))
             health = rec["health"]
             recovery = {k: v for k, v in rec.items() if k not in ("health",)}
         else:
-            health = check_cycle_health(db, settings)
+            health = check_cycle_health(db, settings, errors=errors)
             recovery = {"action": "disabled", "recovered_slot": None, "exit_code": None,
                         "plan": assess_recovery(db, settings)}
-        print(json.dumps({"health": health, "recovery": recovery,
+        # Zero counts are only a clean bill of health when every check actually ran.
+        print(json.dumps({"status": "check_failed" if errors else "ok", "health": health,
+                          "errors": errors, "recovery": recovery,
                           "delivery": deliver_pending(db, settings)}))
-        return 0
+        return HEALTH_NOT_CHECKED if errors else 0
     if args.action == "telegram-chats":
         from nexus.notify.service import DeliveryError
         from nexus.notify.telegram_setup import find_chats
@@ -798,7 +805,8 @@ def main(argv: list[str] | None = None) -> int:
     nt.add_argument("--all", action="store_true", help="ack: every unacknowledged alert")
     nt.add_argument("--severity", default="WARNING", help="test: INFO..CRITICAL")
     hc = sub.add_parser("health-check", help="detect missed/interrupted cycles and stalled jobs, "
-                                             "then deliver pending alerts")
+                                             "then deliver pending alerts (exit 0 checked, "
+                                             f"{HEALTH_NOT_CHECKED} could not check)")
     hc.add_argument("--recover", action="store_true",
                     help="run missed-cycle catch-up if eligible inside the catch-up window")
     wk = sub.add_parser("worker", help="run queued jobs until the queue is empty")
@@ -889,7 +897,19 @@ def main(argv: list[str] | None = None) -> int:
     settings = Settings.load()
     configure_logging(settings.log_dir)
     db = Database(settings.database_url)
-    db.create_all()
+    if args.command == "health-check":
+        # Runs at sign-in, possibly before the disk or another process has let go of the
+        # database: retry briefly, then say "not ready" instead of failing with a traceback.
+        from nexus.orchestrator.cycle import wait_for_database
+
+        problem = wait_for_database(db)
+        if problem is not None:
+            print(json.dumps({"status": "not_ready", "component": "database",
+                              "detail": problem, "retryable": True}))
+            db.dispose()
+            return HEALTH_NOT_CHECKED
+    else:
+        db.create_all()
     try:
         if args.command == "status":
             return asyncio.run(_status(settings))

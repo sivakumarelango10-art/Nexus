@@ -76,7 +76,100 @@ What changed because of it (commit after this report):
   A run that Windows stops leaves a "start" with no "end", plus its timestamps.
 - Test `test_wrapper_leaves_a_trace_when_windows_stops_the_run`.
 
-### To close criterion 24
+## Investigation of the 0xC000013A result (2026-12-07, 16:20–17:00 IST)
+
+Nothing below needed a restart, and no Windows setting was changed. The Task Scheduler history
+log stays off (the owner's setting). Both NEXUS tasks were read, not modified, apart from two
+on-demand runs of the health check.
+
+### What the records show
+
+| Evidence | Source | What it says |
+|---|---|---|
+| The health-check PowerShell engine started at 13:15:14, ready 13:15:21 (pid 6924) | Windows PowerShell log, event 400; PowerShell/Operational 40961/40962 | The task did start, 19 s after sign-in |
+| **No engine-stopped event (403) for that engine** | Windows PowerShell log | It did not end normally. A normal run of the same task at 16:30 logs both 400 and 403 (61 s apart) |
+| Task result `0xC000013A` (STATUS_CONTROL_C_EXIT) | `Get-ScheduledTaskInfo` | The process ended because of a console control event (Ctrl+C, Ctrl+Break, its console closing, sign-out or shutdown) that nothing handled |
+| No sign-out, shutdown or second sign-in after 13:15:02 | System log: Winlogon 7001/7002, Kernel-Power | Not a sign-out or shutdown |
+| No crash or hang report for powershell, cmd, uv or python | Application log: Windows Error Reporting, Application Error / Hang | Not a crash |
+| Nothing in `scheduler.log`, no NEXUS log line between 07:44 and 09:14 UTC | `data/logs` | The command printed nothing (it prints only when it finishes) |
+
+### What it was not (tested, not assumed)
+
+| Candidate | How it was ruled out |
+|---|---|
+| Task Scheduler stopped it (10-minute time limit, or "End") | Two temporary tasks (`NEXUS-diag-timelimit` with a 1-minute limit, `NEXUS-diag-stop` stopped by `Stop-ScheduledTask`), both deleted afterwards: **both end with `0x41306`**, not `0xC000013A` |
+| NEXUS or the health check failed | A NEXUS failure is an exit code (1, 4, 5…), not an NTSTATUS. `nexus health-check` never touches Docker |
+| The task, wrapper, working directory, identity or `uv` path is wrong | The same task started on demand at 16:30:54 (`Start-ScheduledTask`, same action, same user `ELANGO\sivak`, interactive, session 1): result `0x0` in 61.7 s (60 s planned delay + 1.4 s check). Again at 16:56 with the new wrapper: `0x0`, start and end lines written |
+| Docker not ready | The check reads only the database, and Docker is not involved (test `test_health_check_does_not_need_docker`) |
+
+**What remains** is a console control event delivered to the task's console during the first
+minutes after sign-in, while the session was still starting (Windows Update, WSL, the TPM
+service and the startup apps were all starting between 13:15 and 13:18). The Windows logs
+available here do not say which event or what sent it, so this report does not name a cause.
+
+### What changed so that the next restart answers the question
+
+`scripts/windows/run_nexus_task.ps1` (behaviour tested by `tests/unit/test_task_wrapper.py`,
+which runs the real script on Windows):
+
+- **Records the event.** A console handler writes `{"wrapper":"signal","event":"close"|
+  "logoff"|"shutdown"|"ctrl_c"|"ctrl_break",...}` the moment Windows sends one. Ctrl+C and
+  Ctrl+Break are ignored (nobody types into a scheduled task); close, logoff and shutdown
+  can't be refused, so that line is the last thing written.
+- **Shields the command.** The NEXUS command runs in its own hidden console, so an event sent
+  to the wrapper's console does not reach it (tested: Ctrl+C and Ctrl+Break sent to the
+  wrapper, and the command still finishes with exit 0).
+- **Start line with context:** time, pid, user, session, interactive or not, working directory,
+  NEXUS folder, `uv` path, output file, delay and timeout. **End line in a `finally` block:**
+  exit code, seconds, child pid, timeout or wrapper error.
+- **Bounded:** health check 540 s and cycle 21 000 s (each below its task's own limit, so the
+  end line is still written). After that, the whole process tree is stopped and the exit code
+  is 124.
+- **One run per command:** a second wrapper of the same command records `skipped` and exits
+  3. The lock is scoped to the NEXUS folder.
+- **Unfinished runs are reported.** The next run's end line carries
+  `previous_run_unfinished` (pid, time, last line) when an earlier run left a start with no end.
+- **Bad setup is reported, not crashed:** a missing NEXUS folder, `uv` not found, or no
+  `USERPROFILE` gives exit 125 with the reason. A missing folder's trace goes to
+  `%LOCALAPPDATA%\NEXUS\scheduler-wrapper.log`.
+- **Logs that cannot block each other.** `cmd`'s `>>` keeps its file open with read-only
+  sharing for the whole run (measured), so while one command ran, every other write to
+  `scheduler.log` failed silently. The wrapper's and the handler's lines would have been lost,
+  and a sign-in check during a long cycle could not have logged at all. Each command's output
+  now has its own file (`scheduler-cycle.log`, `scheduler-health-check.log`), and
+  `scheduler.log` holds only the wrapper's lines, written with shared access.
+
+`nexus health-check` itself: it waits for the database (3 tries, 5 s apart), then reports
+`{"status":"not_ready","component":"database",…}` with exit 5. A check that fails part-way gives
+`"status":"check_failed"` with the error, also exit 5. Before, both cases printed all-zero counts
+and exit 0, the same as a healthy system. A slow or locked database is reported as "not ready",
+never as corruption.
+
+The task definitions did not change: same action line, trigger, power conditions and limits.
+The wrapper script is what changed.
+
+### Safe real-restart test plan (needs the owner's go-ahead; NEXUS never restarts Windows)
+
+1. Before: `uv run nexus doctor` and `uv run nexus audit-verify` (both should be OK). Note the
+   time. Optional, to test real recovery: leave a scan running (`uv run nexus scan Clock`).
+2. Restart from the Start menu, sign in as usual, and wait 5 minutes.
+3. Collect (read-only):
+
+   ```powershell
+   Get-Content F:\Nexus\data\logs\scheduler.log -Tail 8
+   Get-Content F:\Nexus\data\logs\scheduler-health-check.log -Tail 2
+   Get-ScheduledTaskInfo -TaskName 'NEXUS AI health check' | Select LastRunTime, LastTaskResult
+   uv run nexus doctor; uv run nexus audit-verify; uv run nexus jobs --limit 5
+   ```
+
+4. **Pass:** a `start` and an `end` line for `health-check` with `"exit":0`, task result 0,
+   `"status": "ok"` in the output file, and the 22 checks in the table above again.
+   **If it fails again,** the `signal` line (or `previous_run_unfinished` on the next run)
+   names the event, and that is the evidence to fix it.
+
+Criterion 24 stays **pending** until that restart passes.
+
+### Earlier note (superseded by the test plan above)
 
 The next restart (any restart, whenever the owner chooses) should be checked with
 SCHEDULER_OPERATIONS §6a step 3, plus:

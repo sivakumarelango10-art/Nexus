@@ -22,7 +22,7 @@ results is checked the same way; its own result is given in the session report.
 |---|---|
 | `ruff check backend tests` | clean |
 | `pyright` | 0 errors |
-| `pytest` (default markers) | 431 passed, 5 deselected |
+| `pytest` (default markers) | 452 passed, 5 deselected (evening pass; 431 at `cc82148`) |
 | `pytest -m docker` | 4 passed |
 | `pytest -m live` | 1 passed (read-only GitHub) |
 | `gitleaks git .` / `gitleaks dir docs` | no unreviewed leaks |

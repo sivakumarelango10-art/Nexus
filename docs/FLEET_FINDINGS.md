@@ -300,3 +300,60 @@ from the last discovery (2026-12-06). Another small defect (D-09), fixed in the 
 and discovery reporting a newer commit still makes it outdated
 (`test_scan_of_a_newer_head_than_the_inventory_is_fresh_not_outdated`). NEXUS itself will show
 `outdated` again after every new commit until the nightly cycle rescans it. That is correct.
+
+## Evening check, 2026-12-07 17:00 IST
+
+Read from the live database (`nexus fleet`), not from the counts above: **43 repositories,
+fresh 38, partial 2, empty 2, outdated 1.** The outdated one is NEXUS itself, behind by today's
+own commits. Its rescan after this evening's commit is recorded below. The new private
+`mindvault-cli` (approval #3) is not in the inventory yet: discovery runs in the nightly cycle.
+
+### The two partial scans: can they be improved safely?
+
+| Repository | What is missing | Safe improvement available? |
+|---|---|---|
+| KalviLearn (#111, 67 %) | `node-test` hit the 900 s limit with no output | **No change in NEXUS.** `npm test` is `npx tsx scripts/test-evaluation-pipeline.ts` (551 lines), which submits Python, JavaScript, C++ and Java programs to the app's own code-execution path. Scan steps that run repository code have no network, by design. A longer limit would only make the cycle wait longer for a suite that needs services the sandbox does not give it. The step stays `timed_out`, and the coverage stays 67 % |
+| Typing-Agent (#119, 75 %) | `python-deps` hit 900 s, so `pytest` was skipped as its prerequisite | **No, not without weakening a safety rule.** The requirements are PySide6, OpenCV, NumPy, Pillow and more. The shared dependency cache deliberately excludes repository `pip` installs: a `requirements.txt` can name another package index or a local or VCS source, and building a source package runs its code, so one repository could poison what another installs. NEXUS's own scanner-tool install is the only cached `pip` step. The skipped test step is reported as skipped, not as a failing suite (D-08) |
+
+Neither is counted as full coverage, and neither definition was changed.
+
+### NEXUS findings #3109–#3116: commands for the owner
+
+Inspected again at 17:00 IST: every location is unchanged since scan #132 (last change to these
+files: `0b3663c`), and each line is a fixture in a test of the secret detector or redaction.
+They were **not** triaged automatically.
+
+**Before triaging, know its scope.** A triage decision is stored per *fingerprint*, and a
+fingerprint is tool + rule + file + message. The message of a secret-pattern finding never
+includes the value, so the decision covers every hit of that rule in that file, now and later:
+#3110 and #3112 share one fingerprint, and #3113, #3114 and #3115 share another. Marking them
+false positive would also hide a real credential added to the same test file later. For these
+test files that is a small risk, but it is a real one. It is recorded as open defect D-14 in
+FINAL_MISSION_PROGRESS. Five commands cover all eight findings, if you agree:
+
+```powershell
+uv run nexus findings Nexus --triage 3109 --as false_positive --reason "test fixture: localhost database URL for the local-vs-remote URL rule (tests/unit/test_finding_triage.py)"
+```
+```powershell
+uv run nexus findings Nexus --triage 3110 --as false_positive --reason "test fixtures (#3110, #3112): database URLs proving the memory store refuses secrets and placeholder passwords (tests/unit/test_memory.py)"
+```
+```powershell
+uv run nexus findings Nexus --triage 3111 --as false_positive --reason "test fixture: synthetic AWS-style key, already reviewed in .gitleaksignore (tests/unit/test_memory.py)"
+```
+```powershell
+uv run nexus findings Nexus --triage 3113 --as false_positive --reason "test fixtures (#3113-#3115): database URLs for the documentation-URL and vendor-placeholder rules (tests/unit/test_phase2_scanning.py)"
+```
+```powershell
+uv run nexus findings Nexus --triage 3116 --as false_positive --reason "test fixture: truncated PEM block with no key material (tests/unit/test_redaction.py)"
+```
+
+Each command records the reason in the audit log. Nothing is deleted, and `--as open` undoes it.
+
+### Theervu AI #1607: recommendation re-checked
+
+Re-checked on NEXUS's local scan copy (commit `2d2b833`, read-only; the repository itself was
+not touched): "prisma" appears only in `package.json`, the lockfile, `prisma/schema.prisma` and
+`.env.example` (plus an unrelated vendored skill document). No script uses it, and no source file
+imports `@prisma/client` or `PrismaClient`. 38 source files use Supabase. **Recommendation
+unchanged: Proposal A**, remove both Prisma packages and the empty schema. Proposal B only if
+Prisma is planned. #1607 stays an open proposal: changing that repository needs your approval.

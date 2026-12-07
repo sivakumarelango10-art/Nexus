@@ -5,7 +5,8 @@ the cycle on its own, at its slot, under its real settings. This file is filled 
 task's and the database's own records after the run. Nothing here is simulated, and a manual
 `nexus cycle` would not count.
 
-**Status: not run yet.** Written 2026-12-07 15:30 IST, before the slot.
+**Status: not run yet.** Written 2026-12-07 15:30 IST, before the slot; readiness checked again
+at 16:55–17:05 IST (below).
 
 ## Preflight (2026-12-07, about 15:10–15:30 IST, read-only)
 
@@ -27,6 +28,16 @@ task's and the database's own records after the run. Nothing here is simulated, 
 | Queue | 0 queued, 0 running |
 | Auto-recover | `NEXUS_CYCLE_AUTO_RECOVER=false` (unchanged) |
 
+### Second readiness check (2026-12-07, 16:55–17:05 IST, read-only)
+
+| Check | Result |
+|---|---|
+| Task | `Ready`, next run 2026-12-08 02:00; start only on AC: yes, stop on battery: yes, wake to run: yes (read, not modified) |
+| Power now | on mains (`BatteryStatus` 2, 90 %; Kernel-Power 105 at 16:29:52 `AcOnline=true`) |
+| `nexus doctor` | database OK (quick_check, audit chain); newest backup 6.6 h old, 9 kept; queue 0/0; Docker reachable; Ollama up; 0 approvals waiting; 62 GB free |
+| Wrapper | **changed today** (see REAL_REBOOT_VERIFICATION, "Investigation"). The task's action line is unchanged. The script it runs now writes the cycle's output to `data\logs\scheduler-cycle.log` and its own start/signal/end lines to `data\logs\scheduler.log`. Dry run of the cycle path with a stand-in `uv` in a scratch folder: arguments `run --no-sync nexus cycle --scheduled`, exit code 2 passed through, start and end lines written. The real cycle was **not** run |
+| Health check | the real task, started on demand at 16:56: result 0, `"status": "ok"` |
+
 What the owner needs to do: keep the laptop **plugged in and signed in** (locking it is fine)
 at 02:00. If it is on battery, Windows skips the slot by design and the criterion stays open.
 
@@ -38,7 +49,10 @@ To fill in from the records after the run:
 Get-ScheduledTask 'NEXUS AI daily cycle' | Get-ScheduledTaskInfo
 ```
 ```powershell
-Get-Content F:\Nexus\data\logs\scheduler.log -Tail 40
+Get-Content F:\Nexus\data\logs\scheduler.log -Tail 10
+```
+```powershell
+Get-Content F:\Nexus\data\logs\scheduler-cycle.log -Tail 40
 ```
 ```powershell
 uv run nexus doctor

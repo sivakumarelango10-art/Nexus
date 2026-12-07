@@ -21,6 +21,7 @@ from nexus.db.session import Database
 from nexus.notify import channels as channels_mod
 from nexus.notify.service import (
     MAX_ATTEMPTS,
+    SEND_LEASE,
     Category,
     DeliveryError,
     Event,
@@ -44,7 +45,7 @@ class FakeChannel:
     """Records sends; fails the first `failures` attempts (optionally permanently)."""
 
     def __init__(self, name: str = "desktop", failures: int = 0, permanent: bool = False,
-                 error: Exception | None = None) -> None:
+                 error: BaseException | None = None) -> None:
         self.name, self.failures, self.permanent, self.error = name, failures, permanent, error
         self.sent: list[str] = []
         self.calls = 0
@@ -130,6 +131,70 @@ def test_permanent_failure_is_not_retried(tmp_path: Path) -> None:
     channel = FakeChannel(failures=1, permanent=True)
     notify(db, settings, ev(), channels={"desktop": channel}, now=NOW)
     assert deliveries(db)[0].status == "failed" and channel.calls == 1
+
+
+class SimulatedCrash(BaseException):
+    """Stands for the process dying mid-send: not an Exception, so nothing records it."""
+
+
+def test_two_delivery_passes_at_once_send_each_message_once(tmp_path: Path) -> None:
+    # The API, the worker and the sign-in check all deliver; they can overlap.
+    settings, db = make(tmp_path)
+    notify(db, settings, ev(), channels={"desktop": FakeChannel(failures=1)}, now=NOW)
+    later = NOW + timedelta(minutes=2)
+    other = FakeChannel()
+    inner: list[dict[str, int]] = []
+
+    class Overlapping(FakeChannel):
+        def send(self, notification: Notification) -> None:
+            # a second process runs its pass while this one is still sending (checked after:
+            # an assertion raised in here would be recorded as a delivery error)
+            inner.append(deliver_pending(db, settings, channels={"desktop": other}, now=later))
+            super().send(notification)
+
+    first = Overlapping()
+    assert deliver_pending(db, settings, channels={"desktop": first}, now=later)["sent"] == 1
+    assert inner == [{"sent": 0, "retry": 0, "failed": 0}]
+    assert first.sent == ["Backup failed"] and other.calls == 0
+    (d,) = deliveries(db)
+    assert d.status == "sent" and d.attempts == 2
+
+
+def test_restart_during_delivery_retries_after_the_lease_and_counts_the_attempt(
+        tmp_path: Path) -> None:
+    settings, db = make(tmp_path)
+    notify(db, settings, ev(), channels={"desktop": FakeChannel(failures=1)}, now=NOW)
+    t = NOW + timedelta(minutes=2)
+    with pytest.raises(SimulatedCrash):
+        deliver_pending(db, settings, channels={"desktop": FakeChannel(
+            error=SimulatedCrash())}, now=t)
+    (d,) = deliveries(db)
+    assert d.status == "sending" and d.attempts == 2  # the attempt was saved before sending
+    channel = FakeChannel()
+    assert deliver_pending(db, settings, channels={"desktop": channel},
+                           now=t + timedelta(minutes=5))["sent"] == 0  # still leased
+    assert deliver_pending(db, settings, channels={"desktop": channel},
+                           now=t + SEND_LEASE)["sent"] == 1
+    (d,) = deliveries(db)
+    assert d.status == "sent" and d.attempts == 3 and channel.calls == 1
+
+
+def test_delivery_that_keeps_being_interrupted_stops(tmp_path: Path) -> None:
+    settings, db = make(tmp_path)
+    crash = FakeChannel(error=SimulatedCrash())
+    t = NOW
+    with pytest.raises(SimulatedCrash):
+        notify(db, settings, ev(), channels={"desktop": crash}, now=t)
+    for _ in range(MAX_ATTEMPTS - 1):
+        t += SEND_LEASE
+        with pytest.raises(SimulatedCrash):
+            deliver_pending(db, settings, channels={"desktop": crash}, now=t)
+    t += SEND_LEASE
+    assert deliver_pending(db, settings, channels={"desktop": crash}, now=t) == {
+        "sent": 0, "retry": 0, "failed": 1}
+    (d,) = deliveries(db)
+    assert d.status == "failed" and d.attempts == MAX_ATTEMPTS
+    assert crash.calls == MAX_ATTEMPTS and "interrupted" in (d.last_error or "")
 
 
 def test_duplicates_are_suppressed_and_escalation_is_resent(tmp_path: Path) -> None:
@@ -275,6 +340,23 @@ def test_email_channel_sends_through_smtp(tmp_path: Path, monkeypatch: pytest.Mo
     assert "app-password" not in sent[0].as_string() and "o/r" in sent[0].get_content()
     # an SMTP 250 proves the hand-over to the server, not that the mail reached the inbox
     assert receipt is not None and "accepted" in receipt and "not confirmed" in receipt
+
+
+def test_telegram_network_timeout_is_temporary(tmp_path: Path,
+                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    settings, _db = make(tmp_path, NEXUS_TELEGRAM_CHAT_ID="42")
+    monkeypatch.setenv("NEXUS_TELEGRAM_BOT_TOKEN", "123456789:" + "Z9y8X7w6V5" * 4)
+
+    def timeout(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectTimeout("timed out", request=request)
+
+    channel = channels_mod.TelegramChannel(settings, transport=httpx.MockTransport(timeout))
+    with pytest.raises(channels_mod.DeliveryError) as err:
+        channel.send(Notification(id=1, category="test", severity="INFO", title="t",
+                                  message="m", source="test", dedupe_key="k",
+                                  created_at=NOW, last_seen_at=NOW))
+    assert err.value.permanent is False
+    assert "Z9y8X7w6V5" not in str(err.value)
 
 
 @pytest.mark.parametrize(("error", "permanent"), [

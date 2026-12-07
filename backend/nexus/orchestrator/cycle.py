@@ -17,6 +17,7 @@ import contextlib
 import logging
 import os
 import sys
+import time as time_mod
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, time, timedelta
 from typing import Any
@@ -29,6 +30,7 @@ from nexus.config import Settings
 from nexus.db.models import CycleRun, Job, Notification, SystemState
 from nexus.db.session import Database
 from nexus.notify.service import Category, Event, Severity, deliver_pending, notify
+from nexus.redaction import redact
 
 log = logging.getLogger(__name__)
 LOCK_KEY = "cycle_lock"
@@ -92,8 +94,13 @@ def release_lock(db: Database, run_id: int) -> None:
 
 
 def check_cycle_health(db: Database, settings: Settings, now: datetime | None = None,
-                       alive: Any = pid_alive) -> dict[str, int]:
-    """Detect interrupted, unresponsive and missed cycles and stalled jobs. Never raises."""
+                       alive: Any = pid_alive,
+                       errors: list[str] | None = None) -> dict[str, int]:
+    """Detect interrupted, unresponsive and missed cycles and stalled jobs. Never raises.
+
+    All-zero counts only mean "healthy" when ``errors`` stays empty: a check that could not
+    run (database locked or not reachable yet) is reported there, never as a clean result.
+    """
     found = {"interrupted": 0, "unresponsive": 0, "missed": 0, "stalled_jobs": 0}
     try:
         now = now or datetime.now(UTC)
@@ -103,9 +110,39 @@ def check_cycle_health(db: Database, settings: Settings, now: datetime | None = 
         from nexus.inventory.service import close_abandoned_runs
 
         close_abandoned_runs(db, settings.github_owner, now)
-    except Exception:  # noqa: BLE001 - health checks must never take NEXUS down
+    except Exception as exc:  # noqa: BLE001 - health checks must never take NEXUS down
         log.exception("cycle health check failed")
+        if errors is not None:
+            errors.append(describe_error(exc))
     return found
+
+
+def describe_error(exc: BaseException) -> str:
+    """One redacted line for an exception: its class and first message line, no traceback."""
+    orig = getattr(exc, "orig", None) or exc  # SQLAlchemy wraps the driver's error
+    first = (str(orig).strip().splitlines() or [""])[0]
+    return redact(f"{type(orig).__name__}: {first}")[:300]
+
+
+def wait_for_database(db: Database, attempts: int = 3, delay_s: float = 5.0,
+                      sleep: Callable[[float], None] | None = None) -> str | None:
+    """Readiness probe for the sign-in health check: open the database, bring the schema up to
+    date and run one query, retrying a few times. Returns None when ready, otherwise the last
+    error. A database that is locked or not reachable yet (still starting, drive not mounted)
+    is "not ready", which is an infrastructure state: it is never reported as corruption."""
+    last = ""
+    for attempt in range(max(1, attempts)):
+        try:
+            db.create_all()
+            with db.session() as s:
+                s.execute(text("SELECT 1"))
+            return None
+        except Exception as exc:  # noqa: BLE001 - reported to the caller, not raised
+            last = describe_error(exc)
+            log.warning("database not ready (attempt %d of %d): %s", attempt + 1, attempts, last)
+        if attempt + 1 < attempts:
+            (sleep or time_mod.sleep)(delay_s)
+    return last
 
 
 def _check_running(db: Database, settings: Settings, now: datetime, alive: Any,

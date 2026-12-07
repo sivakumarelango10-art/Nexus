@@ -76,6 +76,11 @@ Times are IST (UTC+5:30) unless marked UTC.
 | D-06 | docs / secrets | Low | SECURITY_AUDIT.md quoted the synthetic AWS-style key; gitleaks full history: 1 unreviewed hit | `gitleaks git .` | literal removed; old fingerprint reviewed in `.gitleaksignore` | `gitleaks git .`: no leaks | no | 15:27 scan clean |
 | D-08 | scanner | High (wrong finding) | When the Python tool install failed, the test step still ran and "No module named pytest" became a high `test-failure` against the scanned repository (NEXUS scan #131, finding #3118). The test step depended only on the deps group. | scan with `python-tools` timing out | the test step `needs` the tools group; output showing the tool is missing makes the step "scanner tool unavailable" (not parsed, not covered); tools install limit 300 → 600 s | two tests in `test_scan_coverage.py` (both fail on the old code) | no | 431 passed; NEXUS rescan after the push |
 | D-09 | fleet | Low | A scan of a newer head than the inventory's `last_commit_sha` (set by the last discovery) was shown as `outdated` | push, then scan without a discovery: NEXUS scan #132 | a completed scan records the head it cloned as the latest commit | `test_scan_of_a_newer_head_than_the_inventory_is_fresh_not_outdated` (fails on the old code) | no | test |
+| D-10 | scheduler / logs | Medium | `cmd`'s `>>` holds its file with read-only sharing for the whole run (measured). While one scheduled command ran, every other write to `scheduler.log` failed: the wrapper's own lines were lost silently, and a sign-in health check during a cycle could not log at all | start a slow command, then append to `scheduler.log` from another process: "being used by another process" | each command's output has its own file; wrapper lines are written with `FileShare.ReadWrite` | `test_concurrent_run_of_the_same_command_is_skipped`, `test_console_cancel_is_recorded_and_the_run_still_finishes` (both lost their lines before) | no | real task run 16:56: start and end written |
+| D-11 | health check | Medium | When the database could not be read, `nexus health-check` logged the error, printed all-zero counts and exited 0, the same as "healthy" | make a check raise `OperationalError` | readiness probe (3 tries, 5 s apart): `not_ready`, exit 5; a failed check: `check_failed` with the error, exit 5; never reported as corruption | `test_health_check_readiness.py` (7 tests) | no | tests; real task: `"status": "ok"` |
+| D-12 | notifications | Medium | One delivery pass saved every result at the end: a stop mid-pass re-sent what it had already sent and didn't count the attempt, so a send that kept killing the process would repeat forever. A second pass at the same moment (API, worker, sign-in check) waited 5 s on the database lock, then gave up silently | `SimulatedCrash` during send; a second pass inside the first | claim (compare-and-set, attempt saved, 10-minute lease) → send outside the transaction → record; an interrupted claim retries after the lease and stops after 5 | `test_restart_during_delivery_retries_after_the_lease_and_counts_the_attempt` and `test_delivery_that_keeps_being_interrupted_stops` (both fail on the old code); `test_two_delivery_passes_at_once_send_each_message_once` (passes on both: the old code didn't double-send in it, it stalled) | no | 55 notification tests |
+| D-13 | scheduler | Medium | The wrapper had no time bound, no guard against two runs of one command, no record of a console event, and no report of an earlier run that never finished (the 0xC000013A case) | real restart 2026-12-07 | `signal` line from a console handler; command in its own hidden console; timeout 124; per-folder lock (exit 3); `previous_run_unfinished`; exit 125 for a bad setup | `tests/unit/test_task_wrapper.py` (10 tests, real PowerShell) | the next restart | open until a restart passes |
+| D-14 | triage | Low (open) | A finding's fingerprint is tool + rule + file + message, and secret messages never include the value, so a false-positive decision covers every later hit of that rule in that file. #3110/#3112 and #3113–#3115 share fingerprints | read `findings.py` and the database | **not changed in this pass**: changing the scheme re-identifies every finding. Proposed: for secret rules, add a keyed hash (HMAC with a local key) of the matched value to the fingerprint | — | owner decision | documented in FLEET_FINDINGS |
 | D-07 | acceptance docs | Low | Matrix row 41 still said 411 tests; row 47 named an older commit | read the matrix | updated | n/a | no | this pass |
 
 Not defects (checked):
@@ -89,7 +94,7 @@ Not defects (checked):
 |---|---|
 | ruff | clean |
 | pyright | 0 errors |
-| pytest (default) | **431 passed**, 5 deselected |
+| pytest (default) | **431 passed**, 5 deselected (afternoon); **452 passed** after the evening pass |
 | pytest -m docker | 4 passed (real sandbox) |
 | pytest -m live | 1 passed (read-only GitHub) |
 | gitleaks (history and working tree) | no unreviewed leaks |
@@ -118,12 +123,30 @@ Not defects (checked):
   (551). Idea #1 → `created`.
 - Acceptance: **46/49**.
 
+## 2026-12-07 16:20–17:30: evening pass (operational reliability)
+
+- Reboot health check investigated without a restart (REAL_REBOOT_VERIFICATION,
+  "Investigation"). The Windows logs show the engine started at 13:15:21 and never stopped
+  normally. A Task Scheduler stop was ruled out: it gives 0x41306, measured with two temporary
+  tasks that were then deleted. So was the task's setup: the same task run on demand gives 0x0.
+  The event that ended it is not in the available logs, so no cause is named. D-10, D-11 and
+  D-13 fixed so that the next restart records it.
+- Notification delivery made claim/send/record (D-12). Receipts are shown on the dashboard.
+- 02:00 readiness re-checked: on AC, task settings unchanged, doctor OK (CYCLE_2026-12-08_REPORT).
+- Fleet: partial scans investigated (no safe improvement); triage commands prepared; D-14 found.
+- Gates: ruff clean; pyright 0; pytest 452 passed; `-m docker` 4 passed; `-m live` 1 passed;
+  dashboard lint (0 warnings), typecheck, 18 unit tests, Playwright 48 passed (production build
+  into `.next-e2e`); pip-audit 0; npm audit 0 (prod and all); bandit 0 High, the same 4 reviewed
+  Medium; gitleaks history and `data/logs` clean; zizmor 0. The real `nexus.jsonl` and
+  `scheduler.log` grew by 0 bytes during the full test run.
+- Acceptance unchanged: **46/49** (23, 24 and 30 still need real events or the owner).
+
 ## Still open after this pass
 
 | What | Why blocked | Exact operation | Risk | Expected result | How to authorize |
 |---|---|---|---|---|---|
 | ~~Criterion 15~~ | done 2026-12-07 10:48 UTC | | | | |
 | Criterion 23 | real-world event | Task Scheduler starts the cycle at 02:00 on 2026-12-08 | none | `cycle_runs` row with trigger `scheduled`, slot 2026-12-08, on time, succeeded | keep the laptop plugged in and signed in at 02:00 |
-| Criterion 24 | needs a restart | restart Windows once more and check SCHEDULER_OPERATIONS §6a step 3 plus the wrapper lines | unsaved work in open apps | health check `start`/`end` with `"exit":0`, doctor OK | restart whenever convenient |
+| Criterion 24 | needs a restart | restart Windows once more; follow the test plan in REAL_REBOOT_VERIFICATION | unsaved work in open apps | health check `start`/`end` with `"exit":0`, `"status": "ok"`, doctor OK; if not, the `signal` line names the event | the owner says when to restart (NEXUS never restarts Windows) |
 | Criterion 30 | credentials | store the SMTP password / bot token with `nexus keys`, set the `.env` names, then `nexus notify check` and `nexus notify test --severity ERROR` | a real email and Telegram message are sent | receipts recorded and messages seen | the owner configures and runs the test (NOTIFICATIONS §3–4) |
 | Tag `0.1.0` | owner decision | `git tag -a 0.1.0 <final SHA>` and push the tag | public release marker | tag on the CI-green final commit | say "create the 0.1.0 tag" |

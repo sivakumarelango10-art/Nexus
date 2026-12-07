@@ -10,6 +10,14 @@ fixes listed under "Changed by this audit". Re-run the commands in the last sect
 
 ## Summary
 
+**Re-run 2026-12-07 17:05 IST** on the evening working tree (before its commit): pip-audit on
+`uv export --no-dev`: no known vulnerabilities. `npm audit` (prod and all): 0. bandit
+(13,599 LoC): 0 High, the same 4 Medium as below (`sandbox.py` B108 ×3, `secrets_scan.py`
+B104), 16 Low. `gitleaks git .`: no leaks. `gitleaks dir data/logs`: no leaks. zizmor
+(offline): no findings (4 suppressed, as before). New code in this pass: the task wrapper's
+`signal` and `end` lines carry no environment values. Health-check and delivery errors pass
+through `nexus.redaction` (`describe_error`, `clean`), tested with a token-shaped string.
+
 | Area | Tool / method | Result |
 |---|---|---|
 | Python dependencies | `pip-audit` on `uv export --no-dev` | **0 known vulnerabilities** |
