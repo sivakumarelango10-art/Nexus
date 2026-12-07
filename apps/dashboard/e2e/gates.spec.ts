@@ -15,7 +15,8 @@ test.describe("gate 1 + 2: no errors, no layout shift, no overflow", () => {
   }
 
   for (const size of [{ width: 1280, height: 720 }, { width: 1440, height: 900 },
-    { width: 1920, height: 1080 }, { width: 768, height: 1024 }]) {
+    { width: 1920, height: 1080 }, { width: 1024, height: 768 }, { width: 768, height: 1024 },
+    { width: 390, height: 844 }]) {
     test(`no horizontal overflow at ${size.width}x${size.height}`, async ({ page, consoleErrors }) => {
       void consoleErrors;
       await page.setViewportSize(size);
@@ -498,4 +499,50 @@ test("memory actions are refused from another origin, validated, and never store
   const direct = await request.post(`${API}/api/memory`, { data: {
     kind: "instruction", content: "no token" } });
   expect(direct.status()).toBe(401);
+});
+
+test("integrations: a real test call verifies GitHub, leaves a receipt, and never claims more",
+  async ({ page, consoleErrors }) => {
+    void consoleErrors;
+    await page.goto("/integrations");
+    await ready(page);
+    const gh = page.locator("[data-panel='integration-github']");
+    await expect(gh.locator(".tested")).toHaveAttribute("data-tested", "never");
+    await gh.getByRole("button", { name: "Test connection" }).click();
+    await expect(gh.locator(".tested")).toHaveAttribute("data-tested", "ok");
+    await expect(gh).toContainText("4321 / 5000 left");
+    await expect(page.locator("[data-panel='integration-history']"))
+      .toContainText("github · integration.test");
+    // the real-send button asks first; cancelling sends nothing
+    const notif = page.locator("[data-panel='integration-notifications']");
+    await notif.getByRole("button", { name: "Send TEST notification…" }).click();
+    await expect(notif.getByRole("alert")).toContainText("real message");
+    await notif.getByRole("button", { name: "Cancel" }).click();
+    await expect(notif.getByRole("alert")).toHaveCount(0);
+    await expect(page.locator("body")).not.toContainText("e2e-not-a-token");
+  });
+
+test("integration tests are same-origin, allowlisted and token-protected", async ({ request }) => {
+  const cross = await request.post("/control/integrations", {
+    headers: { Origin: "http://evil.example" }, data: { target: "github" } });
+  expect(cross.status()).toBe(403);
+  for (const target of ["shell", "../github", 1, null]) {
+    expect((await request.post("/control/integrations", { data: { target } })).status())
+      .toBe(400);
+  }
+  expect((await request.post(`${API}/api/integrations/github/test`)).status()).toBe(401);
+});
+
+test("station strip opens the same views as the 3D stations, by keyboard", async ({
+  page, consoleErrors }) => {
+  void consoleErrors;
+  await page.goto("/");
+  await ready(page);
+  const strip = page.getByRole("navigation", { name: "Command centre stations" });
+  await expect(strip.getByRole("link")).toHaveCount(6);
+  await strip.getByRole("link", { name: /Merge gate/ }).focus();
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL(/\/autonomy$/);
+  await expect(strip.getByRole("link", { name: /Merge gate/ }))
+    .toHaveAttribute("aria-current", "true");
 });

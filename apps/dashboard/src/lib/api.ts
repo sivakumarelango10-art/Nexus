@@ -1,3 +1,5 @@
+import type { IntegrationTarget, IntegrationTestResult } from "./types";
+
 /** Same-origin: the dashboard server proxies /api/* to the local NEXUS API at runtime. */
 export const API_BASE = "";
 
@@ -33,6 +35,16 @@ export async function notificationAction(body: NotificationAction): Promise<unkn
   });
   if (!response.ok) throw new ApiError(response.status, `notification ${body.action} failed`);
   return response.json();
+}
+
+/** Real connection test for one integration (token added server-side, receipt audited). */
+export async function integrationTest(target: IntegrationTarget): Promise<IntegrationTestResult> {
+  const response = await fetch("/control/integrations", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ target }),
+  });
+  if (!response.ok) throw new ApiError(response.status, `${target} test failed`);
+  return (await response.json()) as IntegrationTestResult;
 }
 
 export type TriageStatus = "false_positive" | "accepted_risk" | "open";

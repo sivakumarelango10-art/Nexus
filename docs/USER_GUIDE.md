@@ -38,11 +38,28 @@ Open <http://localhost:3000>. The dashboard only listens on this PC.
 | **Memory** | Search what NEXUS has learned; add an instruction or decision; correct or forget an entry |
 | **Autonomy & approvals** | Approve or reject pending actions; change the global limit or a repository's policy; kill switch |
 | **Project creator** | Review project ideas; creating a repository always needs your approval |
-| **AI providers** | See which providers and models are configured and their quota groups |
+| **Integrations** | See AI providers, GitHub, notifications and platform services in one place, each with a real test button (GitHub rate-limit call, provider health pass, live doctor checks) and a receipt in the test history. "Send TEST notification…" asks before it sends. Secrets are never entered here: each panel shows the terminal command that configures it (`/providers` redirects here) |
 | **Security & audit** | Check the audit chain and the effective safety policy: write scope, automatic merge, daily PR cap, sandbox, emergency stop |
 | **Notifications** | Read and acknowledge alerts; see the nightly cycle runs and recover a missed one |
 
 A pending-approval badge appears in the navigation when something waits for you.
+
+### The 3D command centre
+
+The stage at the top of every page is a room with six stations: **Core** (agents), **Scanner**
+(repositories), **Repair forge** (autonomous tasks), **Merge gate** (approvals), **Project lab**
+(project ideas) and **Audit vault** (security). The avatar walks to the station of the work the
+backend is really doing, and a station glows only when it has real activity. Amber or red means
+something needs you, such as approvals waiting or an engaged emergency stop.
+
+- Click a station, or use the station list beside it (keyboard: Tab, then Enter), to open its
+  page. The list also shows each station's live detail as text.
+- The scene picks its quality by itself: it starts at medium, moves up to high (real-time
+  shadows, more particles) if your GPU holds 60 frames per second for 10 seconds, and moves
+  down if it cannot. The step up can cause one short pause.
+- Without WebGL, or while the graphics driver recovers from a reset, you get a 2D map with
+  the same information. With "reduce motion" turned on in Windows, the avatar holds its pose
+  and transitions are cut to 150 ms or less.
 
 ## 4. A typical morning
 

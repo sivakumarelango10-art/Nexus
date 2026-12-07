@@ -369,8 +369,24 @@ def main() -> None:
         """E2E never starts a real worker: an approved action stays queued."""
         return 4343
 
+    def fake_github(_settings: Settings) -> Any:
+        """E2E never calls GitHub: a read-only fake answers the connection test."""
+        import httpx
+
+        from nexus.github.auth import AuthMode, GitHubCredential
+        from nexus.github.client import GitHubClient
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/rate_limit":
+                return httpx.Response(200, json={"resources": {"core": {
+                    "limit": 5000, "remaining": 4321, "reset": 0}}})
+            return httpx.Response(200, json={"login": "e2e-owner"})
+
+        return GitHubClient(GitHubCredential(AuthMode.ENV_TOKEN, "e2e-not-a-token"),
+                            transport=httpx.MockTransport(handler))
+
     uvicorn.run(create_app(settings, db, health_interval_s=0, recovery_launcher=fake_recovery,
-                           worker_launcher=fake_worker),
+                           worker_launcher=fake_worker, client_factory=fake_github),
                 host="127.0.0.1", port=args.port, log_level="warning")
 
 

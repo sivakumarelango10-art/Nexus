@@ -65,7 +65,8 @@ export function Stage({ avatarUrl, avatarLiteUrl, agent, pathname, state }: {
                   data-station={s} data-active={a.active} data-alert={a.alert}
                   data-hover={hovered === s} aria-current={routeStation === s ? "true" : undefined}
                   style={{ "--station": STATIONS[s].color } as React.CSSProperties}
-                  onMouseEnter={() => setHovered(s)} onMouseLeave={() => setHovered(null)}>
+                  onMouseEnter={() => setHovered(s)} onMouseLeave={() => setHovered(null)}
+                  onFocus={() => setHovered(s)} onBlur={() => setHovered(null)}>
                   <span className="station-chip-name">{STATIONS[s].label}</span>
                   <span className="station-chip-detail">{a.detail}</span>
                 </Link>

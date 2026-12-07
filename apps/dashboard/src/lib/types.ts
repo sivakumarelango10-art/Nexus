@@ -279,5 +279,43 @@ export type CheckStatus = "ok" | "warn" | "fail";
 export interface DiagnosticsReport {
   generated_at: string;
   status: CheckStatus;
-  checks: { name: string; status: CheckStatus; summary: string; hint?: string | null }[];
+  checks: DiagnosticCheck[];
+}
+export interface DiagnosticCheck {
+  name: string; status: CheckStatus; summary: string; hint?: string | null;
+}
+
+/** GET /api/integrations: status only; secrets are reported as stored / not stored, never sent. */
+export interface DeliveryReceipt {
+  status: string; attempts: number; delivered_at: string | null; title: string;
+  error: string | null;
+}
+export interface IntegrationHistoryRow {
+  id: number; at: string | null; action: string; target: string | null;
+  details: Record<string, unknown> | null;
+}
+export interface IntegrationsOverview {
+  generated_at: string;
+  github: {
+    auth_mode_setting: string; write_access: string; configure: string;
+    last_discovery: { id: number; status: string; auth_mode: string; started_at: string | null;
+      finished_at: string | null; repos_seen: number } | null;
+  };
+  notifications: {
+    channels: Record<"desktop" | "email" | "telegram", boolean>; problems: string[];
+    last_delivery: Record<string, DeliveryReceipt | null>;
+    confirmed_arrival: Record<string, string | null>;
+    telegram_min_severity: string; configure: string;
+  };
+  platform: { checks: DiagnosticCheck[]; configure: string };
+  ai: { configure: string };
+  history: IntegrationHistoryRow[];
+}
+export type IntegrationTarget = "github" | "ai" | "platform";
+export interface IntegrationTestResult {
+  target: IntegrationTarget; tested_at: string; ok: boolean;
+  mode?: string; authenticated?: boolean; login?: string | null; remaining?: number;
+  limit?: number; error?: string; configured?: number; healthy?: string[];
+  providers?: ProviderStatus[]; failed?: string[]; warnings?: string[];
+  checks?: DiagnosticCheck[];
 }

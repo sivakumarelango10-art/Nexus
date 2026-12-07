@@ -38,6 +38,7 @@ body {
   overflow-x: hidden;
 }
 a { color: var(--accent-2); text-decoration: none; }
+a, button { touch-action: manipulation; }
 a:hover { text-decoration: underline; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
 h2 { font-size: 13px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase;
@@ -340,11 +341,19 @@ code { font-family: "Cascadia Code", "JetBrains Mono", ui-monospace, monospace; 
   .agent-target { display: none; }
   .topbar { padding: 0 12px; }
   .conn { width: 22ch; }
+  .panel-head, .head-actions, .test-action { flex-wrap: wrap; }
   .stage-stations { top: auto; bottom: 40px; left: 12px; right: 12px; overflow-x: auto; }
   .stage-stations ul { grid-auto-flow: column; grid-auto-columns: max-content; }
   .station-chip { width: auto; grid-template-rows: auto; }
   .station-chip::before { grid-row: 1; }
   .station-chip-detail { display: none; }
+}
+
+@media (max-width: 480px) {
+  .topbar { gap: 8px; }
+  .topbar-right { gap: 8px; }
+  .conn { width: 12ch; }
+  .topbar .btn { padding-inline: 10px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -396,3 +405,17 @@ h3.sub { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; col
 .memory-text { width: 100%; min-height: 64px; resize: vertical; line-height: 1.4; }
 
 .health-hint { display: block; color: var(--muted); font-size: 12px; margin-top: 2px; }
+
+/* ------------------------------------------------------------------ integrations */
+.pill-arrived { color: var(--good); border-color: rgba(52, 211, 153, 0.4); }
+.pill-configured { color: var(--accent); border-color: rgba(94, 234, 212, 0.35); }
+.pill-not_configured, .pill-not_checked { color: var(--muted); border-style: dashed; }
+.test-action { display: inline-flex; align-items: center; gap: 8px; }
+.test-action .control-error:empty { display: none; }
+.tested { margin: 0 0 10px; font-size: 12px; color: var(--muted); }
+.tested[data-tested="ok"] { color: var(--good); }
+.tested[data-tested="failed"] { color: var(--bad); }
+.warn-line { margin: 0 0 8px; padding: 8px 10px; border: 1px solid rgba(245, 158, 11, 0.45);
+  border-radius: 8px; color: #fde68a; font-size: 13px; }
+.problems { margin: 0 0 10px; padding-left: 18px; color: var(--warn); font-size: 13px; }
+.row.check-row { grid-template-columns: 92px 92px minmax(0, 1fr); }

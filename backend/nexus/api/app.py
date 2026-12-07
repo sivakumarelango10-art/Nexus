@@ -963,6 +963,47 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
             row = s.get(Notification, nid)
             return to_dict(row) if row else {}
 
+    @app.get("/api/integrations")
+    def integrations() -> dict[str, Any]:
+        """Status of every integration from the database and files; never a secret value."""
+        from nexus.ops.integrations import overview
+
+        return overview(settings, database)
+
+    @app.post("/api/integrations/{target}/test")
+    async def test_integration(target: str,
+                               x_nexus_token: str | None = Header(default=None)
+                               ) -> dict[str, Any]:
+        """A real connection test with an audit receipt. GitHub: `/rate_limit` + `/user`
+        (read-only, free). AI: a fresh provider health pass. Platform: live doctor probes."""
+        from nexus.ops import integrations as ig
+
+        require_token(x_nexus_token)
+        if target == "github":
+            result = await ig.test_github(client_factory(settings))
+            receipt = {k: result.get(k) for k in ("mode", "authenticated", "remaining", "limit",
+                                                  "error")}
+        elif target == "ai":
+            import time
+
+            from nexus.ai.router import AIRouter
+
+            providers = await AIRouter(settings, database).status()
+            ai_cache.update(at=time.monotonic(), providers=providers)
+            result = {**ig.summarize_ai(providers), "providers": providers}
+            receipt = {k: result[k] for k in ("configured", "healthy")}
+        elif target == "platform":
+            from nexus.ops.diagnostics import collect
+
+            report = await asyncio.to_thread(collect, settings, database, probe=True)
+            result = ig.summarize_platform(report)
+            receipt = {k: result[k] for k in ("failed", "warnings")}
+        else:
+            raise HTTPException(404, "unknown integration")
+        await asyncio.to_thread(ig.record_test, database, target, bool(result["ok"]), receipt)
+        return {"target": target, "tested_at": datetime.now(UTC).isoformat(timespec="seconds"),
+                **result}
+
     @app.get("/api/audit/verify")
     def verify_audit() -> dict[str, Any]:
         with database.session() as s:

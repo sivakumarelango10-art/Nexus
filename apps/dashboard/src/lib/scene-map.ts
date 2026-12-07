@@ -22,7 +22,7 @@ export const STATE_STATION: Record<AgentState, Station> = {
 
 export const ROUTE_STATION: Record<string, Station> = {
   "/": "core", "/agents": "core", "/memory": "vault", "/repositories": "scanner", "/tasks": "forge", "/autonomy": "review", "/projects": "lab",
-  "/providers": "core", "/security": "vault", "/notifications": "vault",
+  "/providers": "core", "/integrations": "core", "/security": "vault", "/notifications": "vault",
 };
 
 export function stationForRoute(pathname: string): Station {
@@ -36,6 +36,8 @@ export function cameraFor(station: Station): { position: [number, number, number
   target: [number, number, number] } {
   const [x, , z] = STATIONS[station].position;
   if (station === "core") return { position: [0, 4.6, 9.6], target: [0, 0.9, -1.2] };
+  // the vault stands straight behind the core: look past the reactor, not through it
+  if (station === "vault") return { position: [2.2, 3.8, 1.4], target: [0, 1.1, z - 0.3] };
   return { position: [x * 0.8, 3.5, z + 7.0], target: [x, 1.1, z - 0.3] };
 }
 

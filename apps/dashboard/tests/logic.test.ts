@@ -20,12 +20,45 @@ describe("quality hysteresis", () => {
     expect(s.tier).toBe("low");
   });
 
-  it("steps up only after 10 s comfortably under budget", () => {
+  it("steps up only after 10 s holding the budget", () => {
     let s = nextTier(start, 8, 0);
     s = nextTier(s, 8, UP_AFTER_MS - 1);
     expect(s.tier).toBe("medium");
     s = nextTier(s, 8, UP_AFTER_MS);
     expect(s.tier).toBe("high");
+  });
+
+  it("steps up on a vsync-capped 60 Hz display (frames measure ~16.7 ms)", () => {
+    let s = nextTier(start, 16.9, 0);
+    s = nextTier(s, 16.6, UP_AFTER_MS);
+    expect(s.tier).toBe("high");
+  });
+
+  it("a tried tier that fails is not tried again (no oscillation)", () => {
+    let s = nextTier(start, 16.7, 0);
+    s = nextTier(s, 16.7, UP_AFTER_MS);
+    expect(s.tier).toBe("high");
+    s = nextTier(s, 30, 20_000);
+    s = nextTier(s, 30, 20_000 + DOWN_AFTER_MS);
+    expect(s.tier).toBe("medium");
+    s = nextTier(s, 16.7, 30_000);
+    s = nextTier(s, 16.7, 30_000 + UP_AFTER_MS * 10);
+    expect(s.tier).toBe("medium");
+  });
+
+  it("a stall in the starting tier does not cap the session", () => {
+    let s = nextTier(start, 30, 0);
+    s = nextTier(s, 30, DOWN_AFTER_MS);
+    expect(s.tier).toBe("low");
+    s = nextTier(s, 20, 5000);
+    s = nextTier(s, 20, 5000 + UP_AFTER_MS);
+    expect(s.tier).toBe("medium");
+  });
+
+  it("between budget and the downgrade threshold nothing changes", () => {
+    let s = nextTier(start, 18.5, 0);
+    s = nextTier(s, 18.5, UP_AFTER_MS * 5);
+    expect(s.tier).toBe("medium");
   });
 
   it("a single good frame resets the downgrade timer (no flicker)", () => {

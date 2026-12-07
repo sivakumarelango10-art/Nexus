@@ -17,7 +17,7 @@ const NAV = [
   { href: "/memory", label: "Memory" },
   { href: "/autonomy", label: "Autonomy & approvals" },
   { href: "/projects", label: "Project creator" },
-  { href: "/providers", label: "AI providers" },
+  { href: "/integrations", label: "Integrations" },
   { href: "/security", label: "Security & audit" },
   { href: "/notifications", label: "Notifications" },
 ];

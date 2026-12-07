@@ -19,14 +19,20 @@ export default defineConfig({
   },
   projects: [
     { name: "chromium", use: { ...devices["Desktop Chrome"], viewport: { width: 1440, height: 900 } },
-      testIgnore: [/no-webgl\.spec/, /perf\.spec/] },
+      testIgnore: [/no-webgl\.spec/, /perf\.spec/, /soak\.spec/] },
     { name: "no-webgl", testMatch: /no-webgl\.spec/,
       use: { ...devices["Desktop Chrome"], viewport: { width: 1440, height: 900 },
         launchOptions: { args: ["--disable-webgl", "--disable-webgl2", "--disable-3d-apis"] } } },
     { name: "perf", testMatch: /perf\.spec/,
       use: { ...devices["Desktop Chrome"], viewport: { width: 1440, height: 900 },
         launchOptions: { args: ["--enable-gpu", "--ignore-gpu-blocklist", "--use-angle=d3d11",
-          "--enable-unsafe-swiftshader=false"] } } },
+          "--enable-unsafe-swiftshader=false", "--force_high_performance_gpu"] } } },
+    { name: "soak", testMatch: /soak\.spec/,
+      use: { ...devices["Desktop Chrome"], viewport: { width: 1440, height: 900 }, video: "off",
+        trace: "off",
+        launchOptions: { args: ["--enable-gpu", "--ignore-gpu-blocklist", "--use-angle=d3d11",
+          "--enable-unsafe-swiftshader=false", "--force_high_performance_gpu",
+          "--js-flags=--expose-gc"] } } },
   ],
   webServer: [
     {

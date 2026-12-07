@@ -166,14 +166,28 @@ function CameraRig({ station, reduced }: { station: Station; reduced: boolean })
   return null;
 }
 
+/** Average frame time once a second (drives the quality tier). It also publishes the real
+ *  per-frame draw calls and triangles, summed over every post-processing pass, as
+ *  data-calls / data-triangles on the canvas for the performance gate, and the live geometry,
+ *  texture and shader-program counts for the leak gate. */
 function FrameMonitor({ onSample }: { onSample: (ms: number) => void }) {
   const acc = useRef({ total: 0, frames: 0 });
-  useFrame((_, delta) => {
+  useFrame(({ gl }, delta) => {
+    const info = gl.info;
+    const calls = info.render.calls;
+    const triangles = info.render.triangles;
+    info.reset(); // autoReset is off: the totals above cover the whole previous frame
     acc.current.total += delta;
     acc.current.frames += 1;
     if (acc.current.total >= 1) {
       onSample((acc.current.total / acc.current.frames) * 1000);
       acc.current = { total: 0, frames: 0 };
+      gl.domElement.dataset.calls = String(calls);
+      gl.domElement.dataset.triangles = String(triangles);
+      // live GPU resources, for the long-duration leak gate
+      gl.domElement.dataset.geometries = String(info.memory.geometries);
+      gl.domElement.dataset.textures = String(info.memory.textures);
+      gl.domElement.dataset.programs = String(info.programs?.length ?? 0);
     }
   });
   return null;
@@ -259,6 +273,7 @@ export default function Scene({ agent, agentStation, routeStation, state, reduce
       camera={{ position: [0, 4.6, 9.6], fov: 34, near: 0.1, far: 60 }}
       onPointerMissed={() => hover(null)}
       onCreated={({ gl }) => {
+        gl.info.autoReset = false; // FrameMonitor resets once per frame (all passes counted)
         gl.toneMapping = THREE.ACESFilmicToneMapping;
         gl.outputColorSpace = THREE.SRGBColorSpace;
         const canvas = gl.domElement;
