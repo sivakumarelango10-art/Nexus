@@ -12,8 +12,10 @@ or included in error messages.
 from __future__ import annotations
 
 import os
+import re
 import smtplib
 import sys
+from collections.abc import Callable
 from email.message import EmailMessage
 
 import httpx
@@ -51,6 +53,55 @@ $toast.Group = 'nexus'
 
 def secret(name: str) -> str | None:
     return (os.environ.get(name) or "").strip() or _keyring_get(name)
+
+
+_EMAIL = re.compile(r"^[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+$")
+_CHAT_ID = re.compile(r"^(-?\d{1,20}|@[A-Za-z][A-Za-z0-9_]{4,31})$")
+_SEVERITIES = {"INFO", "SUCCESS", "WARNING", "ERROR", "CRITICAL"}
+
+
+def validate_channels(settings: Settings,
+                      lookup: Callable[[str], str | None] = secret) -> list[str]:
+    """Configuration problems of the email and Telegram channels, without any value in them.
+
+    A half-configured channel is otherwise silently "off" (no host, no recipient) or only fails
+    when a real alert is sent (no password, no token). Names settings, never prints secrets.
+    """
+    s, problems = settings, []
+    email_parts = {"NEXUS_SMTP_HOST": s.smtp_host, "NEXUS_NOTIFY_EMAIL_TO": s.notify_email_to}
+    email_started = any(email_parts.values()) or bool(s.smtp_user or s.notify_email_from)
+    if email_started:
+        missing = [name for name, value in email_parts.items() if not value]
+        if missing:
+            problems.append(f"email is half-configured: {', '.join(missing)} not set, so "
+                            "email is off")
+        for address in (s.notify_email_to or "").split(","):
+            if address.strip() and not _EMAIL.match(address.strip()):
+                problems.append("NEXUS_NOTIFY_EMAIL_TO has an entry that is not an email "
+                                "address")
+        if s.notify_email_from and not _EMAIL.match(s.notify_email_from):
+            problems.append("NEXUS_NOTIFY_EMAIL_FROM is not an email address")
+        if not 1 <= s.smtp_port <= 65535:
+            problems.append("NEXUS_SMTP_PORT is not a valid port (587 STARTTLS, 465 TLS)")
+        if s.smtp_user and not lookup(SMTP_PASSWORD):
+            problems.append(f"NEXUS_SMTP_USER is set but {SMTP_PASSWORD} is not stored "
+                            f"(`uv run nexus keys set {SMTP_PASSWORD}`)")
+    token = bool(lookup(TELEGRAM_TOKEN))
+    if s.telegram_chat_id and not token:
+        problems.append(f"NEXUS_TELEGRAM_CHAT_ID is set but {TELEGRAM_TOKEN} is not stored "
+                        f"(`uv run nexus keys set {TELEGRAM_TOKEN}`)")
+    if token and not s.telegram_chat_id:
+        problems.append("a Telegram bot token is stored but NEXUS_TELEGRAM_CHAT_ID is not set "
+                        "(`uv run nexus notify telegram-chats` finds it), so Telegram is off")
+    if s.telegram_chat_id and not _CHAT_ID.match(s.telegram_chat_id):
+        problems.append("NEXUS_TELEGRAM_CHAT_ID is neither a numeric chat id nor @channelname")
+    for name, value in (("NEXUS_NOTIFY_DESKTOP_MIN", s.notify_desktop_min),
+                        ("NEXUS_NOTIFY_EMAIL_MIN", s.notify_email_min),
+                        ("NEXUS_NOTIFY_TELEGRAM_MIN", s.notify_telegram_min)):
+        if value.upper() not in _SEVERITIES:
+            problems.append(f"{name} is not one of {', '.join(sorted(_SEVERITIES))} "
+                            "(treated as ERROR)")
+    return problems
 
 
 def _headline(n: Notification) -> str:

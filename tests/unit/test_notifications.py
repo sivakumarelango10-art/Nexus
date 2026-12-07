@@ -266,6 +266,46 @@ def test_only_enabled_channels_are_built_and_disabled_ones_never_send(tmp_path: 
         assert row.status == "failed" and "not configured" in (row.last_error or "")
 
 
+def test_channel_configuration_is_validated_without_revealing_values(tmp_path: Path) -> None:
+    def problems(lookup: dict[str, str] | None = None, /, **env: str) -> list[str]:
+        settings, _ = make(tmp_path / str(len(env)), **env)
+        return channels_mod.validate_channels(settings, (lookup or {}).get)
+
+    assert problems() == []  # nothing configured: nothing to complain about
+    assert problems(NEXUS_SMTP_HOST="smtp.example.org") == [
+        "email is half-configured: NEXUS_NOTIFY_EMAIL_TO not set, so email is off"]
+    complete = {"NEXUS_SMTP_HOST": "smtp.example.org", "NEXUS_NOTIFY_EMAIL_TO": "me@example.org",
+                "NEXUS_SMTP_USER": "me@example.org"}
+    missing_pw = problems(**complete)
+    assert len(missing_pw) == 1 and "NEXUS_SMTP_PASSWORD is not stored" in missing_pw[0]
+    assert problems({"NEXUS_SMTP_PASSWORD": "app-pass-123"}, **complete) == []
+    bad = problems({"NEXUS_SMTP_PASSWORD": "app-pass-123"}, **{
+        **complete, "NEXUS_NOTIFY_EMAIL_TO": "me@example.org, not-an-address",
+        "NEXUS_NOTIFY_EMAIL_MIN": "LOUD"})
+    assert any("not an email address" in p for p in bad)
+    assert any("NEXUS_NOTIFY_EMAIL_MIN" in p for p in bad)
+    assert all("app-pass-123" not in p and "not-an-address" not in p for p in bad)
+
+    token = {"NEXUS_TELEGRAM_BOT_TOKEN": "123456:SECRET-token"}
+    assert any("NEXUS_TELEGRAM_BOT_TOKEN is not stored" in p
+               for p in problems(NEXUS_TELEGRAM_CHAT_ID="42"))
+    assert any("NEXUS_TELEGRAM_CHAT_ID is not set" in p for p in problems(token))
+    assert any("numeric chat id" in p for p in problems(token, NEXUS_TELEGRAM_CHAT_ID="my chat"))
+    assert problems(token, NEXUS_TELEGRAM_CHAT_ID="-1001234567890") == []
+    assert problems(token, NEXUS_TELEGRAM_CHAT_ID="@nexus_alerts") == []
+    everything = problems(token, NEXUS_TELEGRAM_CHAT_ID="bad id", NEXUS_SMTP_HOST="h")
+    assert all("SECRET-token" not in p for p in everything)
+
+
+def test_doctor_warns_about_a_half_configured_channel(tmp_path: Path) -> None:
+    from nexus.ops.diagnostics import check_notifications
+
+    settings, db = make(tmp_path, NEXUS_TELEGRAM_CHAT_ID="42")  # no token stored
+    check = check_notifications(settings, db, NOW)
+    assert check.status == "warn" and "NEXUS_TELEGRAM_BOT_TOKEN" in check.summary
+    assert check.data["config_problems"]
+
+
 def test_desktop_channel_passes_text_by_environment_not_command_line() -> None:
     calls: list[tuple[list[str], dict[str, str]]] = []
 

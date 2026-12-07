@@ -256,7 +256,14 @@ def check_notifications(settings: Settings, db: Database, now: datetime) -> Chec
     channels = {"dashboard": True, "desktop": settings.notify_desktop,
                 "email": bool(settings.notify_email_to and settings.smtp_host),
                 "telegram": bool(settings.telegram_chat_id)}
-    data = {"unread": unread, "failed_deliveries_7d": failed, "channels": channels}
+    from nexus.notify.channels import validate_channels
+
+    problems = validate_channels(settings)
+    data = {"unread": unread, "failed_deliveries_7d": failed, "channels": channels,
+            "config_problems": problems}
+    if problems:
+        return Check("notifications", WARN, problems[0], data,
+                     "`uv run nexus notify check` lists every problem; NOTIFICATIONS.md §3.")
     if failed:
         return Check("notifications", WARN, f"{failed} failed deliveries in 7 days", data,
                      "`uv run nexus notify test` checks each channel.")

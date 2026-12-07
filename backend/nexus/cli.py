@@ -315,6 +315,7 @@ def _notify_cmd(settings: Settings, db: Database, args: argparse.Namespace) -> i
         Category,
         Event,
         acknowledge,
+        channel_minimums,
         deliver_pending,
         notify,
         severity_of,
@@ -370,6 +371,18 @@ def _notify_cmd(settings: Settings, db: Database, args: argparse.Namespace) -> i
     if args.action == "deliver":
         print(json.dumps(deliver_pending(db, settings)))
         return 0
+    from nexus.notify.channels import validate_channels
+
+    problems = validate_channels(settings)
+    if args.action == "check":
+        enabled = ", ".join(sorted(["dashboard", *channel_minimums(settings)]))
+        print(f"channels on: {enabled}")
+        for problem in problems:
+            print(f"problem: {problem}")
+        print("configuration OK" if not problems else f"{len(problems)} problem(s)")
+        return 1 if problems else 0
+    for problem in problems:
+        print(f"warning: {problem}", file=sys.stderr)
     severity = severity_of(args.severity)
     stamp = datetime.now(UTC).strftime("%H:%M:%S")
     nid = notify(db, settings, Event(Category.TEST, severity, "Test notification",
@@ -777,9 +790,10 @@ def main(argv: list[str] | None = None) -> int:
     fx.add_argument("action", choices=["create", "seed", "e2e"])
     cy = sub.add_parser("cycle", help="plan the daily cycle and run the worker until idle")
     cy.add_argument("--scheduled", action="store_true", help="started by the Windows task")
-    nt = sub.add_parser("notify", help="notifications: list | ack | test | deliver | "
+    nt = sub.add_parser("notify", help="notifications: list | ack | test | check | deliver | "
                                        "telegram-chats")
-    nt.add_argument("action", choices=["list", "ack", "test", "deliver", "telegram-chats"])
+    nt.add_argument("action", choices=["list", "ack", "test", "check", "deliver",
+                                       "telegram-chats"])
     nt.add_argument("--id", type=int, action="append", help="notification id(s) for ack")
     nt.add_argument("--all", action="store_true", help="ack: every unacknowledged alert")
     nt.add_argument("--severity", default="WARNING", help="test: INFO..CRITICAL")
