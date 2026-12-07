@@ -25,6 +25,10 @@ class Finding:
     path: str | None = None
     line: int | None = None
     evidence: str = ""  # why this confidence was chosen; not part of the fingerprint
+    # Secret findings only: a keyed digest of the matched value (never the value). It makes
+    # the fingerprint specific to one value, so dismissing a test fixture cannot also hide a
+    # different, real secret later added to the same file under the same rule (D-14).
+    discriminator: str = ""
 
     def __post_init__(self) -> None:
         if self.severity not in SEVERITIES:
@@ -37,6 +41,15 @@ class Finding:
     @property
     def fingerprint(self) -> str:
         """Stable across scans when the same issue persists (line numbers excluded)."""
+        key = f"{self.tool}|{self.rule}|{self.path}|{self.message[:200]}"
+        if self.discriminator:
+            key += f"|v:{self.discriminator}"
+        return hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
+
+    @property
+    def legacy_fingerprint(self) -> str:
+        """The fingerprint before D-14 (no value digest): used only to recognise rows that
+        earlier scans stored, so their history carries over and they are not called fixed."""
         key = f"{self.tool}|{self.rule}|{self.path}|{self.message[:200]}"
         return hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
 

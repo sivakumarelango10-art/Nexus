@@ -378,6 +378,8 @@ def _notify_cmd(settings: Settings, db: Database, args: argparse.Namespace) -> i
     if args.action == "deliver":
         print(json.dumps(deliver_pending(db, settings)))
         return 0
+    if args.action == "setup":
+        return _notify_setup(settings, db)
     from nexus.notify.channels import validate_channels
 
     problems = validate_channels(settings)
@@ -392,13 +394,54 @@ def _notify_cmd(settings: Settings, db: Database, args: argparse.Namespace) -> i
         print(f"warning: {problem}", file=sys.stderr)
     severity = severity_of(args.severity)
     stamp = datetime.now(UTC).strftime("%H:%M:%S")
-    nid = notify(db, settings, Event(Category.TEST, severity, "Test notification",
-                                     f"Sent from the CLI at {stamp} UTC to check delivery.",
+    nid = notify(db, settings, Event(Category.TEST, severity, "NEXUS TEST notification",
+                                     f"TEST only, no action needed. Sent from the CLI at {stamp}"
+                                     " UTC to check delivery.",
                                      source="cli", dedupe_key=f"test:{stamp}"))
     with db.session() as s:
         row = s.get(Notification, nid) if nid else None
         print(json.dumps(to_dict(row) if row else {"error": "not recorded"}, indent=2))
     return 0 if nid else 1
+
+
+def _notify_setup(settings: Settings, db: Database) -> int:
+    """Interactive: secrets are typed hidden into Credential Manager, never echoed or logged."""
+    import getpass
+    from pathlib import Path
+    from typing import Any
+
+    from nexus.ai.keys import keyring_set
+    from nexus.config import PROJECT_ROOT, load_dotenv
+    from nexus.db.models import Notification
+    from nexus.notify.channels import secret
+    from nexus.notify.service import Category, Event, Severity, notify, to_dict
+    from nexus.notify.setup_wizard import Io, run_setup
+    from nexus.notify.telegram_setup import find_chats
+
+    if not sys.stdin.isatty():
+        print("nexus notify setup is interactive: run it in your own terminal", file=sys.stderr)
+        return 2
+    root = Path(os.environ.get("NEXUS_ROOT", PROJECT_ROOT))
+
+    def send_test(test_id: str) -> dict[str, Any]:
+        fresh = Settings.load(root=root)  # picks up the values just saved to .env
+        nid = notify(db, fresh, Event(
+            Category.TEST, Severity.ERROR, f"NEXUS TEST notification {test_id}",
+            f"This is a TEST from `nexus notify setup` (test id {test_id}). No action needed.",
+            source="setup", dedupe_key=f"test:{test_id}"))
+        with db.session() as s:
+            row = s.get(Notification, nid) if nid else None
+            return to_dict(row) if row else {"deliveries": []}
+
+    def record_arrival(test_id: str, channel: str, arrived: bool) -> None:
+        with db.session() as s:
+            audit.append(s, "owner", "notify.test_arrival", channel,
+                         {"test_id": test_id, "channel": channel, "arrived": arrived})
+
+    io = Io(ask=input, ask_secret=getpass.getpass, say=print, store_secret=keyring_set,
+            has_secret=lambda name: bool(secret(name)))
+    return run_setup(root, io, current=load_dotenv(root / ".env"), find_chats=find_chats,
+                     send_test=send_test, record_arrival=record_arrival)
 
 
 async def _creator(settings: Settings, db: Database, args: argparse.Namespace) -> int:
@@ -800,7 +843,7 @@ def main(argv: list[str] | None = None) -> int:
     nt = sub.add_parser("notify", help="notifications: list | ack | test | check | deliver | "
                                        "telegram-chats")
     nt.add_argument("action", choices=["list", "ack", "test", "check", "deliver",
-                                       "telegram-chats"])
+                                       "telegram-chats", "setup"])
     nt.add_argument("--id", type=int, action="append", help="notification id(s) for ack")
     nt.add_argument("--all", action="store_true", help="ack: every unacknowledged alert")
     nt.add_argument("--severity", default="WARNING", help="test: INFO..CRITICAL")

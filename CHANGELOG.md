@@ -5,6 +5,20 @@ release is in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
 ## Unreleased: completion audit (2026-12-07)
 
+### Fixed (final pass)
+- D-14: a false-positive decision on a secret finding no longer hides a different secret added
+  later to the same file under the same rule. Secret findings now carry a keyed digest of the
+  matched value in their fingerprint (HMAC-SHA256 with a local key in `data/`; the value is
+  never stored). Rows stored earlier keep their id and status; the same issue in a new scan
+  keeps its *first seen* date, but an old blanket dismissal is not carried over and the finding
+  says so.
+
+### Added (final pass)
+- `nexus notify setup`: guided, terminal-only set-up of email and Telegram. Secrets are typed
+  hidden into Windows Credential Manager. Ends with a clearly marked TEST message whose arrival
+  you confirm, and records the confirmation in the audit log.
+- Test notifications from the CLI and dashboard are titled "NEXUS TEST notification".
+
 ### Fixed (evening pass: operational reliability)
 - Scheduled-task wrapper (`run_nexus_task.ps1`), after the sign-in health check ended with
   0xC000013A on a real restart. It now records any console control event Windows sends

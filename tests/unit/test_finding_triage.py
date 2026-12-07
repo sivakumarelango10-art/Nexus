@@ -63,7 +63,7 @@ def test_token_in_a_test_file_is_reported_but_not_confirmed(tmp_path: Path) -> N
     # evidence never changes the fingerprint, so re-classification does not reopen findings
     a, b = found["app.py"], found["tests/test_x.py"]
     assert Finding(a.tool, a.rule, a.severity, "smell", a.category, a.message, a.path,
-                   evidence="other").fingerprint == a.fingerprint
+                   evidence="other", discriminator=a.discriminator).fingerprint == a.fingerprint
     assert a.fingerprint != b.fingerprint
 
 

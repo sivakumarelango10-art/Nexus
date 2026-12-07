@@ -953,8 +953,9 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         require_token(x_nexus_token)
         stamp = datetime.now(UTC).strftime("%H:%M:%S")
         nid = notify(database, settings, Event(
-            Category.TEST, Severity(severity), "Test notification",
-            f"Sent from the dashboard at {stamp} UTC to check delivery.", source="dashboard",
+            Category.TEST, Severity(severity), "NEXUS TEST notification",
+            f"TEST only, no action needed. Sent from the dashboard at {stamp} UTC to check "
+            "delivery.", source="dashboard",
             dedupe_key=f"test:{stamp}"))
         if nid is None:
             raise HTTPException(500, "notification could not be recorded")

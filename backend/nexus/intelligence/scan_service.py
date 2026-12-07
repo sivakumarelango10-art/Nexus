@@ -35,7 +35,7 @@ from nexus.intelligence.scanners import (
     python_steps,
     static_node_findings,
 )
-from nexus.intelligence.secrets_scan import scan_secrets
+from nexus.intelligence.secrets_scan import load_fingerprint_key, scan_secrets
 from nexus.workspace.clones import CloneError, ensure_clone
 
 log = logging.getLogger(__name__)
@@ -99,7 +99,7 @@ def analyze_tree(settings: Settings, root: Path, deep: bool,
                  repository: str | None = None) -> Analysis:
     """Profile + secret scan + sandboxed scanners for a working tree. Raises SandboxError."""
     profile = build_profile(root)
-    findings = list(scan_secrets(root))
+    findings = list(scan_secrets(root, key=load_fingerprint_key(settings.data_dir)))
     for node in profile.node:
         findings += static_node_findings(node)
     step_log: list[dict[str, object]] = []
@@ -273,17 +273,30 @@ def scan_repository(settings: Settings, db: Database, full_name: str, *, deep: b
         }
         seen: set[str] = set()
         for f in findings:
-            first_seen = previous[f.fingerprint].first_seen_at if f.fingerprint in previous \
-                else datetime.now(UTC)
-            status_value = suppressed.get(f.fingerprint) or (
-                previous[f.fingerprint].status if f.fingerprint in previous else "open")
+            legacy = f.legacy_fingerprint
+            evidence = f.evidence or None
+            if f.fingerprint in previous:
+                first_seen = previous[f.fingerprint].first_seen_at
+                status_value = suppressed.get(f.fingerprint) or previous[f.fingerprint].status
+            else:
+                # D-14 migration: a row stored before per-value fingerprints keeps its history
+                # (first seen), but never its triage: an old dismissal covered every value
+                # under this rule in this file, so each value is reviewed again on its own.
+                old = previous.get(legacy) if legacy != f.fingerprint else None
+                first_seen = old.first_seen_at if old is not None else datetime.now(UTC)
+                status_value = suppressed.get(f.fingerprint) or "open"
+                if legacy != f.fingerprint and legacy in suppressed:
+                    note = (f"an earlier {suppressed[legacy].replace('_', ' ')} triage covered "
+                            "this rule in this file as a whole; triage this value on its own")
+                    evidence = f"{evidence}; {note}" if evidence else note
             s.add(ScanFinding(scan_id=scan_id, repository_id=repo_id, tool=f.tool, rule=f.rule,
                               severity=f.severity, confidence=f.confidence, category=f.category,
                               message=f.message, path=f.path, line=f.line,
-                              evidence=f.evidence or None,
+                              evidence=evidence,
                               fingerprint=f.fingerprint, first_seen_at=first_seen,
                               status=status_value))
             seen.add(f.fingerprint)
+            seen.add(legacy)  # older rows of the same issue are not "fixed" while it persists
         if status == "succeeded":  # only a complete scan may close old findings
             for fp, old in previous.items():
                 if fp not in seen:

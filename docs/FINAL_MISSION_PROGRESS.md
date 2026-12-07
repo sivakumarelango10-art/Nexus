@@ -80,8 +80,22 @@ Times are IST (UTC+5:30) unless marked UTC.
 | D-11 | health check | Medium | When the database could not be read, `nexus health-check` logged the error, printed all-zero counts and exited 0, the same as "healthy" | make a check raise `OperationalError` | readiness probe (3 tries, 5 s apart): `not_ready`, exit 5; a failed check: `check_failed` with the error, exit 5; never reported as corruption | `test_health_check_readiness.py` (7 tests) | no | tests; real task: `"status": "ok"` |
 | D-12 | notifications | Medium | One delivery pass saved every result at the end: a stop mid-pass re-sent what it had already sent and didn't count the attempt, so a send that kept killing the process would repeat forever. A second pass at the same moment (API, worker, sign-in check) waited 5 s on the database lock, then gave up silently | `SimulatedCrash` during send; a second pass inside the first | claim (compare-and-set, attempt saved, 10-minute lease) → send outside the transaction → record; an interrupted claim retries after the lease and stops after 5 | `test_restart_during_delivery_retries_after_the_lease_and_counts_the_attempt` and `test_delivery_that_keeps_being_interrupted_stops` (both fail on the old code); `test_two_delivery_passes_at_once_send_each_message_once` (passes on both: the old code didn't double-send in it, it stalled) | no | 55 notification tests |
 | D-13 | scheduler | Medium | The wrapper had no time bound, no guard against two runs of one command, no record of a console event, and no report of an earlier run that never finished (the 0xC000013A case) | real restart 2026-12-07 | `signal` line from a console handler; command in its own hidden console; timeout 124; per-folder lock (exit 3); `previous_run_unfinished`; exit 125 for a bad setup | `tests/unit/test_task_wrapper.py` (10 tests, real PowerShell) | the next restart | open until a restart passes |
-| D-14 | triage | Low (open) | A finding's fingerprint is tool + rule + file + message, and secret messages never include the value, so a false-positive decision covers every later hit of that rule in that file. #3110/#3112 and #3113–#3115 share fingerprints | read `findings.py` and the database | **not changed in this pass**: changing the scheme re-identifies every finding. Proposed: for secret rules, add a keyed hash (HMAC with a local key) of the matched value to the fingerprint | — | owner decision | documented in FLEET_FINDINGS |
+| D-14 | triage | Low → **fixed 2026-12-07 19:30 IST** | A finding's fingerprint was tool + rule + file + message, and secret messages never include the value, so a false-positive decision covered every later hit of that rule in that file. #3110/#3112 and #3113–#3115 shared fingerprints | read `findings.py` and the database; regression test on the old code: the second, real token in a triaged file came out `false_positive` | secret findings carry a keyed digest of the matched value (HMAC-SHA256, 64 bits, key `data/secret-fingerprint.key`, created once, never the value) in the fingerprint. Migration: rows stored before keep their id, fingerprint and status; a new row of the same issue inherits *first seen* but never a dismissal (it gets the evidence note "triage this value on its own"); an old open row is not called fixed while the issue persists | `tests/unit/test_secret_fingerprint_scope.py` (5 tests; the end-to-end one fails on the old code) | no | NEXUS scan #134 + live check below |
 | D-07 | acceptance docs | Low | Matrix row 41 still said 411 tests; row 47 named an older commit | read the matrix | updated | n/a | no | this pass |
+
+### D-14 live verification (2026-12-07, NEXUS scan #134)
+
+- Backup `nexus-20261207-130228.db` taken before the rescan.
+- Scan #134 (head `6a34b97`): succeeded, coverage 100 %. The same 8 secret locations as #3109–#3116, now
+  #3173–#3180, each with its own fingerprint; *first seen* carried from the older rows.
+- Each of the 8 lines was read again: all are synthetic inputs of NEXUS's own unit tests
+  (placeholder hosts, an alphabet-sequence key id, a PEM header without key material). Each was
+  triaged `false_positive` separately with a reason naming the test and "this value only";
+  every triage changed **exactly 1 row**. NEXUS health 55 → 100.
+- Live check with the real key and the real triage table: a new secret-shaped value appended to
+  the already-triaged `tests/unit/test_memory.py` gets a new fingerprint that is **not**
+  suppressed; under the old fingerprint it **would** have been hidden.
+- Older rows (34 open rows of scans before #134) were left as they are: history is not rewritten.
 
 Not defects (checked):
 - "idea skipped: invalid repository name 'apiwatchdog'" in the pre-fix scheduler log was an

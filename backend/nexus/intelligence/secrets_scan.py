@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import os
 import re
+import secrets
 from pathlib import Path
 
 from nexus.intelligence.findings import Finding
@@ -109,7 +112,43 @@ def classify(rule: str, value: str, rel: str, following: list[str]) -> tuple[str
     return "confirmed", "token-shaped value in application source"
 
 
-def scan_secrets(root: Path, max_findings: int = 200) -> list[Finding]:
+KEY_FILE = "secret-fingerprint.key"
+
+
+def load_fingerprint_key(data_dir: Path) -> bytes:
+    """This installation's key for secret-value digests, created once (32 random bytes).
+
+    The key keeps digests of short or guessable secrets from being reversed by anyone who
+    sees a fingerprint. Losing it changes secret fingerprints once: those findings then show
+    as new and need triage again; nothing is hidden."""
+    path = data_dir / KEY_FILE
+    try:
+        key = path.read_bytes()
+        if len(key) >= 32:
+            return key
+    except OSError:
+        pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    key = secrets.token_bytes(32)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:  # created by a concurrent scan a moment ago
+        return path.read_bytes()
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(key)
+    return key
+
+
+def value_digest(key: bytes, value: str) -> str:
+    """Keyed digest of a matched value; the value itself is never stored or shown."""
+    return hmac.new(key, value.encode("utf-8"), hashlib.sha256).hexdigest()[:16]
+
+
+def scan_secrets(root: Path, max_findings: int = 200, key: bytes | None = None) -> list[Finding]:
+    """Report possible secrets by location. ``key`` makes per-value fingerprints stable across
+    scans (pass :func:`load_fingerprint_key`); without one a per-call key still keeps distinct
+    values apart within this scan."""
+    key = key or secrets.token_bytes(32)
     findings: list[Finding] = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
@@ -142,7 +181,7 @@ def scan_secrets(root: Path, max_findings: int = 200) -> list[Finding]:
                     findings.append(Finding(
                         "nexus-secrets", rule, severity, confidence, "secret",
                         f"possible {rule.replace('-', ' ')} (value not shown)", rel, lineno,
-                        evidence))
+                        evidence, value_digest(key, match.group(0))))
                     if len(findings) >= max_findings:
                         return findings
     return findings

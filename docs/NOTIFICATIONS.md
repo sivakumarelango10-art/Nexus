@@ -47,6 +47,24 @@ stopping a cycle) and duplicate prevention (dedupe window, escalation re-sent) a
 
 ## 3. Configure the channels
 
+**Guided set-up (recommended).** In your own terminal:
+
+```powershell
+uv run nexus notify setup
+```
+
+It asks for the non-secret settings (addresses, SMTP server, chat id) and writes them to
+`.env`. The SMTP app password and the bot token are typed at a hidden prompt straight into
+Windows Credential Manager: they never appear on screen, in shell history, in `.env` or in a
+log. For Telegram it finds the chat id once you have sent your bot a message. It then sends one
+ERROR-level message titled **NEXUS TEST notification <test id>**, shows each channel's status
+and receipt, and asks whether each message arrived. Your answer is stored in the audit log
+(`notify.test_arrival`) as the evidence for section 1. The command refuses to run without a
+terminal, so nothing can drive it unattended. It sends only outbound mail and never reads a
+mailbox. Restart the API afterwards so it picks up the new settings.
+
+The manual steps below do the same thing by hand.
+
 All channels are free and optional. Secrets never go in `.env` or in chat. Store them in Windows
 Credential Manager, where you type them at a hidden prompt:
 
