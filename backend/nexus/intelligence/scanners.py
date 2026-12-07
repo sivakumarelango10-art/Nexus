@@ -35,6 +35,8 @@ class ScanStep:
     required: bool = False  # if a required step fails, later steps of the same group are skipped
     group: str = ""  # steps sharing a group depend on that group's required step
     analysis: bool = True  # counts towards scan coverage (installs do not)
+    cache: str | None = None  # shared dependency cache ecosystem (install steps only)
+    cache_dir: str = "."  # project directory whose lockfile keys the cache
 
 
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
@@ -75,10 +77,13 @@ def python_steps(project: PythonProject, run_tests: bool) -> list[ScanStep]:
     tools_group, tests_group = f"py-tools:{label}", f"py-tests:{label}"
     steps = [
         # 1. Scanner tools only: small, fast, independent of the project's own dependencies.
+        # Run from /tmp in isolated mode: a repository file named venv.py (or anything else on
+        # the working directory's path) must not shadow the standard library here, because this
+        # step may use the shared pip cache.
         ScanStep(f"python-tools:{label}", PYTHON_IMAGE,
-                 f"python -m venv {VENV} && {pip} ruff bandit pip-audit pytest",
+                 f"cd /tmp && python -I -m venv {VENV} && {pip} ruff bandit pip-audit pytest",
                  network=True, required=True, group=tools_group, analysis=False,
-                 parser=_deps_parser("python-tools"), timeout_s=300),
+                 parser=_deps_parser("python-tools"), timeout_s=300, cache="pip"),
         ScanStep(f"ruff:{label}", PYTHON_IMAGE,
                  f"{VENV}/bin/ruff check {d} --no-cache --output-format json --exit-zero "
                  "--select E9,F,B --extend-exclude .nexus,node_modules",
@@ -262,10 +267,13 @@ def node_steps(project: NodeProject, deep: bool) -> list[ScanStep]:
     group = "node:." if project.workspace_member else f"node:{label}"
     steps: list[ScanStep] = []
     if not project.workspace_member:
+        cacheable = project.has_lockfile and project.package_manager in ("npm", "pnpm")
         steps.append(ScanStep(f"node-install:{label}", NODE_IMAGE,
                               f"cd {d} && {_pm_install(project)}", network=True, required=True,
                               parser=_deps_parser("node"), timeout_s=1200, group=group,
-                              analysis=False))
+                              analysis=False,
+                              cache=project.package_manager if cacheable else None,
+                              cache_dir=label))
     if project.prisma_schema and (prisma_cli_major(project) or 0) < 8:
         # Prisma 8 replaced `generate` with `contract emit`; see static_node_findings.
         # Installs run with --ignore-scripts, so Prisma's postinstall never generates the client;

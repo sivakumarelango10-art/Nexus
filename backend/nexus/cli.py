@@ -855,6 +855,9 @@ def main(argv: list[str] | None = None) -> int:
     me.add_argument("--reason", default="", help="correct/forget: why (audited)")
     me.add_argument("--limit", type=int, default=20)
     me.add_argument("--all", action="store_true", help="list: include replaced entries")
+    ca = sub.add_parser("cache", help="shared dependency cache: status | prune | clear")
+    ca.add_argument("action", choices=["status", "prune", "clear"], nargs="?",
+                    default="status")
     srv = sub.add_parser("serve", help="run the local API")
     srv.add_argument("--port", type=int, default=None)
     args = parser.parse_args(argv)
@@ -924,6 +927,17 @@ def main(argv: list[str] | None = None) -> int:
             return _memory_cmd(settings, db, args)
         if args.command == "fleet":
             return _fleet_cmd(settings, db, args)
+        if args.command == "cache":
+            from nexus.execution.depcache import DependencyCache
+
+            cache = DependencyCache(settings, db)
+            if args.action == "clear":
+                print(json.dumps({"removed_volumes": cache.clear()}))
+            elif args.action == "prune":
+                print(json.dumps(cache.enforce_limit(), indent=2))
+            else:
+                print(json.dumps(cache.stats(), indent=2))
+            return 0
         if args.command in ("ideas", "create"):
             return asyncio.run(_creator(settings, db, args))
         if args.command in ("repair", "merge-pending", "fixture"):

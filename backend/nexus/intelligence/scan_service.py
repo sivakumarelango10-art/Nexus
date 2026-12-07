@@ -16,11 +16,14 @@ from nexus import audit
 from nexus.config import Settings
 from nexus.db.models import Repository, RepositoryScan, ScanFinding
 from nexus.db.session import Database
+from nexus.execution.depcache import DependencyCache, ineligible, is_integrity_error
 from nexus.execution.sandbox import (
     DockerSandbox,
     SandboxError,
     SandboxLimits,
+    SandboxSession,
     SandboxUnavailable,
+    StepResult,
 )
 from nexus.intelligence.coverage import capped_health, coverage_of, coverage_report
 from nexus.intelligence.findings import SEVERITIES, Finding, health_score
@@ -90,7 +93,9 @@ CancelCheck = Callable[[], bool]
 def analyze_tree(settings: Settings, root: Path, deep: bool,
                  sandbox: DockerSandbox | None = None,
                  on_phase: PhaseHook | None = None,
-                 should_cancel: CancelCheck | None = None) -> Analysis:
+                 should_cancel: CancelCheck | None = None,
+                 cache: DependencyCache | None = None,
+                 repository: str | None = None) -> Analysis:
     """Profile + secret scan + sandboxed scanners for a working tree. Raises SandboxError."""
     profile = build_profile(root)
     findings = list(scan_secrets(root))
@@ -116,9 +121,11 @@ def analyze_tree(settings: Settings, root: Path, deep: bool,
                     raise ScanCancelled(f"cancelled before {st.name}")
                 if on_phase:
                     on_phase("installing" if not st.analysis else "scanning")
-                result = session.step(st.name, st.image, st.script, network=st.network,
-                                      timeout_s=st.timeout_s)
-                step_log.append({**result.summary(), "analysis": st.analysis})
+                result, cache_note = _run_step(session, st, root, cache, repository)
+                entry: dict[str, object] = {**result.summary(), "analysis": st.analysis}
+                if cache_note:
+                    entry["cache"] = cache_note
+                step_log.append(entry)
                 project = st.name.split(":", 1)[-1]
                 project = "" if project == "." else project
                 if st.parser:
@@ -126,6 +133,35 @@ def analyze_tree(settings: Settings, root: Path, deep: bool,
                 if st.required and not result.ok:
                     failed_groups.add(st.group)
     return Analysis(dedupe(findings), step_log, profile.to_dict())
+
+
+def _run_step(session: SandboxSession, st: ScanStep, root: Path,
+              cache: DependencyCache | None, repository: str | None,
+              ) -> tuple[StepResult, dict[str, object] | None]:
+    """Run one step, with the shared dependency cache when the step and project allow it."""
+    use = None
+    note: dict[str, object] | None = None
+    if st.cache and cache is not None and cache.enabled:
+        reason = ineligible(st.cache, root / st.cache_dir, root)
+        if reason:
+            note = {"ecosystem": st.cache, "result": "skipped", "reason": reason}
+        else:
+            try:
+                use = cache.acquire(st.cache, root / st.cache_dir, st.script, repository)
+                note = dict(use.log_entry())
+            except (SandboxError, OSError) as exc:
+                note = {"ecosystem": st.cache, "result": "unavailable",
+                        "reason": str(exc)[:200]}
+    result = session.step(st.name, st.image, st.script, network=st.network,
+                          timeout_s=st.timeout_s, env=use.env if use else None,
+                          mounts=use.mounts if use else ())
+    if (use and cache is not None and not result.ok
+            and is_integrity_error(result.stdout + result.stderr)):
+        cache.corrupted(use.ecosystem, result.stderr or result.stdout)
+        note = {**(note or {}), "result": "corrupt, wiped, retried without cache"}
+        result = session.step(st.name, st.image, st.script, network=st.network,
+                              timeout_s=st.timeout_s)
+    return result, note
 
 
 def plan_steps(
@@ -182,7 +218,10 @@ def scan_repository(settings: Settings, db: Database, full_name: str, *, deep: b
                              settings.max_repo_size_mb)
         head_sha = clone.head_sha
         phase("scanning")
-        analysis = analyze_tree(settings, clone.path, deep, sandbox, phase, should_cancel)
+        # the shared cache only on the real Docker path (tests inject fake sandboxes)
+        cache = DependencyCache(settings, db) if sandbox is None else None
+        analysis = analyze_tree(settings, clone.path, deep, sandbox, phase, should_cancel,
+                                cache=cache, repository=full_name)
         findings, step_log, profile_dict = analysis.findings, analysis.steps, analysis.profile
     except ScanCancelled as exc:
         status, error = "cancelled", str(exc)

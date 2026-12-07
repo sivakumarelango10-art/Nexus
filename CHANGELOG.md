@@ -18,6 +18,14 @@ stored as failed scans inside succeeded jobs, and the cycle reported "39 succeed
   `scripts/windows/update_task_action.ps1` changes only the tasks' command, never their
   triggers or power conditions.
 
+- Shared dependency cache (`execution/depcache.py`, `nexus cache status|prune|clear`): one
+  versioned Docker volume per ecosystem (npm, pnpm, and pip for NEXUS's own scanner tools),
+  mounted only into install steps in which no repository code runs (lockfile installs with
+  `--ignore-scripts`; never with a project `.npmrc`, `.pnpmfile` or pnpm config dependencies;
+  never during tests, lint or builds). Hits and misses are keyed by the lockfile; an integrity
+  error wipes that ecosystem and reruns the step uncached; `NEXUS_DEP_CACHE_MAX_MB` (10 GB)
+  bounds the size; `NEXUS_DEP_CACHE=false` turns it off. Live: an identical npm install went
+  from 12.1 s (miss) to 5.4 s (hit); a changed lockfile was a new key (miss).
 - AI routing: a circuit breaker per quota group for outages (timeouts, network errors, 5xx):
   open after `NEXUS_AI_BREAKER_THRESHOLD` (3) consecutive failures for
   `NEXUS_AI_BREAKER_COOLDOWN_S` (120 s, doubling on each reopening, at most 15 min), then one
@@ -26,6 +34,12 @@ stored as failed scans inside succeeded jobs, and the cycle reported "39 succeed
 - Local model limits for a 4 GB GPU: `NEXUS_OLLAMA_MAX_PARALLEL` (1) requests at a time per
   Ollama server, queued in NEXUS so the HTTP timeout measures generation only;
   `NEXUS_OLLAMA_NUM_CTX` (8192, clamped to 2048–32768).
+
+### Security
+- A repository could ship its own `.nexus/` directory, which the sandbox copy kept: a planted
+  `.nexus/venv/.../sitecustomize.py` would have run inside NEXUS's scanner-tool install. The
+  copy now discards it. The tool install also runs from `/tmp` with `python -I`, so a
+  repository file such as `venv.py` cannot shadow the standard library.
 
 ### Fixed
 - `qwen3` printed its `<think>` reasoning into answers even with `think: false`; the Ollama

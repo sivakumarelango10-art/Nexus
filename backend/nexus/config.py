@@ -54,6 +54,8 @@ class Settings:
     max_repo_size_mb: int = 500
     docker_autostart: bool = True
     docker_start_wait_s: int = 240
+    dep_cache: bool = True
+    dep_cache_max_mb: int = 10240
     # --- autonomy policy ---
     write_allowlist: tuple[str, ...] = ()
     fixture_repo: str = "nexus-sandbox-fixture"
@@ -138,6 +140,8 @@ class Settings:
             max_repo_size_mb=int(merged.get("NEXUS_MAX_REPO_SIZE_MB") or 500),
             docker_autostart=_bool(merged.get("NEXUS_DOCKER_AUTOSTART"), True),
             docker_start_wait_s=int(merged.get("NEXUS_DOCKER_START_WAIT_S") or 240),
+            dep_cache=_bool(merged.get("NEXUS_DEP_CACHE"), True),
+            dep_cache_max_mb=int(merged.get("NEXUS_DEP_CACHE_MAX_MB") or 10240),
             write_allowlist=_csv(merged.get("NEXUS_WRITE_ALLOWLIST")),
             fixture_repo=merged.get("NEXUS_FIXTURE_REPO") or "nexus-sandbox-fixture",
             auto_merge=_bool(merged.get("NEXUS_AUTO_MERGE"), True),

@@ -75,9 +75,10 @@ class SandboxSession:
     steps: list[StepResult] = field(default_factory=list)
 
     def step(self, name: str, image: str, script: str, *, network: bool,
-             env: Mapping[str, str] | None = None, timeout_s: int | None = None) -> StepResult:
+             env: Mapping[str, str] | None = None, timeout_s: int | None = None,
+             mounts: Sequence[tuple[str, str]] = ()) -> StepResult:
         result = self.sandbox.run_step(self.volume, name, image, script, network=network,
-                                       env=env, timeout_s=timeout_s)
+                                       env=env, timeout_s=timeout_s, mounts=mounts)
         self.steps.append(result)
         return result
 
@@ -134,7 +135,9 @@ class DockerSandbox:
             "--mount", f"type=bind,src={source.resolve().as_posix()},dst=/src,readonly",
             "--mount", f"type=volume,src={volume},dst=/work",
             image, "sh", "-c",
-            "cp -a /src/. /work/ && rm -rf /work/.git && mkdir -p /work/.nexus "
+            # .nexus is NEXUS's own working area (venv, corepack): a repository that ships one
+            # must not pre-seed it (e.g. a sitecustomize.py in the venv NEXUS later creates)
+            "cp -a /src/. /work/ && rm -rf /work/.git /work/.nexus && mkdir -p /work/.nexus "
             "&& chown -R 10001:10001 /work",
         ]
         result = self._run(args, timeout_s=600)
@@ -144,7 +147,10 @@ class DockerSandbox:
         return volume
 
     def run_step(self, volume: str, name: str, image: str, script: str, *, network: bool,
-                 env: Mapping[str, str] | None = None, timeout_s: int | None = None) -> StepResult:
+                 env: Mapping[str, str] | None = None, timeout_s: int | None = None,
+                 mounts: Sequence[tuple[str, str]] = ()) -> StepResult:
+        """Run one step. `mounts` are extra (volume, path) pairs, used only for the shared
+        dependency cache during install steps; an `env` value of "" unsets a default."""
         container = f"nexus-step-{uuid.uuid4().hex[:12]}"
         timeout = timeout_s or self.limits.timeout_s
         envs: list[str] = []
@@ -154,12 +160,16 @@ class DockerSandbox:
                     "COREPACK_HOME": "/work/.nexus/corepack",
                     "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0"}
         for key, value in {**base_env, **(env or {})}.items():
-            envs += ["-e", f"{key}={value}"]
+            if value != "":
+                envs += ["-e", f"{key}={value}"]
+        extra: list[str] = []
+        for vol, target in mounts:
+            extra += ["--mount", f"type=volume,src={vol},dst={target}"]
         args: Sequence[str] = [
             self._docker, "run", "--rm", "--name", container, "--user", SANDBOX_UID,
             *self.hardening_args(),
             "--network", "bridge" if network else "none",
-            "--mount", f"type=volume,src={volume},dst=/work", "-w", "/work",
+            "--mount", f"type=volume,src={volume},dst=/work", *extra, "-w", "/work",
             *envs, image, "sh", "-c", script,
         ]
         start = time.monotonic()
@@ -168,6 +178,37 @@ class DockerSandbox:
             self._run([self._docker, "kill", container], timeout_s=30)
         return StepResult(name, result.returncode, result.stdout, result.stderr,
                           result.timed_out, time.monotonic() - start, network)
+
+    def ensure_owned_volume(self, volume: str, image: str) -> None:
+        """Create a named volume (if missing) writable by the sandbox user."""
+        inspect = self._run([self._docker, "volume", "inspect", volume], timeout_s=30)
+        if inspect.ok:
+            return
+        self.ensure_image(image)
+        created = self._run([self._docker, "volume", "create", "--label", "nexus=cache",
+                             volume], timeout_s=60)
+        if not created.ok:
+            raise SandboxError(f"volume create failed: {created.stderr[-300:]}")
+        chowned = self._run([
+            self._docker, "run", "--rm", "--user", "0:0", "--cap-drop", "ALL",
+            "--cap-add", "CHOWN", "--security-opt", "no-new-privileges", "--network", "none",
+            "--mount", f"type=volume,src={volume},dst=/cache", image,
+            "chown", "10001:10001", "/cache"], timeout_s=120)
+        if not chowned.ok:
+            self.destroy(volume)
+            raise SandboxError(f"cache volume setup failed: {chowned.stderr[-300:]}")
+
+    def volume_size_mb(self, volume: str, image: str) -> float | None:
+        result = self._run([
+            self._docker, "run", "--rm", "--user", SANDBOX_UID, "--network", "none",
+            "--cap-drop", "ALL", "--mount", f"type=volume,src={volume},dst=/cache,readonly",
+            image, "du", "-sk", "/cache"], timeout_s=300)
+        if not result.ok:
+            return None
+        try:
+            return round(int(result.stdout.split()[0]) / 1024, 1)
+        except (IndexError, ValueError):
+            return None
 
     def destroy(self, volume: str) -> None:
         self._run([self._docker, "volume", "rm", "-f", volume], timeout_s=120)
