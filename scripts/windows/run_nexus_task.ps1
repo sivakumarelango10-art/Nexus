@@ -27,7 +27,11 @@ New-Item -ItemType Directory -Force -Path (Split-Path $log) | Out-Null
 if ($DelaySeconds -gt 0) { Start-Sleep -Seconds $DelaySeconds }
 $env:PYTHONUTF8 = "1"
 $env:PYTHONIOENCODING = "utf-8"
-$uvArgs = if ($Command -eq "cycle") { "run nexus cycle --scheduled" } else { "run nexus health-check" }
+# --no-sync: a scheduled run never installs anything. The API (`nexus serve`) keeps
+# .venv\Scripts\nexus.exe open, so a reinstall after `git pull` or a pyproject.toml change would
+# fail with "os error 32" and the cycle would not start. Upgrades run `uv sync` by hand
+# (docs/DEPLOYMENT.md §4).
+$uvArgs = if ($Command -eq "cycle") { "run --no-sync nexus cycle --scheduled" } else { "run --no-sync nexus health-check" }
 # /s: cmd strips exactly the outer pair of quotes, so quoted paths with spaces survive.
 $line = "/d /s /c `"`"$Uv`" $uvArgs >> `"$log`" 2>&1`""
 $p = Start-Process -FilePath "cmd.exe" -ArgumentList $line -WorkingDirectory $Root `
