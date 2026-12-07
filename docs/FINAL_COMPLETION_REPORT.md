@@ -7,7 +7,7 @@ Updated 2026-12-07 15:50 IST (10:20 UTC), after a real Windows restart and the a
 | | |
 |---|---|
 | **Final status** | **IMPLEMENTATION COMPLETE, OPERATIONAL VERIFICATION BLOCKED** (section G) |
-| **Completion** | Implementation **100 %** of the mandatory criteria (49 / 49). Operational verification **94 %** (46 / 49 verified; 1 blocked on owner credentials, 1 failed a check on a real restart and needs another one, 1 waiting for its scheduled time). Every criterion has equal weight; section B lists all of them. |
+| **Completion** | Implementation **100 %** of the mandatory criteria (49 / 49). Operational verification **96 %** (47 / 49 verified; 1 failed a check on a real restart and needs another one, 1 waiting for its scheduled time). Criterion 30 closed 2026-12-07 ~22:00 IST. Every criterion has equal weight; section B lists all of them. |
 | **Release version** | `0.1.0` (untagged: a tag on the public repository needs the owner's approval) |
 | **Release commit** | `63c7a2d` on `main` (CI run 47789207885 green). This pass's fixes follow it; their CI is recorded in [operations/RELEASE_EVIDENCE](operations/RELEASE_EVIDENCE.md) after the push |
 | **Release date** | 2026-12-07 |
@@ -38,7 +38,6 @@ Still open, and why:
 | # | Criterion | Why it is not verified |
 |---|---|---|
 | 24 | Reboot survival | real restart 2026-12-07 13:14: NEXUS came back intact, but the sign-in health check ended 0xC000013A with no output. Needs one more restart with the new wrapper trace |
-| 30 | Email and Telegram | no credentials configured; no real send has happened |
 | 23 | On-time 02:00 run | the next slot is 2026-12-08 02:00; it has not happened yet |
 
 ## B. Acceptance matrix
@@ -81,7 +80,7 @@ and links: [ACCEPTANCE_MATRIX](ACCEPTANCE_MATRIX.md).
 | 28 | No duplicate or destructive action after interruption | yes | `test_orchestrator.py`, `test_approval_failures.py` | Workflow Q; restart drill: replayed publish/merge refused, 0 GitHub calls | — | ✅ |
 | 29 | Dashboard and desktop notifications | yes | `test_notifications.py` | 39 desktop deliveries, 0 failed | — | ✅ |
 | 29a | Notification events | yes | `test_repair.py`, `test_notifications.py` | scan, security, cycle alerts delivered | PR/merge events new since the fixture runs | ✅ |
-| 30 | Email and Telegram | yes | `test_notifications.py` (fakes, 13 failure classes, receipts), config validation | none: not configured | **owner credentials** | 🔒 |
+| 30 | Email and Telegram | yes | `test_notifications.py` (fakes, 13 failure classes, receipts), config validation, `test_notify_setup.py` | TEST `8AB7EA` 2026-12-07 21:49 IST: Telegram `message_id 4`, Gmail SMTP accepted; arrival confirmed by the owner (audit #569, #570) | none | ✅ |
 | 31 | One health report | yes | `test_diagnostics.py`, e2e | `nexus doctor`, Platform health panel | — | ✅ |
 | 32 | Audit log readable and verified | yes | `test_audit_view.py` | `audit-verify` OK | — | ✅ |
 | 33 | Dependency vulnerabilities | — | pip-audit, npm audit | 0 / 0 | — | ✅ |
@@ -206,9 +205,8 @@ owner's words as reason), #547 `github.repo_created` {private: true}, #548 `gith
 
 **IMPLEMENTATION COMPLETE, OPERATIONAL VERIFICATION BLOCKED.**
 
-Every mandatory requirement is implemented and tested, and 46 of 49 are verified in real
+Every mandatory requirement is implemented and tested, and 47 of 49 are verified in real
 operation. It is not VERIFIED COMPLETE:
-- 30 needs the owner's credentials;
 - 24 failed one check on a real restart and needs another;
 - 23 needs the 2026-12-08 02:00 run to happen.
 

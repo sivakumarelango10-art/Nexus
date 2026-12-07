@@ -11,8 +11,8 @@ stripped of control characters and length-limited.
 |---|---|---|
 | Dashboard notification centre | always on | in daily use |
 | Windows desktop toast | yes (`NEXUS_NOTIFY_DESKTOP=true`) | **40 real deliveries, 0 failed** (`notification_deliveries`, 2026-12-07 17:00 IST; all 40 predate the receipt column, so their `receipt` is empty, and the history is intact after the additive migration) |
-| Email (SMTP) | **yes** (Gmail, 587 STARTTLS, 2026-12-07) | **Live test 2026-12-07 ~21:50 IST, TEST `8AB7EA` (notification #45):** Gmail accepted the message (`SMTP server accepted…`, attempt 2; attempt 1 failed because the stored app password was malformed, see below). Inbox arrival: **awaiting the owner's confirmation.** |
-| Telegram bot | **yes** (`@NexusAI_Notify2026_bot`, private chat) | **Live test, same TEST `8AB7EA`:** Bot API created `message_id 4`. Arrival: **awaiting the owner's confirmation.** |
+| Email (SMTP) | **yes** (Gmail, 587 STARTTLS, 2026-12-07) | **Live test 2026-12-07 ~21:50 IST, TEST `8AB7EA` (notification #45):** Gmail accepted the message (`SMTP server accepted…`, attempt 2; attempt 1 failed because the stored app password was malformed, see below). **Arrived: confirmed by the owner** ("Yes, both arrived"), recorded in the audit log as `notify.test_arrival` #569 (Telegram) and #570 (email). |
+| Telegram bot | **yes** (`@NexusAI_Notify2026_bot`, private chat) | **Live test, same TEST `8AB7EA`:** Bot API created `message_id 4`. **Arrived: confirmed by the owner** ("Yes, both arrived"), recorded in the audit log as `notify.test_arrival` #569 (Telegram) and #570 (email). |
 
 Email and Telegram stay "not live-tested" until you configure them and a real test alert arrives
 (section 4). On 2026-12-07 (15:30 and again 17:00 IST) `nexus notify check` reported neither configured (no SMTP or Telegram
