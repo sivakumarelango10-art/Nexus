@@ -33,8 +33,11 @@ packages = ["backend/nexus"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["backend", "."]
-markers = ["live: calls the real GitHub API (read-only); run with -m live"]
-addopts = "-m 'not live' -q"
+markers = [
+    "live: calls the real GitHub API (read-only); run with -m live",
+    "docker: runs containers in the local Docker sandbox; run with -m docker",
+]
+addopts = "-m 'not live and not docker' -q"
 
 [tool.ruff]
 line-length = 100

@@ -60,7 +60,7 @@ def render(template: str, idea: IdeaText) -> dict[str, str]:
             "package.json": (
                 '{\n  "name": "' + idea.name + '",\n  "version": "0.1.0",\n  "private": true,\n'
                 '  "type": "module",\n  "scripts": {\n    "build": "tsc -p tsconfig.json",\n'
-                '    "test": "node --test test/"\n  },\n'
+                '    "test": "npm run build && node --test"\n  },\n'
                 '  "devDependencies": {\n    "typescript": "^5.6.0"\n  }\n}\n'),
             "tsconfig.json": (
                 '{\n  "compilerOptions": {\n    "target": "ES2022",\n    "module": "NodeNext",\n'
@@ -71,8 +71,9 @@ def render(template: str, idea: IdeaText) -> dict[str, str]:
                 "export function greet(name: string): string {\n"
                 "  return `Hello, ${name}!`;\n}\n"),
             "test/index.test.mjs": (
-                "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\n\n"
-                "test('sanity', () => {\n  assert.equal(1 + 1, 2);\n});\n"),
+                "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\n"
+                "import { greet } from '../dist/index.js';\n\n"
+                "test('greet', () => {\n  assert.equal(greet('NEXUS'), 'Hello, NEXUS!');\n});\n"),
         }
         run, test = "npm install && npm run build", "npm test"
     elif template == "fastapi-service":
