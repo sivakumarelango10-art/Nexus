@@ -14,7 +14,10 @@ results is checked the same way; its own result is given in the session report.
 | `63c7a2d` | closure pass: fleet rescan results, restart drill, notification check | 47789207885 | ✅ | ✅ |
 | `9915363` | afternoon fixes: log isolation, approval content pin, scanner prerequisite, notification classification and receipts, wrapper trace | 47797485024 | ✅ | ✅ |
 | `cc82148` | fleet freshness (D-09), evidence for `9915363` and scan #132 | 47799071718 | ✅ | ✅ |
-| next | approval #3 executed: criterion 15 evidence | checked after the push, reported in the session | | |
+| `b80d9ab` | approval #3 executed: criterion 15 evidence (46/49) | 47804047776 | ✅ | ✅ |
+| `a199871` | evening reliability pass: task wrapper, health-check readiness, claimed notification delivery (D-10 to D-13) | 47812975721 | ❌ pyright on Linux: Windows-only names in the new wrapper tests | ✅ |
+| `7cb86d2` | platform guards for those tests (`pyright --pythonplatform Linux`: 0 errors) | 47813387424 (11:47 UTC) | ✅ (441 passed, 11 skipped on Linux: the Windows-only wrapper tests) | ✅ |
+| next | evidence for `7cb86d2`: CI, NEXUS scan #133 | checked after the push, reported in the session | | |
 
 ## Local gates on the working tree before the afternoon commit (2026-12-07)
 
@@ -39,6 +42,6 @@ job on every push).
 |---|---|
 | Tag | `0.1.0` (annotated) |
 | Target | the final commit on `main` once its CI is green |
-| Message | "NEXUS AI 0.1.0: first release. Operational verification blocked on 4 owner/time items; see docs/FINAL_COMPLETION_REPORT.md" |
+| Message | "NEXUS AI 0.1.0: first release. Operational verification 46/49: criteria 23, 24 and 30 wait for the 02:00 run, a restart and the owner's credentials; see docs/FINAL_COMPLETION_REPORT.md" |
 | Preconditions | clean working tree; CI green on that exact SHA; ACCEPTANCE_MATRIX and FINAL_COMPLETION_REPORT current; gitleaks clean |
 | Needs | the owner's explicit go-ahead. Tags on the public repository are not created without it. |

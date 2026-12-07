@@ -213,3 +213,20 @@ operation. It is not VERIFIED COMPLETE:
 - 23 needs the 2026-12-08 02:00 run to happen.
 
 No critical defect is known or hidden, so it is not RELEASE BLOCKED.
+
+**Evening pass (2026-12-07, 16:20–17:30 IST; commits `a199871` and `7cb86d2`, CI green on
+`7cb86d2`).** No criterion changed status, and none was marked complete on a simulation.
+- 24: the 0xC000013A result was investigated without a restart. It was not a Task Scheduler stop
+  (0x41306, measured) and not the task's setup (the same task on demand gives 0x0). The cause is
+  not in the available logs. The wrapper now records the event, shields the command from it, is
+  time-bounded and lets only one run of a command through at once. Three reliability defects
+  were fixed along the way (D-10 lost log lines, D-11 "could not check" reported as healthy,
+  D-12 notification re-sends after an interrupted pass). The test plan for the owner's next
+  restart is in REAL_REBOOT_VERIFICATION.
+- 23: readiness re-checked at 17:00 IST (on mains, task settings unchanged, doctor OK).
+- 30: still no email or Telegram credentials configured (`nexus notify check`, 17:00 IST).
+- Fleet: 43 repositories, fresh 39, partial 2 (both justified, no safe improvement), empty 2.
+  NEXUS scan #133 of `7cb86d2`: 100 %, high confidence, 8/8 checks. Its 8 high/critical results
+  are test fixtures, left for the owner (FLEET_FINDINGS has the commands and the D-14 caveat).
+- Gates: pytest 452 passed (docker 4, live 1), Playwright 48, dashboard lint, types and unit
+  tests clean, and all security scans clean (SECURITY_AUDIT re-run).

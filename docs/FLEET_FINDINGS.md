@@ -349,6 +349,15 @@ uv run nexus findings Nexus --triage 3116 --as false_positive --reason "test fix
 
 Each command records the reason in the audit log. Nothing is deleted, and `--as open` undoes it.
 
+### NEXUS self-scan #133 (commit `7cb86d2`, after the evening pass)
+
+11:47–11:54 UTC: **succeeded, 100 % coverage, high confidence, 8 of 8 checks** (ruff, bandit,
+pytest, npm audit, tsc, ESLint, node tests, secret scan), no skipped or timed-out step. The
+scanned head equals `main`, and the fleet lists NEXUS `fresh`. The 8 high/critical results are
+the same test fixtures, as new rows #3146–#3153 with the same fingerprints as #3109–#3116, so
+the commands above apply to them too (a triage decision is stored per fingerprint). The new
+test files added no findings. Fleet after the scan: fresh 39, partial 2, empty 2.
+
 ### Theervu AI #1607: recommendation re-checked
 
 Re-checked on NEXUS's local scan copy (commit `2d2b833`, read-only; the repository itself was
