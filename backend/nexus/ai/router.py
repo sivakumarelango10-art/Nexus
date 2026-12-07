@@ -54,18 +54,60 @@ class Candidate:
 
 
 class QuotaManager:
-    """Cooldowns per quota group (in-memory) + persistent usage records."""
+    """Cooldowns per quota group (in-memory), a circuit breaker for outages, and persistent
+    usage records.
 
-    def __init__(self, db: Database | None, clock: Callable[[], float] = time.monotonic) -> None:
+    * 429: cool down for the provider's Retry-After, or back off 60 s, 120 s, … 15 min when it
+      sends none. Never counted as an outage and never a reason to try another key.
+    * outage (timeout, network error, 5xx): after `threshold` consecutive failures the group's
+      circuit opens for `breaker_s` (doubling on each reopening, at most 15 min). After the
+      cooldown one trial request goes through (half-open); a failure reopens it at once, a
+      success closes it.
+    """
+
+    def __init__(self, db: Database | None, clock: Callable[[], float] = time.monotonic, *,
+                 threshold: int = 3, breaker_s: float = 120.0, max_s: float = 900.0) -> None:
         self.db = db
         self.clock = clock
+        self.threshold, self.breaker_s, self.max_s = max(1, threshold), breaker_s, max_s
         self._cooldown_until: dict[str, float] = {}
+        self._failures: dict[str, int] = {}
+        self._opens: dict[str, int] = {}
+        self._rate_hits: dict[str, int] = {}
 
     def available(self, group: str) -> bool:
         return self.clock() >= self._cooldown_until.get(group, 0.0)
 
     def cooldown(self, group: str, seconds: float) -> None:
         self._cooldown_until[group] = self.clock() + max(seconds, 1.0)
+
+    def failure(self, group: str) -> bool:
+        """Record an outage-type failure; True when this opened (or reopened) the circuit."""
+        count = self._failures.get(group, 0) + 1
+        self._failures[group] = count
+        if count < self.threshold:
+            return False
+        opens = self._opens.get(group, 0) + 1
+        self._opens[group] = opens
+        self.cooldown(group, min(self.max_s, self.breaker_s * 2 ** (opens - 1)))
+        self._failures[group] = self.threshold - 1  # half-open after the cooldown
+        return True
+
+    def success(self, group: str) -> None:
+        for book in (self._failures, self._opens, self._rate_hits):
+            book.pop(group, None)
+
+    def rate_limit_delay(self, key: str, retry_after_s: float | None) -> float:
+        hits = self._rate_hits.get(key, 0) + 1
+        self._rate_hits[key] = hits
+        if retry_after_s:
+            return retry_after_s
+        return min(self.max_s, 60.0 * 2 ** (hits - 1))
+
+    def breaker(self, group: str) -> str:
+        if self._opens.get(group):
+            return "open" if not self.available(group) else "half-open"
+        return "closed"
 
     def cooldowns(self) -> dict[str, float]:
         now = self.clock()
@@ -91,8 +133,10 @@ class AIRouter:
                  transport: httpx.AsyncBaseTransport | None = None,
                  slots: list[KeySlot] | None = None, use_keyring: bool = True) -> None:
         self.settings = settings
-        self.quota = QuotaManager(db)
         env = settings.env
+        self.quota = QuotaManager(
+            db, threshold=_int(env.get("NEXUS_AI_BREAKER_THRESHOLD"), 3),
+            breaker_s=float(_int(env.get("NEXUS_AI_BREAKER_COOLDOWN_S"), 120)))
         scope = (env.get("NEXUS_AI_QUOTA_SCOPE") or "provider").strip().lower()
         self.quota_scope = scope if scope in ("provider", "group") else "provider"
         self.preferred = {
@@ -102,6 +146,7 @@ class AIRouter:
             ("groq", "fast"): env.get("GROQ_MODEL_FAST") or "llama-3.1-8b-instant",
             ("ollama", "local"): env.get("OLLAMA_MODEL") or "qwen3:4b",
         }
+        self._discovery_errors: dict[str, str] = {}
         slots = slots if slots is not None else load_slots(env, use_keyring=use_keyring)
         self.providers: dict[str, list[Provider]] = {"gemini": [], "groq": [], "ollama": []}
         # One provider instance per *quota group*: first key of a group represents the group.
@@ -115,19 +160,22 @@ class AIRouter:
             elif slot.provider == "groq":
                 self.providers["groq"].append(GroqProvider(slot, transport))
         self.providers["ollama"].append(OllamaProvider(
-            env.get("OLLAMA_BASE_URL") or "http://127.0.0.1:11434", transport))
+            env.get("OLLAMA_BASE_URL") or "http://127.0.0.1:11434", transport,
+            max_parallel=_int(env.get("NEXUS_OLLAMA_MAX_PARALLEL"), 1),
+            num_ctx=_int(env.get("NEXUS_OLLAMA_NUM_CTX"), 8192)))
 
     # ---------------------------------------------------------------- quota
     def usable(self, provider: Provider) -> bool:
         return (self.quota.available(provider.quota_group)
                 and self.quota.available(f"provider:{provider.name}"))
 
-    def rate_limited(self, provider: Provider, seconds: float) -> None:
+    def rate_limited(self, provider: Provider, retry_after_s: float | None) -> float:
         """A 429 is the provider saying "slow down": honour it for every key we hold there."""
-        if self.quota_scope == "provider":
-            self.quota.cooldown(f"provider:{provider.name}", seconds)
-        else:
-            self.quota.cooldown(provider.quota_group, seconds)
+        key = (f"provider:{provider.name}" if self.quota_scope == "provider"
+               else provider.quota_group)
+        seconds = self.quota.rate_limit_delay(key, retry_after_s)
+        self.quota.cooldown(key, seconds)
+        return seconds
 
     # ---------------------------------------------------------------- planning
     def cloud_allowed(self, request: AIRequest, repo: str | None) -> bool:
@@ -155,6 +203,9 @@ class AIRouter:
             available = await provider.models()
         except ProviderError as exc:
             log.warning("model discovery failed for %s: %s", provider.name, exc)
+            self._discovery_errors[provider.quota_group] = f"model discovery failed: {exc}"
+            if exc.retryable and exc.status != 429:
+                self._outage(provider)
             return None
         return pick_model(available, preferred, MODEL_HINTS[(provider.name, tier)])
 
@@ -169,7 +220,14 @@ class AIRouter:
             if not self.usable(provider):
                 continue
             model = await self.resolve_model(provider, cand.tier)
-            if model is None or (provider.quota_group, model) in tried:
+            if model is None:
+                if (provider.quota_group, "?") not in tried:
+                    tried.add((provider.quota_group, "?"))
+                    failure.attempts.append(RouteAttempt(
+                        provider.name, "?", provider.quota_group, False,
+                        self._discovery_errors.get(provider.quota_group, "no suitable model")))
+                continue
+            if (provider.quota_group, model) in tried:
                 continue
             tried.add((provider.quota_group, model))
             try:
@@ -180,9 +238,11 @@ class AIRouter:
                 self.quota.record(provider.name, model, provider.quota_group, request.task,
                                   False, error=exc)
                 if exc.status == 429:
-                    self.rate_limited(provider, exc.retry_after_s or 60)
+                    self.rate_limited(provider, exc.retry_after_s)
                 elif exc.status in (401, 403):
                     self.quota.cooldown(provider.quota_group, 3600)
+                elif exc.retryable:  # timeout, network error, 5xx: the provider is unwell
+                    self._outage(provider)
                 continue
             if not response.text.strip():
                 failure.attempts.append(RouteAttempt(provider.name, model, provider.quota_group,
@@ -190,8 +250,15 @@ class AIRouter:
                 continue
             self.quota.record(provider.name, model, provider.quota_group, request.task, True,
                               response=response)
+            self.quota.success(provider.quota_group)
+            self.quota.success(f"provider:{provider.name}")
             return response
         raise failure
+
+    def _outage(self, provider: Provider) -> None:
+        if self.quota.failure(provider.quota_group):
+            log.warning("circuit opened for %s (%s): repeated timeouts/5xx/network errors",
+                        provider.name, provider.quota_group)
 
     async def status(self) -> list[dict[str, object]]:
         rows: list[dict[str, object]] = []
@@ -211,9 +278,17 @@ class AIRouter:
                                        if k in (p.quota_group, f"provider:{name}")),
                                       default=None),
                     "quota_scope": self.quota_scope,
+                    "breaker": self.quota.breaker(p.quota_group),
                     "resolved": {tier: pick_model(models, self.preferred[(name, tier)],
                                                   MODEL_HINTS[(name, tier)])
                                  for (pn, tier) in MODEL_HINTS if pn == name},
                     "error": err,
                 })
         return rows
+
+
+def _int(value: str | None, default: int) -> int:
+    try:
+        return int(value) if value not in (None, "") else default
+    except ValueError:
+        return default

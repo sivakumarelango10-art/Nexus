@@ -18,7 +18,22 @@ stored as failed scans inside succeeded jobs, and the cycle reported "39 succeed
   `scripts/windows/update_task_action.ps1` changes only the tasks' command, never their
   triggers or power conditions.
 
+- AI routing: a circuit breaker per quota group for outages (timeouts, network errors, 5xx):
+  open after `NEXUS_AI_BREAKER_THRESHOLD` (3) consecutive failures for
+  `NEXUS_AI_BREAKER_COOLDOWN_S` (120 s, doubling on each reopening, at most 15 min), then one
+  trial request. A 429 without `Retry-After` backs off 60 s, 120 s, … 15 min (it used to be a
+  flat 60 s). `nexus ai status` and `/api/ai/status` show each provider's breaker.
+- Local model limits for a 4 GB GPU: `NEXUS_OLLAMA_MAX_PARALLEL` (1) requests at a time per
+  Ollama server, queued in NEXUS so the HTTP timeout measures generation only;
+  `NEXUS_OLLAMA_NUM_CTX` (8192, clamped to 2048–32768).
+
 ### Fixed
+- `qwen3` printed its `<think>` reasoning into answers even with `think: false`; the Ollama
+  adapter now returns only the answer (a reply cut off inside the reasoning is empty, so the
+  router falls back).
+- `nexus ai ask` crashed with a traceback when no provider could serve a request, and the error
+  said "tried: none" when model discovery had failed; it now names each provider's reason and
+  exits 1.
 - A scan that cannot run because Docker is down is postponed (`JobQueue.defer`: no attempt
   spent, no scan record written) instead of being stored as a failed scan.
 - The cycle summary and its notification count scan outcomes (`scans_failed`, …) and postponed

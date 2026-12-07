@@ -51,7 +51,8 @@ class Provider:
         latency = int((time.monotonic() - start) * 1000)
         if resp.status_code == 429:
             retry = resp.headers.get("retry-after") or ""
-            delay = float(retry) if retry.replace(".", "", 1).isdigit() else 60.0
+            # no header: None, so the router backs off exponentially instead of guessing
+            delay = float(retry) if retry.replace(".", "", 1).isdigit() else None
             raise ProviderError(self.name, "rate limited", 429, delay)
         if resp.status_code in (401, 403):
             raise ProviderError(self.name, "authentication/permission error", resp.status_code,

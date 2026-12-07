@@ -138,9 +138,18 @@ async def _ai(settings: Settings, db: Database, args: argparse.Namespace) -> int
         if not args.prompt:
             print("prompt required", file=sys.stderr)
             return 2
-        resp = await router.generate(AIRequest(
-            "cli_ask", args.prompt, complexity=args.complexity,
-            privacy="public" if args.public else "private"))
+        from nexus.ai.models import RoutingFailure
+
+        try:
+            resp = await router.generate(AIRequest(
+                "cli_ask", args.prompt, complexity=args.complexity,
+                privacy="public" if args.public else "private"))
+        except RoutingFailure as exc:
+            print(str(exc), file=sys.stderr)
+            if not args.public:
+                print("private requests use local Ollama only; check `ollama list`, or pass "
+                      "--public for a prompt that may go to a cloud provider", file=sys.stderr)
+            return 1
         print(f"[{resp.provider}/{resp.model} {resp.latency_ms} ms]")
         print(resp.text)
         return 0
