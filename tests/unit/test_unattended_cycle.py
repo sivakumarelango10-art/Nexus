@@ -9,6 +9,7 @@ without spending an attempt or writing a scan record, and the cycle summary says
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,7 @@ from tests.unit.test_repair import settings_for
 
 OWNER = "sivakumarelango10-art"
 REAL_PREFLIGHT = cycle_mod._docker_preflight  # noqa: SLF001 - conftest stubs it per test
+REAL_HOUSEKEEPING = cycle_mod._cache_housekeeping  # noqa: SLF001 - likewise
 
 
 class FakeBox:
@@ -241,6 +243,37 @@ def test_failed_scans_inside_succeeded_jobs_are_not_reported_as_success(
         done = s.scalars(select(Notification).where(
             Notification.category == "cycle_completed")).one()
         assert "Scans: 2 failed, 3 succeeded." in done.message
+
+
+def test_cache_size_cap_is_enforced_after_the_worker_when_docker_is_up(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    settings, db = _db(tmp_path)
+    calls: list[str] = []
+    monkeypatch.setattr(cycle_mod, "_cache_housekeeping",
+                        lambda _s, _db: calls.append("prune") or {"wiped": ["npm"]})
+    _run(settings, db, monkeypatch, {"succeeded": 1, "failed": 0})
+    assert calls == ["prune"]
+    with db.session() as s:
+        (run,) = s.scalars(select(CycleRun))
+        assert run.summary["dep_cache"] == {"wiped": ["npm"]}
+
+    calls.clear()  # Docker down: nothing to prune, and nothing is attempted
+    _run(settings, db, monkeypatch, {"succeeded": 0, "failed": 0, "deferred": 2},
+         docker={"available": False, "started": False, "waited_s": 0.0, "detail": "down"})
+    assert calls == []
+
+
+def test_cache_housekeeping_never_raises_and_respects_the_switch(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    settings, db = _db(tmp_path)
+
+    def boom(_self: object) -> dict[str, Any]:
+        raise RuntimeError("docker volume inspect hung")
+
+    monkeypatch.setattr("nexus.execution.depcache.DependencyCache.enforce_limit", boom)
+    assert REAL_HOUSEKEEPING(settings, db) == {
+        "error": "RuntimeError: docker volume inspect hung"}
+    assert "skipped" in REAL_HOUSEKEEPING(dataclasses.replace(settings, dep_cache=False), db)
 
 
 # ---------------------------------------------------------------- creator names

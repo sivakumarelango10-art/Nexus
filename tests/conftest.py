@@ -46,6 +46,8 @@ def _no_real_alerts(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, str]]:
     monkeypatch.setattr("nexus.orchestrator.cycle._docker_preflight",
                         lambda _s, _db: {"available": True, "started": False,
                                          "detail": "stubbed in tests"})
+    monkeypatch.setattr("nexus.orchestrator.cycle._cache_housekeeping",
+                        lambda _s, _db: {"stubbed": True})
     monkeypatch.setattr("nexus.notify.channels.run", fake_toast)
     monkeypatch.setattr("smtplib.SMTP", refuse_smtp)
     monkeypatch.setattr("smtplib.SMTP_SSL", refuse_smtp)

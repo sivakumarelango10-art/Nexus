@@ -457,7 +457,7 @@ async def run_cycle(settings: Settings, db: Database, *, trigger: str = "manual"
             notify(db, settings, Event(
                 Category.DB_INTEGRITY, Severity.CRITICAL, "Database integrity check failed",
                 f"{problem}. The cycle was stopped before doing any work. Restore from "
-                "data/backups (docs/OPERATIONS.md, section 3b).", source="scheduler",
+                "data/backups (docs/BACKUP_AND_RECOVERY.md).", source="scheduler",
                 dedupe_key="db-integrity"))
             raise RuntimeError(problem)
         try:
@@ -479,6 +479,8 @@ async def run_cycle(settings: Settings, db: Database, *, trigger: str = "manual"
         summary["docker"] = await asyncio.to_thread(_docker_preflight, settings, db)
         stats = await worker_mod.run_worker(settings, db, max_jobs=max_jobs)
         summary["jobs"] = stats
+        if summary["docker"].get("available"):
+            summary["dep_cache"] = await asyncio.to_thread(_cache_housekeeping, settings, db)
         status = "succeeded"
         code = 1 if stats.get("failed") else (2 if stats.get("deferred") else 0)
     except (asyncio.CancelledError, KeyboardInterrupt, SystemExit) as exc:
@@ -497,6 +499,19 @@ async def run_cycle(settings: Settings, db: Database, *, trigger: str = "manual"
         release_lock(db, run_id)
         _report(db, settings, run_id, status, summary, error)
     return code
+
+
+def _cache_housekeeping(settings: Settings, db: Database) -> dict[str, Any]:
+    """Keep the shared dependency cache under NEXUS_DEP_CACHE_MAX_MB after the worker is done.
+    Housekeeping never fails a cycle: an error is recorded in the summary instead."""
+    if not settings.dep_cache:
+        return {"skipped": "NEXUS_DEP_CACHE is off"}
+    from nexus.execution.depcache import DependencyCache
+
+    try:
+        return DependencyCache(settings, db).enforce_limit()
+    except Exception as exc:  # noqa: BLE001 - recorded, never blocks the cycle
+        return {"error": f"{exc.__class__.__name__}: {exc}"[:300]}
 
 
 def _docker_preflight(settings: Settings, db: Database) -> dict[str, Any]:
