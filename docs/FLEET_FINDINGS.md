@@ -424,3 +424,8 @@ calls the existing `resetWorkerForTesting()` when it finishes, so `npm test` exi
 GitGuardian) passed; `main` unprotected. Squash-merged as `c18cc00`; production deployment
 succeeded, https://kalvilearn.vercel.app answers 200. KalviLearn's coverage changes only after
 NEXUS rescans it (the next cycle that sees the new head).
+
+**Verified 2026-12-07 22:05 IST:** NEXUS scan #136 of KalviLearn `c18cc00`: **succeeded,
+coverage 100 %** (was #111: partial, 67 %). `node-test` passed in 25.0 s (was: timed out at
+900 s). Health 50 → 56; the remaining findings are its own and unchanged. Fleet now: **40
+fresh, 1 partial (Typing-Agent, explained above), 2 empty.**
