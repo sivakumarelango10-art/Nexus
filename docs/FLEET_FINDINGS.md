@@ -401,3 +401,26 @@ What would give real coverage is a change in Typing-Agent itself, which is the o
 and is not needed for any defect. Two options: platform markers (`pynput; sys_platform ==
 "win32"`) together with tests that don't import the desktop modules, or a Windows CI job.
 The scratch measurement volume was removed.
+
+### Theervu AI #1607: fixed through a pull request (owner-authorized)
+
+[theervu-ai#1](https://github.com/sivakumarelango10-art/theervu-ai/pull/1) removes
+`@prisma/client`, `prisma` and the empty schema. The lockfile was regenerated as a strict
+subset: 350 packages removed, none added, no integrity change. Verified in the sandbox on `main`
+and on the branch: install, `tsc`, vitest 181/181 and `next build` (with network, for Google
+Fonts) all pass. GitHub checks: Vercel preview, GitGuardian, Vercel Preview Comments all pass;
+`main` is unprotected. Squash-merged as `7173934`; production deployment succeeded and
+https://theervu-ai.vercel.app answers 200. NEXUS scan #135 of `7173934`: succeeded, coverage
+100 %, health 100, **#1607 `fixed`**.
+
+### KalviLearn (#111, 67 %): the "hang" was a test runner that never exited
+
+Reproduced in the sandbox (no network, 420 s limit): **all 29 pipeline tests passed**, then the
+process stayed alive until killed (`rc=124`). The process list showed the warm Pyodide worker
+that `sandboxHost` forks: its IPC channel keeps Node's event loop running. Fix in
+[KalviLearn#57](https://github.com/sivakumarelango10-art/KalviLearn/pull/57): the test script
+calls the existing `resetWorkerForTesting()` when it finishes, so `npm test` exits (`rc=0`,
+24 s). The server's worker lifecycle is unchanged. `tsc` clean; GitHub checks (Vercel preview,
+GitGuardian) passed; `main` unprotected. Squash-merged as `c18cc00`; production deployment
+succeeded, https://kalvilearn.vercel.app answers 200. KalviLearn's coverage changes only after
+NEXUS rescans it (the next cycle that sees the new head).
