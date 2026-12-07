@@ -37,3 +37,20 @@ def test_wrapper_leaves_a_trace_when_windows_stops_the_run() -> None:
     assert "[IO.FileShare]::ReadWrite" in source and "FileShare.ReadWrite" in source
     assert ">> `\"$out`\"" in source and ">> `\"$log`\"" not in source
     assert "CreateNoWindow = $true" in source
+
+
+def test_restart_evidence_collector_is_read_only_and_one_shot() -> None:
+    path = WRAPPER.parent / "collect_restart_evidence.ps1"
+    text = path.read_bytes().decode("ascii")  # PowerShell 5.1 reads BOM-less files as ANSI
+    # never changes tasks, never restarts or stops anything, never syncs the environment
+    for forbidden in ("Register-ScheduledTask", "Set-ScheduledTask", "Unregister-ScheduledTask",
+                      "Restart-Computer", "Stop-Computer", "shutdown", "Stop-Process",
+                      "uv sync", "run nexus cycle"):
+        assert forbidden.lower() not in text.lower(), forbidden
+    assert "run --no-sync nexus" in text
+    # does nothing unless armed and the boot time changed; disarms itself after collecting
+    assert "if (-not (Test-Path -LiteralPath $armFile)) { exit 0 }" in text
+    assert "AddSeconds(-5)) { exit 0 }  # no restart yet" in text
+    assert 'Move-Item -LiteralPath $armFile -Destination "$armFile.done"' in text
+    assert "Remove-Item -LiteralPath $shortcutPath" in text
+    assert "InvariantCulture" in text  # boot times compare the same in every locale

@@ -169,6 +169,44 @@ The wrapper script is what changed.
 
 Criterion 24 stays **pending** until that restart passes.
 
+### One-shot evidence collector (installed and tested 2026-12-07 18:45 IST)
+
+`scripts/windows/collect_restart_evidence.ps1` does step 3 by itself at the first sign-in after
+the restart, so the evidence is collected the same way every time and nothing depends on
+someone remembering a command list.
+
+| Mode | What it does |
+|---|---|
+| `-Arm` | records the current boot time in `data\evidence\restart-armed.json` and puts a per-user Startup shortcut, *NEXUS restart evidence (one-shot)*, in place. The scheduled tasks are not touched. |
+| (shortcut, no flag) | exits at once unless it is armed **and** the boot time is newer than the armed one. Otherwise it waits (at most 10 min) for the sign-in health check's `end` line, waits 30 s more for the API and dashboard, and writes `data\evidence\restart-<time>\evidence.json`. Then it disarms itself: the arm file becomes `.done`, the shortcut is deleted. |
+| `-Test` | collects now into `restart-test-<time>`, leaving any arming in place |
+| `-Disarm` | removes the shortcut and the arm file |
+
+The evidence file holds:
+- the boot time before and after the restart;
+- every wrapper line since boot: health-check starts and ends, exit codes, any `signal`,
+  `skipped` or `previous_run_unfinished` line;
+- the last `"status"` line of `scheduler-health-check.log`;
+- for both tasks: last run and result, next run, AC-only, stop on battery, wake, instance
+  policy, time limit, triggers and action;
+- `nexus doctor`, `nexus audit-verify` and `nexus jobs` output with their exit codes;
+- HTTP status of `/api/health` and the dashboard;
+- whether Docker is running.
+
+It is read-only. It never changes a task, never restarts or stops anything and never syncs the
+environment (`test_restart_evidence_collector_is_read_only_and_one_shot`).
+
+Tested without a restart:
+1. `-Test` run (13 s): API 200, dashboard 200, Docker running, doctor exit 0 (WARN for the
+   old task result), audit chain OK, the 2 health-check runs of this boot both exit 0. Both
+   tasks' settings were read back unchanged: daily cycle AC-only, stop on battery, wake,
+   IgnoreNew, PT6H.
+2. `-Arm`, then a run on the same boot: exits in 1 s, collects nothing, stays armed.
+3. `-Disarm`: shortcut and arm file removed.
+4. The post-restart branch, with the arm file's boot time set to the day before: collected,
+   then disarmed itself (shortcut gone, `.done` written). That output was renamed
+   `restart-simulated-branch-test-*` so it can never be read as real restart evidence.
+
 ### Earlier note (superseded by the test plan above)
 
 The next restart (any restart, whenever the owner chooses) should be checked with
