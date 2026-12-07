@@ -82,7 +82,7 @@ earlier stage-by-stage record is in [IMPLEMENTATION_TRACKER](IMPLEMENTATION_TRAC
 | 44 | ESLint, tsc, vitest, production build | ✅ | clean; 18 passed |
 | 45 | Playwright UI gates | ✅ | 48 passed, including the frame-time gate |
 | 46 | Database: additive schema check, audit chain, restore drill | ✅ | `audit-verify` OK; restore drill OK |
-| 47 | CI on the release commit | see the report | [FINAL_COMPLETION_REPORT](FINAL_COMPLETION_REPORT.md) |
+| 47 | CI on the release commit | ✅ | `c35e3a5`: backend and dashboard jobs green |
 
 No test was skipped, weakened or deselected to reach these results. The `live` and `docker`
 markers are not run by a plain `pytest` because they need the owner's GitHub login and Docker;

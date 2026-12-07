@@ -40,7 +40,7 @@ the reason, never skipped silently. While a scan worker holds `.venv\Scripts\nex
 | vitest | **18 passed** |
 | Playwright (`npm run e2e`) | **48 passed**: 46 chromium (gates 1–4, 6, 8–10, Workflow O and the control round-trips), 1 no-webgl (gate 5), 1 perf (gate 7: p95 frame time 16.80 ms at tier medium on this PC) |
 | Production build | `next build` into `.next-e2e` as part of `npm run e2e`: passed |
-| CI | green on every pushed commit up to `eae7559`; the release commit's run is recorded in [FINAL_COMPLETION_REPORT](FINAL_COMPLETION_REPORT.md) |
+| CI | green on every pushed commit, including the release commit `c35e3a5` |
 
 ## 3. Acceptance workflows A–Q
 

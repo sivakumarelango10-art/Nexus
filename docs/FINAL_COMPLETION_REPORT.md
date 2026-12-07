@@ -5,9 +5,9 @@
 | | |
 |---|---|
 | **Final status** | **IMPLEMENTATION COMPLETE, OPERATIONAL VERIFICATION BLOCKED** (section G) |
-| **Completion** | Implementation **100 %** of the mandatory criteria (49 / 49). Operational verification **88 %** (43 / 49 verified; 4 blocked on the owner, 1 still running, 1 pending the push). Every criterion has equal weight; section B lists all of them. |
+| **Completion** | Implementation **100 %** of the mandatory criteria (49 / 49). Operational verification **90 %** (44 / 49 verified; 4 blocked on the owner, 1 still running). Every criterion has equal weight; section B lists all of them. |
 | **Release version** | `0.1.0` (untagged: a tag on the public repository needs the owner's approval) |
-| **Code commit verified** | `94ee110` on `main`; this report is in the documentation commit that follows it |
+| **Release commit** | `c35e3a5` on `main` (code at `94ee110` plus documentation); CI green. Later commits only record results. |
 | **Release date** | 2026-12-07 |
 
 NEXUS discovers, scans, diagnoses, repairs, publishes and merges on the owner's real GitHub
@@ -75,9 +75,9 @@ on demand). **blocked** = needs the owner. Details and links: [ACCEPTANCE_MATRIX
 | 38 | Writes only where allowed; real merges need approval | yes | `test_autonomy.py`, writer tests | write scope empty | — | ✅ |
 | 39 | Loopback API, CSRF / DNS-rebinding guards | yes | API tests, e2e cross-origin | — | tested only | ✅ |
 | 40–46 | Lint, types, unit, docker, live, dashboard, e2e, database checks | — | section C | — | — | ✅ |
-| 47 | CI green on the release commit | — | GitHub Actions | `eae7559` green; release commit pending the push | **needs the push** | ⏳ |
+| 47 | CI green on the release commit | — | GitHub Actions | `c35e3a5`: backend and dashboard jobs green | — | ✅ |
 
-43 verified + 4 blocked (15, 23, 24, 30) + 2 pending (20, 47) = 49.
+44 verified + 4 blocked (15, 23, 24, 30) + 1 running (20) = 49.
 
 ## C. Test results (2026-12-07, on `94ee110` plus documentation)
 
@@ -92,7 +92,7 @@ on demand). **blocked** = needs the owner. Details and links: [ACCEPTANCE_MATRIX
 | Lint | ruff **clean**; ESLint **0 warnings** |
 | Build | `next build` (production, into `.next-e2e`) **passed** |
 | Security | pip-audit 0, npm audit 0, bandit 0 high, zizmor 0, gitleaks 0 real ([SECURITY_AUDIT](SECURITY_AUDIT.md)) |
-| CI | green on every pushed commit up to `eae7559`. This release's commits are not pushed yet: pushing to the public repository waits for the owner. |
+| CI | **green on the release commit `c35e3a5`** (GitHub Actions `ci`, jobs backend and dashboard), pushed with the owner's approval on 2026-12-07 |
 
 No test was removed, skipped or weakened. The `live` and `docker` markers only keep tests that
 need the owner's GitHub login or Docker out of the default run.
@@ -141,7 +141,7 @@ need the owner's GitHub login or Docker out of the default run.
 | Blocked by | Item |
 |---|---|
 | Missing credentials | Email (SMTP) and Telegram: one real test send each ([NOTIFICATIONS §3](NOTIFICATIONS.md)) |
-| User decision | Approval #3: create the proposed repository, or reject it. The quota groups (keep `provider` scope until decided). Pushing this release and tagging `0.1.0` on the public repository. |
+| User decision | Approval #3: create the proposed repository, or reject it. The quota groups (keep `provider` scope until decided). Tagging `0.1.0` on the public repository. |
 | Hardware / platform | An on-time 02:00 run needs the PC on mains power at 02:00. The task is mains-only by the owner's choice, and NEXUS doesn't change it. |
 | Not yet performed | A real reboot / sign-out test |
 | Time | The fleet rescan (13 queued scans on a slow network) |
@@ -153,4 +153,4 @@ need the owner's GitHub login or Docker out of the default run.
 **IMPLEMENTATION COMPLETE, OPERATIONAL VERIFICATION BLOCKED.**
 
 Every mandatory requirement is implemented and tested. It is not VERIFIED COMPLETE, because
-criteria 15, 23, 24 and 30 need the owner, and criteria 20 and 47 are still pending.
+criteria 15, 23, 24 and 30 need the owner, and criterion 20 (the fleet rescan) is still running.
