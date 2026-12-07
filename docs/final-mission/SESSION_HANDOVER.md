@@ -9,7 +9,7 @@ background observation is claimed after that point.
 
 | Item | State |
 |---|---|
-| Operational acceptance | 48 / 49. Criterion 23 **passed** (2026-12-08 02:00 cycle, checked ~02:40 IST). Open: **24** (restart recovery) |
+| Operational acceptance | 48 / 49. Criterion 23 **passed** (2026-12-08 02:00 cycle, checked ~02:10 IST). Open: **24** (restart recovery) |
 | UI acceptance | 22 / 23 pass, 1 partial (UI-04), scored separately (`ACCEPTANCE_MATRIX.md`) |
 | Code | 3D command centre `044af43`; Integrations, tier fix, leak gate, docs `971db53`; pushed, CI green |
 | Tests | pytest 474 passed; vitest 26; Playwright 52 gates + perf + soak (`FUNCTIONAL_TEST_REPORT.md`) |
@@ -47,7 +47,7 @@ reason. If the slot was skipped (battery, signed out), record that: criterion 23
 
 ## Next step 2: criterion 24, the controlled restart (only after 23 passes)
 
-**Started 2026-12-08 about 03:00 IST** by the Claude Code session, after criterion 23 passed:
+**Started 2026-12-08 about 02:15 IST** by the Claude Code session, after criterion 23 passed:
 checks done (queue idle, backup from the 02:00 cycle, audit chain OK 592, docs pushed with CI
 green on `2701022`), production dashboard rebuilt, collector armed, warning sent to desktop,
 Telegram and email, 5-minute countdown in a window titled "NEXUS restart countdown". Its log is

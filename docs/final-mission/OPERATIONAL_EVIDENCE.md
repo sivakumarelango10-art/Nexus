@@ -19,7 +19,7 @@ and wake unchanged, API and dashboard answering.
 
 ## Criterion 23: scheduled cycle, slot 2026-12-08 02:00 IST
 
-**✅ Passed**, checked from the records at about 02:40 IST with `scripts/cycle_evidence.py`
+**✅ Passed**, checked from the records at about 02:10 IST with `scripts/cycle_evidence.py`
 (read-only), `nexus audit-verify` and `nexus doctor`. Full table:
 `docs/operations/CYCLE_2026-12-08_REPORT.md`.
 

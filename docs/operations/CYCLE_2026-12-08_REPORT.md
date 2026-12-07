@@ -6,7 +6,7 @@ task's and the database's own records after the run. Nothing here is simulated, 
 `nexus cycle` would not count.
 
 **Status: ✅ passed.** The task started the cycle on its own at 02:00:01 IST on 2026-12-08 and it
-succeeded at 02:07:54 IST. Checked from the records at about 02:40 IST (Result, below).
+succeeded at 02:07:54 IST. Checked from the records at about 02:10 IST (Result, below).
 
 ## Preflight (2026-12-07, about 15:10–15:30 IST, read-only)
 
