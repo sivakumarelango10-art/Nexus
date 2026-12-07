@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import func, or_, select
 
@@ -152,6 +152,9 @@ async def run_discovery(
         status = "partial" if isinstance(exc, RateLimitExhausted) and counts["seen"] else "failed"
         error = str(exc)
         log.error("discovery %s: %s", status, error)
+    except BaseException as exc:  # cancelled, interrupted or a bug: never leave it "running"
+        _close_run(db, run_id, owner, f"stopped by {exc.__class__.__name__}: {exc}"[:500])
+        raise
 
     with db.session() as s:
         counts["pending"] = len(
@@ -186,6 +189,33 @@ async def run_discovery(
         repos_pending_enrichment=counts["pending"], api_calls=client.calls,
         rate_limit_remaining=client.rate.remaining, error=error,
     )
+
+
+ABANDONED_AFTER = timedelta(hours=3)  # a full discovery takes minutes; rate limits end it early
+
+
+def _close_run(db: Database, run_id: int, owner: str, error: str) -> None:
+    with db.session() as s:
+        run = s.get(DiscoveryRun, run_id)
+        if run is None or run.status != "running":
+            return
+        run.status, run.finished_at, run.error = "interrupted", datetime.now(UTC), error
+        audit.append(s, ACTOR, "discovery.interrupted", owner, {"run_id": run_id, "error": error})
+
+
+def close_abandoned_runs(db: Database, owner: str, now: datetime | None = None) -> list[int]:
+    """Discovery runs still "running" long after any real run would have ended belong to a
+    process that was killed (shutdown, crash). Mark them interrupted so history never shows a
+    run in progress forever. Called by the cycle health check."""
+    now = now or datetime.now(UTC)
+    cutoff = now - ABANDONED_AFTER
+    with db.session() as s:
+        ids = list(s.scalars(select(DiscoveryRun.id).where(
+            DiscoveryRun.status == "running", DiscoveryRun.started_at < cutoff)))
+    for run_id in ids:
+        _close_run(db, run_id, owner, "the discovery process ended without finishing "
+                   "(Windows shutdown or restart, crash, or the process was killed)")
+    return ids
 
 
 def _sync(db: Database, snapshots: list[RepoSnapshot], owner: str, scope: str, run_id: int,

@@ -100,6 +100,9 @@ def check_cycle_health(db: Database, settings: Settings, now: datetime | None = 
         _check_running(db, settings, now, alive, found)
         _check_missed(db, settings, now, found)
         _check_stalled_jobs(db, settings, now, found)
+        from nexus.inventory.service import close_abandoned_runs
+
+        close_abandoned_runs(db, settings.github_owner, now)
     except Exception:  # noqa: BLE001 - health checks must never take NEXUS down
         log.exception("cycle health check failed")
     return found

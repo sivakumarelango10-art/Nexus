@@ -301,3 +301,40 @@ def test_control_endpoints_fail_closed_without_a_configured_token(db, tmp_path) 
             assert http.post(path, headers={"X-Nexus-Token": "anything"}).status_code == 503
         assert not settings.stop_file.exists()
         assert http.get("/api/state").status_code == 200  # read-only views stay available
+
+
+async def test_interrupted_discovery_is_recorded_not_left_running(  # type: ignore[no-untyped-def]
+        db, fake_portfolio, monkeypatch) -> None:
+    async def cut_off(*_a, **_k):  # type: ignore[no-untyped-def]
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("nexus.inventory.service.list_repositories", cut_off)
+    fake: FakeGitHub = fake_portfolio()
+    with pytest.raises(KeyboardInterrupt):
+        async with fake.client() as client:
+            await run_discovery(db, client, OWNER)
+    with db.session() as s:
+        (run,) = s.scalars(select(DiscoveryRun))
+        assert run.status == "interrupted" and run.finished_at is not None
+        assert "KeyboardInterrupt" in (run.error or "")
+        assert audit.verify(s).ok
+
+
+def test_health_check_closes_discovery_runs_of_killed_processes(db) -> None:  # type: ignore[no-untyped-def]
+    from datetime import UTC, datetime, timedelta
+
+    from nexus.inventory.service import close_abandoned_runs
+
+    now = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+    with db.session() as s:
+        s.add(DiscoveryRun(auth_mode="gh_cli", scope="authenticated_all",
+                           started_at=now - timedelta(hours=4)))   # its process was killed
+        s.add(DiscoveryRun(auth_mode="gh_cli", scope="authenticated_all",
+                           started_at=now - timedelta(minutes=10)))  # may still be working
+    assert close_abandoned_runs(db, OWNER, now) == [1]
+    assert close_abandoned_runs(db, OWNER, now) == []  # idempotent
+    with db.session() as s:
+        old, recent = s.scalars(select(DiscoveryRun).order_by(DiscoveryRun.id))
+        assert old.status == "interrupted" and "killed" in (old.error or "")
+        assert recent.status == "running"
+        assert audit.verify(s).ok and audit.verify(s).entries == 1
