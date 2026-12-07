@@ -47,6 +47,15 @@ reason. If the slot was skipped (battery, signed out), record that: criterion 23
 
 ## Next step 2: criterion 24, the controlled restart (only after 23 passes)
 
+**Started 2026-12-08 about 03:00 IST** by the Claude Code session, after criterion 23 passed:
+checks done (queue idle, backup from the 02:00 cycle, audit chain OK 592, docs pushed with CI
+green on `2701022`), production dashboard rebuilt, collector armed, warning sent to desktop,
+Telegram and email, 5-minute countdown in a window titled "NEXUS restart countdown". Its log is
+`data/evidence/restart-countdown.log` (it says whether the restart ran or was cancelled). The
+Claude Code session ends with the restart: **nothing watches the machine after that**. The
+collector writes `data/evidence/restart-<time>/evidence.json` after the next sign-in, and a new
+session then does step 8 below.
+
 The owner authorised one controlled restart after criterion 23 passes, with a graceful warning
 and no forced closing. Procedure:
 
