@@ -66,7 +66,7 @@ New tables are created on start-up and the new column is added by the additive u
 | `agent_locks` | exclusive resource (e.g. `clone:owner/repo`) held by a task until its lease expires |
 | `repair_jobs.change_stats` | files/lines of the stored patch (used by the autonomy size limits) |
 
-See `docs/MULTI_AGENT.md`.
+See `docs/AGENT_SYSTEM.md`.
 
 ## 1c. Long-term memory (implemented)
 
@@ -74,7 +74,7 @@ See `docs/MULTI_AGENT.md`.
 |---|---|
 | `memory_entries` | kind, repository (null = global), title, content (secret-free), unique `content_hash`, `key` for single-valued facts, provenance (`source`, `source_ref`, `sources`), tags, `approved`, `seen_count`, `use_count`, float32 `embedding` + `embedding_model`, `superseded_by` + `correction_reason`, created/updated/last-used times |
 
-See `docs/MEMORY.md`.
+See `docs/MEMORY_SYSTEM.md`.
 
 ## 2. Planned (by phase)
 

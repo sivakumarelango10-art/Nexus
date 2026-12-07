@@ -22,7 +22,7 @@ holds, a merge. The code lives in `backend/nexus/repair/` (`service.py`, `edits.
 
 The whole flow runs as one call (`nexus repair`, the fixture E2E) or as separate agent tasks
 (`nexus agents repair`; developer → tester → security → reviewer → devops → documentation, see
-`docs/MULTI_AGENT.md`). Both run the same functions.
+`docs/AGENT_SYSTEM.md`). Both run the same functions.
 
 1. **Develop** (`develop_patch`). The model sees the finding, the file and up to two related
    files, plus feedback from earlier attempts and earlier *failed fixes from long-term memory*.

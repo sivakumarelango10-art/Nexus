@@ -1,0 +1,126 @@
+# Notifications
+
+NEXUS raises an alert for events that need you, not for every log line. Every alert is stored in
+SQLite (`notifications`, plus one `notification_deliveries` row per channel) and shown in the
+dashboard. Before an alert is stored or sent, its text is redacted (tokens, keys, passwords),
+stripped of control characters and length-limited.
+
+## 1. Channel status (2026-12-07)
+
+| Channel | Configured here | Evidence |
+|---|---|---|
+| Dashboard notification centre | always on | in daily use |
+| Windows desktop toast | yes (`NEXUS_NOTIFY_DESKTOP=true`) | **39 real deliveries, 0 failed** (`notification_deliveries`) |
+| Email (SMTP) | **no** | **Not live-tested.** Code and unit tests only (mocked SMTP). Needs your SMTP account. |
+| Telegram bot | **no** | **Not live-tested.** Code and unit tests only (mocked HTTP). Needs a bot token and chat id. |
+
+Email and Telegram stay "not live-tested" until you configure them and a real test alert arrives
+(section 4).
+
+## 2. Events
+
+| Event | Category | Severity |
+|---|---|---|
+| Cycle started / completed with every job fine | `cycle_started` / `cycle_completed` | INFO / SUCCESS |
+| Cycle completed with failed jobs, failed scans or postponed work | `cycle_completed` | WARNING |
+| Cycle failed | `cycle_failed` | ERROR |
+| Cycle interrupted (shutdown, restart, crash, kill) | `cycle_interrupted` | ERROR |
+| Cycle "running" but silent for `NEXUS_CYCLE_STALE_MINUTES` | `cycle_unresponsive` | WARNING |
+| Second cycle requested while one runs (skipped) | `cycle_skipped` | WARNING |
+| Scheduled run never started (PC off or asleep, signed out, on battery) | `cycle_missed` | ERROR |
+| Docker not running: scans postponed | `sandbox_unavailable` | WARNING |
+| GitHub authentication failed | `github_auth` | ERROR |
+| AI provider unavailable or quota exhausted | `ai_provider` | ERROR |
+| Repository scan failed | `scan_failed` | WARNING |
+| Backup failed (the cycle continues) | `backup_failed` | ERROR |
+| Database integrity or audit-chain check failed (the cycle stops) | `db_integrity` | CRITICAL |
+| Worker crashed or stalled (expired leases re-queued) | `worker_crash` | WARNING |
+| Critical security finding in a scan | `security_issue` | CRITICAL |
+| An action needs your approval | `approval_required` | WARNING |
+| A repair failed or its branch was rolled back | `repair_failed` | WARNING |
+| NEXUS opened a pull request | `pr_opened` | SUCCESS |
+| A NEXUS pull request was merged | `pr_merged` | SUCCESS |
+
+## 3. Configure the channels
+
+All channels are free and optional. Secrets never go in `.env` or in chat. Store them in Windows
+Credential Manager, where you type them at a hidden prompt:
+
+```powershell
+uv run nexus keys set NEXUS_SMTP_PASSWORD
+```
+```powershell
+uv run nexus keys set NEXUS_TELEGRAM_BOT_TOKEN
+```
+`uv run nexus keys list` shows only whether each secret is set, never its value.
+
+| Channel | Settings in `.env` | Minimum severity (default) |
+|---|---|---|
+| Desktop toast | `NEXUS_NOTIFY_DESKTOP=true` | `NEXUS_NOTIFY_DESKTOP_MIN=WARNING` |
+| Email | `NEXUS_NOTIFY_EMAIL_TO`, `NEXUS_NOTIFY_EMAIL_FROM`, `NEXUS_SMTP_HOST`, `NEXUS_SMTP_PORT` (587 STARTTLS, 465 TLS), `NEXUS_SMTP_USER` | `NEXUS_NOTIFY_EMAIL_MIN=ERROR` |
+| Telegram | `NEXUS_TELEGRAM_CHAT_ID` | `NEXUS_NOTIFY_TELEGRAM_MIN=ERROR` |
+
+**Email checklist:**
+1. Use an SMTP account you own. Gmail needs 2-step verification and an *app password*.
+2. Set the four `.env` values above and store `NEXUS_SMTP_PASSWORD` with `nexus keys set`.
+3. Restart the API.
+4. Send a test (section 4) and confirm the mail arrives.
+
+**Telegram checklist:**
+1. Create a bot with @BotFather.
+2. Store its token with `nexus keys set NEXUS_TELEGRAM_BOT_TOKEN`.
+3. Send the bot any message from the account or group that should get alerts.
+4. Run `uv run nexus notify telegram-chats` and put the id it prints in `.env` as
+   `NEXUS_TELEGRAM_CHAT_ID`. The token is never printed.
+5. Restart the API and send a test.
+
+Desktop toasts use the built-in Windows PowerShell 5.1, so nothing is installed. Focus or Do not
+disturb hides the banner, but the toast still lands in the notification centre (Win+N).
+
+Other settings:
+- `NEXUS_NOTIFY_MUTE=scan_failed,cycle_started`: these categories are kept in the dashboard but
+  not sent.
+- `NEXUS_NOTIFY_DEDUPE_MINUTES=360`: a repeat of the same unacknowledged alert only increases
+  its `×N` counter. An escalation to a higher severity is sent again.
+- `NEXUS_NOTIFY_RETENTION_DAYS=90`: acknowledged alerts older than this are deleted.
+  Unacknowledged alerts are kept.
+
+## 4. Test delivery
+
+```powershell
+uv run nexus notify test --severity ERROR
+```
+This prints the stored alert with each channel's delivery status. An INFO test stays
+dashboard-only when the channel minimums are higher, as designed. The dashboard has a *Send test
+alert* button (WARNING).
+
+## 5. Delivery, retries and failures
+
+- A failed send is retried after 1, 2, 4 and 8 minutes (5 attempts in all).
+- Errors that cannot succeed fail at once: bad credentials, unknown chat, or the channel
+  switched off.
+- Pending retries are sent by the API health loop (every 5 minutes) and at the end of each cycle.
+  To send them by hand:
+  ```powershell
+  uv run nexus notify deliver
+  ```
+- The dashboard shows each channel's status per alert (`desktop sent`, `email failed ×5`).
+  Hover to see the error.
+- Recording and delivering alerts never raises an error, so a broken channel cannot stop the
+  worker, the scheduler or a cycle.
+
+## 6. Acknowledge
+
+Dashboard → **Notifications** → *Acknowledge* or *Acknowledge all*. The nav badge counts unread
+alerts and takes the colour of the most severe one. From the CLI:
+```powershell
+uv run nexus notify list
+```
+```powershell
+uv run nexus notify ack --id 12
+```
+```powershell
+uv run nexus notify ack --all
+```
+Acknowledging cancels sends still pending for that alert. A new event of the same kind alerts
+again.

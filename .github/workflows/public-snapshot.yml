@@ -1,4 +1,4 @@
-# Hybrid hosting (docs/HYBRID_DEPLOYMENT.md): a weekly, read-only, anonymous snapshot of PUBLIC
+# Hybrid hosting (docs/DEPLOYMENT.md): a weekly, read-only, anonymous snapshot of PUBLIC
 # repository metadata. No secrets are used; private repositories are never visible here.
 name: public-snapshot
 on:

@@ -1,41 +1,137 @@
-# NEXUS AI — Hybrid Deployment
+# Deployment
 
-## 1. Split of responsibilities
+NEXUS is deployed as a **single local installation** on the owner's Windows PC. The PC holds all
+state and does all work. One small, secret-free GitHub Actions workflow runs in the cloud. First
+install: [INSTALLATION](INSTALLATION.md).
 
-| Cloud (free tiers) | Local worker (`F:\Nexus`, this laptop) |
+## 1. What runs where
+
+| Local (`F:\Nexus`, this PC) | GitHub Actions (cloud, free) |
 |---|---|
-| Static dashboard hosting | Ollama inference |
-| Scheduled lightweight workflows (metadata snapshot, notifications) | Authenticated discovery, scanning, repair |
-| CI for NEXUS itself | Docker sandbox, builds, tests |
-| | SQLite state, audit log, job queue |
+| API (`nexus serve`, 127.0.0.1:8765) | CI for NEXUS itself (`ci.yml`: ruff, pyright, pytest, ESLint, tsc, vitest, production build) |
+| Dashboard (`next start`, localhost:3000) | `public-snapshot.yml`: a weekly anonymous inventory of **public** repository metadata, uploaded as an artifact (no secrets, private repositories invisible) |
+| Daily cycle and health check (Task Scheduler) | |
+| Docker sandbox, dependency cache | |
+| Ollama (local AI, embeddings) | |
+| SQLite database, backups, audit log, logs | |
 
-The local worker is the single writer of state. Cloud jobs never assume it is online.
+The local installation is the only writer of state. Nothing in the cloud assumes it is online,
+and nothing in the cloud holds a token for the owner's private repositories.
 
-## 2. Verified constraints (2026-12-06)
+## 2. Local services
 
-- **GitHub Actions:** usage in **public** repositories remains free. Private-repository billing changed
-  during 2026 (a per-minute platform charge for self-hosted runners was announced for March 2026 and
-  then reported postponed; later reports describe a dollar-based allowance). Status could not be
-  confirmed from GitHub's own pages at audit time → NEXUS cloud workflows will live in a **public**
-  repository containing no secrets or private data, or stay within the plan's included allowance.
-  Re-check [GitHub's billing docs](https://docs.github.com/billing/managing-billing-for-your-products/managing-billing-for-github-actions) before enabling.
-- **Hosted dashboard ↔ local API:** a dashboard on Cloudflare Pages/Vercel cannot safely reach
-  `127.0.0.1`. Options (decision in Phase 9): (a) dashboard runs locally only (default, ₹0, private);
-  (b) Cloudflare Tunnel + Cloudflare Access in front of the local API (free tier, authenticated);
-  (c) hosted dashboard reads a sanitized status snapshot pushed by the worker.
-- **Local hardware:** i7-11850H (8C/16T), 31.7 GB RAM, RTX A2000 4 GB, F: has 58.7 GB free.
-  Docker Desktop (Linux engine, 16 GB allotted). Disk is the tightest resource: clones go to
-  `workspace/` with a size check before cloning and `node_modules`/venvs living only inside
-  disposable containers.
+| Service | How it starts | Health |
+|---|---|---|
+| API | `scripts\windows\start_nexus.ps1` (or the sign-in shortcut) | `GET /api/health` → `status=ok`, `database=ok` |
+| Dashboard | same script; serves the production build in `apps/dashboard/.next` | HTTP 200 on `/` |
+| Daily cycle | Task Scheduler, 02:00, mains power only ([SCHEDULER_OPERATIONS](SCHEDULER_OPERATIONS.md)) | `nexus doctor` → scheduler |
+| Health check | Task Scheduler, at sign-in | same |
 
-## 3. Queue and recovery (Phase 9)
+`start_nexus.ps1`:
+- holds a per-user mutex, so two starts don't race;
+- starts only the services that aren't already healthy;
+- logs to `data\logs\api.log`, `dashboard.log` and `startup.log`;
+- exits non-zero if a health check fails. `-CheckOnly` only reports; `-NoBrowser` is for
+  sign-in starts.
 
-SQLite-backed queue: `agent_jobs(id, type, repo, priority, status, attempts, checkpoint, result, error,
-lease_until)`. A worker claims a job by setting a lease; expired leases are reclaimable after restart.
-Every step is idempotent (keyed by job id + step). Emergency stop: `data\STOP`.
+Start at sign-in (a Startup-folder shortcut, which avoids Task Scheduler's job-object teardown):
+```powershell
+scripts\windows\register_startup_task.ps1
+```
+Remove it with `-Unregister`.
 
-## 4. Proposed daily schedule (Asia/Kolkata) — not active yet
+The Playwright suite builds into `apps/dashboard/.next-e2e` and runs on its own ports (API 8799,
+web 3100), so it can run while the real dashboard serves `.next`.
 
-07:00 inventory · 08:00 prioritise · 10:00 scan · 13:00 develop/repair · 17:00 test/review ·
-20:00 contribution summary · 22:00 recovery + queue. Each slot runs only if resources and quota allow.
-Implemented with Windows Task Scheduler calling `uv run nexus <job>`.
+## 3. Network exposure
+
+Default: **loopback only**. The API binds `127.0.0.1`, CORS allows only the local dashboard, and the
+dashboard refuses other `Host` headers (DNS-rebinding guard). Do not set `NEXUS_API_HOST=0.0.0.0`.
+
+To reach the dashboard from another device, put an authenticated tunnel or reverse proxy in front
+of the **dashboard** (for example Cloudflare Tunnel with Cloudflare Access, or Tailscale), keep the
+API on loopback, and add the public host name to `NEXUS_DASHBOARD_HOSTS`. This has not been set
+up or tested here.
+
+A hosted dashboard (Vercel, Cloudflare Pages) cannot reach a loopback API and is not supported.
+
+## 4. Upgrading
+
+1. Check the release notes ([RELEASE_NOTES](RELEASE_NOTES.md)).
+2. Stop NEXUS and take a backup:
+   ```powershell
+   uv run nexus stop
+   ```
+   ```powershell
+   uv run nexus backup
+   ```
+3. Close the API and dashboard windows and wait for any running worker to exit. `uv sync`
+   replaces `.venv\Scripts\nexus.exe`, which fails ("os error 32") while any NEXUS process
+   still has it open. Then update and rebuild:
+   ```powershell
+   git pull --ff-only; uv sync
+   ```
+   ```powershell
+   cd apps\dashboard; npm ci; npm run build; cd ..\..
+   ```
+   The scheduled tasks run with `uv run --no-sync`, so they never install anything themselves
+   and use whatever `uv sync` last installed.
+4. Start the API and dashboard again (`scripts\windows\start_nexus.ps1`), and resume:
+   ```powershell
+   uv run nexus resume
+   ```
+   ```powershell
+   uv run nexus doctor
+   ```
+
+**Schema changes:** opening the database adds new nullable columns and new tables automatically.
+This is additive only: nothing is dropped, renamed or rewritten. A change that needs more refuses
+to run ("write an explicit migration") until one is written. Take a backup before any such
+migration; `data\backups\pre-migration\` holds the copy made by hand before the autonomy schema
+change on 2026-12-06.
+
+If the scheduled task's command changed in a release, run `scripts\windows\update_task_action.ps1`.
+It changes only the command and keeps the triggers and power settings.
+
+## 5. Verifying a deployment
+
+```powershell
+uv run nexus doctor
+```
+```powershell
+uv run nexus backup --verify-restore
+```
+```powershell
+uv run nexus fixture e2e
+```
+The last command exercises the whole pipeline on the private fixture repository. Release-level
+verification (all test suites and gates) is in [TESTING_AND_QA](TESTING_AND_QA.md).
+
+## 6. Resource limits in force
+
+| Resource | Limit | Setting |
+|---|---|---|
+| Scans per cycle | 5 | `NEXUS_DAILY_SCAN_LIMIT` |
+| Agent tasks at once | 3 (heavy roles 1 each) | `NEXUS_AGENT_CONCURRENCY` |
+| Local AI requests at once | 1 | `NEXUS_OLLAMA_MAX_PARALLEL` |
+| Local model context | 8,192 tokens | `NEXUS_OLLAMA_NUM_CTX` |
+| Sandbox step | 2 CPUs, 4 GB, 900 s | `NEXUS_SANDBOX_*` |
+| Repository size | 500 MB | `NEXUS_MAX_REPO_SIZE_MB` |
+| Dependency cache | 10 GB | `NEXUS_DEP_CACHE_MAX_MB` |
+| Backups kept | 14 | `NEXUS_BACKUP_KEEP` |
+| Cycle run time | 6 h | Task Scheduler `PT6H` |
+| PRs per day / new repositories per week | 3 / 1 | `NEXUS_MAX_PRS_PER_DAY`, `NEXUS_MAX_NEW_REPOS_PER_WEEK` |
+| Notifications kept (acknowledged) | 90 days | `NEXUS_NOTIFY_RETENTION_DAYS` |
+| Logs | rotated by each cycle | `logging_setup.rotate_logs` |
+
+Hardware at audit time: i7-11850H (8 cores), 31.7 GB RAM, RTX A2000 4 GB, Docker Desktop (WSL2,
+16 GB). Disk is the tightest resource.
+
+## 7. GitHub Actions cost
+
+CI runs on every push to `main` and on pull requests. The NEXUS repository is public, and
+GitHub-hosted runners are free for public repositories. Because it is public, nothing in it may
+contain a secret or private data: `.env`, `data\` and `workspace\` are git-ignored, and gitleaks
+checks the history. The workflows pin every
+action to a commit SHA and use a read-only token ([SECURITY_AUDIT](SECURITY_AUDIT.md)). Check
+GitHub's current billing terms before adding workflows.

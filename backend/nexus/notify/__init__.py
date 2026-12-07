@@ -1,4 +1,4 @@
-"""Failure notifications: see nexus.notify.service and docs/OPERATIONS.md."""
+"""Failure notifications: see nexus.notify.service and docs/NOTIFICATIONS.md."""
 
 from nexus.notify.service import (
     RANK,

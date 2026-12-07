@@ -1,4 +1,4 @@
-"""Long-term memory: remember, recall, correct and forget (docs/MEMORY.md).
+"""Long-term memory: remember, recall, correct and forget (docs/MEMORY_SYSTEM.md).
 
 What is kept: repository architectures, verified bugs, successful and failed fixes, technology
 decisions, user-approved instructions, agent execution history and repository policies.

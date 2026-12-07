@@ -1,6 +1,6 @@
 """Central AI router: one interface over Gemini, Groq and Ollama.
 
-Policy (deterministic, see docs/AI_PROVIDER_STRATEGY.md):
+Policy (deterministic, see docs/AI_PROVIDER_ROUTING.md):
   * private content → Ollama only, unless the repository is in NEXUS_CLOUD_AI_ALLOWED_REPOS
   * every prompt is secret-redacted before it is sent anywhere
   * a 429 cools down the whole *provider* by default (NEXUS_AI_QUOTA_SCOPE=provider): no other

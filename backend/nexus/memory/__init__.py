@@ -1,1 +1,1 @@
-"""Long-term memory (docs/MEMORY.md)."""
+"""Long-term memory (docs/MEMORY_SYSTEM.md)."""

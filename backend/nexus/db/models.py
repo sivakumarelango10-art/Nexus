@@ -517,7 +517,7 @@ class AgentLock(Base):
 
 
 class MemoryEntry(Base):
-    """One piece of long-term memory (docs/MEMORY.md). Content is redacted and secret-free;
+    """One piece of long-term memory (docs/MEMORY_SYSTEM.md). Content is redacted and secret-free;
     `content_hash` de-duplicates; a correction supersedes the entry it corrects."""
 
     __tablename__ = "memory_entries"

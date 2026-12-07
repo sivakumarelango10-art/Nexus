@@ -63,7 +63,7 @@ All ten targeted repositories now scan **completely**. Per-repository table:
 
 | Result | Repositories |
 |---|---|
-| clean, 100 % coverage, health 100 | zyrocore, sivakumarelango10-6288s-projects-agent, SHADOW-HUNT (was 14 %), SINC-CRM (was 38 %), restaurant |
+| clean, 100 % coverage, health 100 | zyrocore, one private repository, SHADOW-HUNT (was 14 %), SINC-CRM (was 38 %), restaurant |
 | findings, 100 % coverage | qraftly 94 (password URL in `.env.example`), theervu-ai 94 (Prisma CLI 8 rc next to `@prisma/client` 7: the client cannot be generated), storeside 70 (ESLint config misses `vitest*.config.ts`; root test run fails offline) |
 | empty (no commits) | elanxzzagent, github-account-picker-test |
 

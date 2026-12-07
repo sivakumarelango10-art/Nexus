@@ -1,4 +1,7 @@
-# NEXUS AI — AI Provider Strategy
+# NEXUS AI — AI provider routing
+
+How NEXUS chooses between Gemini, Groq and the local Ollama, what it does when one fails, and
+how to configure each. Keys and quota policy: sections 2 and 6. Settings: [CONFIGURATION](CONFIGURATION.md).
 
 _Research date: 2026-12-06. Free-tier numbers change often; the router must read live limits/429s
 rather than trust constants in code._
@@ -57,17 +60,56 @@ Default task mapping (to be confirmed by benchmark):
 | Fast review, error explanation, test drafts, docs | Groq | Gemini Flash-class |
 | Private code, offline, classification, embeddings | Ollama (`qwen3:4b`, `nomic-embed-text`) | queue |
 
-## 4. Local model constraints
+## 4. Failure handling (implemented 2026-12-07, `ai/router.py`, `tests/unit/test_ai_hybrid.py`)
 
-RTX A2000 Laptop: 4 GB VRAM, ~1.6 GB already used by the desktop at audit time → ~2.4 GB headroom.
-`qwen3:4b` (2.5 GB) will partially spill to CPU while the 3D dashboard is open. Plan:
-- Benchmark `qwen3:4b` vs a 3B coder model (e.g. a Qwen coder 3B quant) on a fixed task set
-  (bug explanation, patch for fixture bugs, JSON-format compliance) — measure tokens/s, pass rate.
-- Router pauses local inference when VRAM free < 600 MB or the dashboard reports GPU pressure.
-- Only one local inference at a time.
+| Situation | What the router does |
+|---|---|
+| HTTP 429 with `Retry-After` | Pauses the provider (or group, see §2) for exactly that long, then moves to the next provider. |
+| HTTP 429 without `Retry-After` | Exponential backoff per provider: 60 s, 120 s, 240 s … capped at 900 s; reset by a success. |
+| Repeated errors (5xx, timeouts, network) | Per-group **circuit breaker**: after `NEXUS_AI_BREAKER_THRESHOLD` (3) consecutive failures the group is skipped for `NEXUS_AI_BREAKER_COOLDOWN_S` (120 s), doubling on each re-open up to 900 s. After the cooldown one trial call is let through (half-open); a success closes it. |
+| Model discovery fails (provider unreachable) | Recorded as an attempt with model `?`, so the error names the provider instead of "tried: none". |
+| Every candidate failed | `RoutingFailure` listing each attempt. `nexus ai ask` prints it and exits 1; a job retries later. |
+| Private request and Ollama is down | Fails. Private code never falls back to a cloud model unless the repository is in `NEXUS_CLOUD_AI_ALLOWED_REPOS`. |
+
+`uv run nexus ai status` (and the dashboard's AI providers page) shows each provider's state,
+cooldown and breaker state (`closed`, `open`, `half-open`).
+
+Verified live on 2026-12-07:
+- local `qwen3:4b` answered in 86.9 s; Groq `gpt-oss-120b` in 899 ms.
+- With Ollama made unreachable, a public request fell back to Groq in 1,198 ms, and a private
+  request failed cleanly with exit code 1.
+
+## 4a. Local model limits
+
+RTX A2000 Laptop: 4 GB VRAM, about 1.6 GB already used by the desktop at audit time.
+`qwen3:4b` (2.5 GB) partly spills to the CPU while the 3D dashboard is open.
+
+- **One local inference at a time:** `NEXUS_OLLAMA_MAX_PARALLEL` (default 1) is a per-server
+  semaphore. Agents running in parallel queue for the GPU instead of loading models side by side.
+- **Context size:** `NEXUS_OLLAMA_NUM_CTX` (default 8192, clamped to 2048–32768) bounds memory
+  per request.
+- **Reasoning text:** `<think>…</think>` blocks from reasoning models are stripped before the
+  answer is used.
+- **Not implemented:** pausing local inference on low free VRAM. The router does not read GPU
+  memory; the semaphore and context cap are the limits in force.
 
 ## 5. Secret hygiene for prompts
 
 Before any cloud call: run the redaction filter and a gitleaks-style pattern scan on the prompt; drop
 files matching `.env*`, `*.pem`, `id_*`, credential JSON. Private repositories default to Ollama-only
 until the owner opts a repository into cloud analysis.
+
+## 6. Configuring providers
+
+1. Gemini / Groq keys are optional; without them everything runs on Ollama. Store keys in
+   Windows Credential Manager, not in files:
+   ```powershell
+   uv run nexus keys set GEMINI_API_KEY_01
+   ```
+   `uv run nexus keys list` shows only whether each slot is set.
+2. Each key slot can name its quota owner (`GEMINI_QUOTA_GROUP_01=project-a`). Slots with the same
+   group share one budget. Keep `NEXUS_AI_QUOTA_SCOPE=provider` unless the owner has verified
+   that the groups are separately entitled (§2).
+3. Local: install Ollama, then `ollama pull qwen3:4b` and `ollama pull nomic-embed-text`.
+   `OLLAMA_BASE_URL` defaults to `http://127.0.0.1:11434`.
+4. Check with `uv run nexus ai status`, then try `uv run nexus ai ask "hello" --public` (without `--public` the request is private and stays on Ollama).

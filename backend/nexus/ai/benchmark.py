@@ -1,4 +1,4 @@
-"""Small fixed benchmark to decide which models get which tasks (AI_PROVIDER_STRATEGY §4)."""
+"""Small fixed benchmark to decide which models get which tasks (AI_PROVIDER_ROUTING §4)."""
 
 from __future__ import annotations
 

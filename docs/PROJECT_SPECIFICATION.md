@@ -61,7 +61,7 @@ untrusted repository code on the unrestricted host, irreversible DB/infra change
 ## 6. Non-goals (for now)
 
 - Unlimited 24/7 AI compute. The laptop must be on for local AI work; the cloud keeps the queue.
-- Multiplying free quota by rotating keys. Explicitly forbidden (see `AI_PROVIDER_STRATEGY.md`).
+- Multiplying free quota by rotating keys. Explicitly forbidden (see `AI_PROVIDER_ROUTING.md`).
 - Microservices, Kubernetes, Redis, Postgres — not until a measured need exists.
 
 ## 7. Key performance indicators

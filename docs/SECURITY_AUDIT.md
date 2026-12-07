@@ -61,10 +61,12 @@ Earlier in this release (CHANGELOG "Unreleased: unattended cycle"):
 
 ## Residual risks and owner decisions
 
-- **Unattended autonomy level.** `nexus doctor` reports global mode 5 (full) with 0 repositories
-  in the write scope. Nothing can be written today, but adding a repository to the write scope
-  makes it eligible immediately. The owner should confirm that is intended
-  ([AUTONOMY.md](AUTONOMY.md)).
+- **Autonomy configuration.** `nexus doctor` reports global limit 5 (full) and 0 repositories in
+  the write scope. These are the documented defaults. Real repositories without a policy run at
+  `NEXUS_AUTONOMY_DEFAULT_MODE` 2 (analyse only). Even inside the write scope, a merge into a real
+  repository always needs a person (hard rule, [AUTONOMY §2](AUTONOMY.md)). Only the private
+  fixture is repaired and merged unattended. Raising a repository's mode is an owner decision and
+  is audited.
 - **Local API.** It binds to `127.0.0.1` by default (`NEXUS_API_HOST`). CORS allows only the
   local dashboard origins. Reads are not token-gated: anything running as the same user on this
   machine can read findings. Exposing the API on a LAN needs a reverse proxy with TLS and auth
@@ -74,6 +76,12 @@ Earlier in this release (CHANGELOG "Unreleased: unattended cycle"):
   nonce-based policy. Tracked as a follow-up.
 - **Secret scanning in CI.** gitleaks is run locally, not in CI. Adding it means a new
   third-party action, so it waits for the owner's approval.
+- **Network during two install steps.** `python-deps` (`pip install .` runs the project's build
+  backend) and `prisma-generate` (runs the Prisma CLI from dependencies) execute repository or
+  dependency code **with network access**. They run as non-root, with no secrets, no host mounts
+  and a time limit, but a malicious repository could reach the internet from them
+  ([DOCKER_SANDBOX §5](DOCKER_SANDBOX.md#5-known-limits)). The scanned repositories are the
+  owner's own. Moving these steps offline needs pre-fetched wheels and engines; not done yet.
 - **Docker Desktop.** The sandbox trusts the local Docker daemon. A compromised daemon or image
   registry is out of scope. Images are the official `node`/`python` images, pulled by tag.
 - **Findings in other repositories.** The fleet scan reports critical issues (for example leaked
