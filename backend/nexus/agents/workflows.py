@@ -45,7 +45,8 @@ def start_goal(settings: Settings, db: Database, kind: str, target: str, *,
     return goal_id, True
 
 
-def after_task(store: AgentStore, task: ClaimedTask, output: dict[str, Any]) -> None:
+def after_task(store: AgentStore, task: ClaimedTask, output: dict[str, Any], *,
+               settings: Settings | None = None) -> None:
     """Manager replanning, run when a task succeeds."""
     if task.goal_kind != "repair" or task.role != "tester":
         return
@@ -78,7 +79,8 @@ def after_task(store: AgentStore, task: ClaimedTask, output: dict[str, Any]) -> 
                    if isinstance(m, RepairStarted)]
         if started:
             give_up(store.db, started[-1].repair_job_id, started[-1].finding_id, {},
-                    feedback, RepairOutcome(started[-1].repair_job_id, "failed"))
+                    feedback, RepairOutcome(started[-1].repair_job_id, "failed"),
+                    settings=settings)
 
 
 def goal_outcome(goal: Any, tasks: list[Any], status: str) -> tuple[str, dict[str, Any]]:
@@ -107,8 +109,11 @@ def goal_outcome(goal: Any, tasks: list[Any], status: str) -> tuple[str, dict[st
 def build_runtime(settings: Settings, db: Database, services: Any, **kwargs: Any) -> AgentRuntime:
     agents = kwargs.pop("agents", AGENTS)
     concurrency = kwargs.pop("concurrency", settings.agent_concurrency)
+    def after(store: AgentStore, task: ClaimedTask, output: dict[str, Any]) -> None:
+        after_task(store, task, output, settings=settings)
+
     return AgentRuntime(settings, db, agents, services=services, concurrency=concurrency,
-                        after=after_task, outcome=goal_outcome, **kwargs)
+                        after=after, outcome=goal_outcome, **kwargs)
 
 
 def task_rows(db: Database, goal_id: int) -> list[dict[str, Any]]:

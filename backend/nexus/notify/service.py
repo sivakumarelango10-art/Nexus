@@ -54,6 +54,9 @@ class Category(StrEnum):
     WORKER_CRASH = "worker_crash"
     SECURITY_ISSUE = "security_issue"
     APPROVAL_REQUIRED = "approval_required"
+    REPAIR_FAILED = "repair_failed"
+    PR_OPENED = "pr_opened"
+    PR_MERGED = "pr_merged"
     DELIVERY_FAILED = "delivery_failed"
     TEST = "test"
 

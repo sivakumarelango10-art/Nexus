@@ -100,6 +100,43 @@ def _update(db: Database, job_id: int, **values: Any) -> None:
             setattr(job, key, value)
 
 
+def announce(settings: Settings | None, db: Database, job_id: int, status: str,
+             detail: str = "") -> None:
+    """Tell the owner how a repair ended: failed, rolled back, PR opened or merged.
+
+    Without settings (some library callers) nothing is sent; the audit log still has it.
+    Never raises: a repair's outcome must not depend on its notification.
+    """
+    if settings is None:
+        return
+    try:
+        job, repo, finding = _job_context(db, job_id)
+    except RepairError:
+        return
+    full = repo.full_name
+    what = f"{finding.rule} in {finding.path or full}" if finding else full
+    pr = f"#{job.pr_number}" if job.pr_number else ""
+    if status in ("failed", "rolled_back"):
+        event = Event(Category.REPAIR_FAILED, Severity.WARNING,
+                      f"Repair failed: {full}",
+                      f"Repair #{job_id} ({what}) {status.replace('_', ' ')}: "
+                      f"{detail or job.error or 'no valid patch'}")
+    elif status == "pr_opened":
+        event = Event(Category.PR_OPENED, Severity.SUCCESS,
+                      f"Pull request opened: {full} {pr}",
+                      f"Repair #{job_id} ({what}), risk {job.risk_tier or 'unknown'}. "
+                      f"{job.pr_url or ''}")
+    elif status == "merged":
+        event = Event(Category.PR_MERGED, Severity.SUCCESS, f"Merged: {full} {pr}",
+                      f"Repair #{job_id} ({what}) merged as {(job.merge_sha or '')[:12]}. "
+                      f"{job.pr_url or ''}")
+    else:
+        return
+    event.source, event.repository = "repair", full
+    event.dedupe_key, event.dedupe_minutes = f"repair:{job_id}:{status}", 60 * 24 * 30
+    notify(db, settings, event)
+
+
 def _set_finding(db: Database, finding_id: int, status: str) -> None:
     with db.session() as s:
         row = s.get(ScanFinding, finding_id)
@@ -312,11 +349,13 @@ def verify_patch(settings: Settings, ctx: _Context, root: Path,
 
 
 def give_up(db: Database, job_id: int, finding_id: int, evidence: dict[str, Any],
-            feedback: str | None, outcome: RepairOutcome) -> RepairOutcome:
+            feedback: str | None, outcome: RepairOutcome, *,
+            settings: Settings | None = None) -> RepairOutcome:
     _update(db, job_id, status="failed", verification=evidence,
             error=feedback or "no valid patch")
     _set_finding(db, finding_id, "open")
     outcome.status, outcome.reasons = "failed", [feedback or "no valid patch"]
+    announce(settings, db, job_id, "failed", feedback or "no valid patch")
     return outcome
 
 
@@ -374,7 +413,8 @@ async def route_proposal(settings: Settings, db: Database, ctx: _Context, findin
 
 
 def record_failure(db: Database, ctx: _Context, finding_id: int, job_id: int,
-                   exc: BaseException, outcome: RepairOutcome) -> RepairOutcome:
+                   exc: BaseException, outcome: RepairOutcome, *,
+                   settings: Settings | None = None) -> RepairOutcome:
     log.warning("repair job %s failed: %s", job_id, exc)
     _update(db, job_id, status="failed", error=str(exc)[:2000])
     _set_finding(db, finding_id, "open")
@@ -382,6 +422,7 @@ def record_failure(db: Database, ctx: _Context, finding_id: int, job_id: int,
         audit.append(s, ACTOR, "repair.failed", ctx.full_name,
                      {"job_id": job_id, "error": str(exc)[:300]})
     outcome.status, outcome.reasons = "failed", [str(exc)]
+    announce(settings, db, job_id, "failed", str(exc))
     return outcome
 
 
@@ -420,14 +461,15 @@ async def repair_finding(settings: Settings, db: Database, finding_id: int, *,
                 break
             feedback, patch = problems, None
         if patch is None:
-            return give_up(db, job_id, finding_id, evidence, feedback, outcome)
+            return give_up(db, job_id, finding_id, evidence, feedback, outcome,
+                           settings=settings)
         risk = record_proposal(db, job_id, evidence)
         return await route_proposal(
             settings, db, ctx, finding_id, job_id, outcome, risk=risk,
             files=len(patch.changes), lines=sum(c.added + c.removed for c in patch.changes),
             writer=writer, reader=reader)
     except REPAIR_ERRORS as exc:
-        return record_failure(db, ctx, finding_id, job_id, exc, outcome)
+        return record_failure(db, ctx, finding_id, job_id, exc, outcome, settings=settings)
     finally:
         if job_dir.exists():
             await asyncio.to_thread(shutil.rmtree, job_dir, True)
@@ -520,6 +562,7 @@ async def publish(settings: Settings, db: Database, job_id: int, *, writer: GitH
         with db.session() as s:
             audit.append(s, ACTOR, "repair.pr_opened", full,
                          {"job_id": job_id, "pr": pr["number"], "risk": risk.tier})
+        announce(settings, db, job_id, "pr_opened")
     except RateLimitExhausted as exc:
         return await _rate_limited(db, writer, job, full, base, branch, exc, outcome)
     except (RepairError, PolicyViolation, GitHubError) as exc:
@@ -539,6 +582,7 @@ async def publish(settings: Settings, db: Database, job_id: int, *, writer: GitH
             audit.append(s, ACTOR, f"repair.{status}", full,
                          {"job_id": job_id, "error": str(exc)[:300], "branch_kept": keep})
         outcome.status, outcome.reasons = status, [str(exc)]
+        announce(settings, db, job_id, status, str(exc))
         return outcome
     merged = await try_merge(settings, db, job_id, writer=writer, reader=reader)
     outcome.status, outcome.merge_sha, outcome.reasons = (
@@ -707,4 +751,5 @@ async def try_merge(settings: Settings, db: Database, job_id: int, *, writer: Gi
                      {"job_id": job_id, "pr": gi.pr_number, "merge_sha": merge_sha,
                       "approved": decision.permission == "approval"})
     outcome.status, outcome.merge_sha = "merged", merge_sha
+    announce(settings, db, job_id, "merged")
     return outcome

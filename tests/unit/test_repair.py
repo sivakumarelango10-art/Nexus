@@ -11,7 +11,14 @@ from nexus import audit
 from nexus.ai.models import AIRequest, AIResponse
 from nexus.config import Settings
 from nexus.core.policy import PolicyViolation, WritePolicy
-from nexus.db.models import AuditLog, RepairJob, Repository, RepositoryScan, ScanFinding
+from nexus.db.models import (
+    AuditLog,
+    Notification,
+    RepairJob,
+    Repository,
+    RepositoryScan,
+    ScanFinding,
+)
 from nexus.db.session import Database
 from nexus.github.auth import AuthMode, GitHubCredential
 from nexus.github.client import GitHubClient
@@ -193,6 +200,13 @@ async def test_merge_gate_conditions(tmp_path: Path, db: Database) -> None:
 
 
 # ------------------------------------------------------------------ full repair flow
+def alerts(db: Database) -> dict[str, tuple[str, str]]:
+    """Notifications raised for repairs: category -> (severity, title)."""
+    with db.session() as s:
+        return {n.category: (n.severity, n.title) for n in s.scalars(select(Notification))
+                if n.source == "repair"}
+
+
 class FakeRouter:
     def __init__(self, answers: list[dict[str, Any]]) -> None:
         self.answers = answers
@@ -276,6 +290,10 @@ async def test_repair_end_to_end_merges_low_risk_fix(tmp_path: Path, db: Databas
         assert s.get(ScanFinding, finding_id).status == "fixed"  # type: ignore[union-attr]
         assert audit.verify(s).ok
     assert not (settings.workspace_dir / "jobs" / f"job-{job.id}").exists()
+    raised = alerts(db)  # the owner hears about the PR and the merge, nothing else
+    assert set(raised) == {"pr_opened", "pr_merged"}
+    assert raised["pr_opened"] == ("SUCCESS", f"Pull request opened: {FIXTURE} #1")
+    assert raised["pr_merged"][1] == f"Merged: {FIXTURE} #1"
 
 
 async def test_repair_rejects_fix_that_introduces_problems(
@@ -295,6 +313,7 @@ async def test_repair_rejects_fix_that_introduces_problems(
     assert remote.writes() == []
     with db.session() as s:
         assert s.get(ScanFinding, finding_id).status == "open"  # type: ignore[union-attr]
+    assert alerts(db) == {"repair_failed": ("WARNING", f"Repair failed: {FIXTURE}")}
 
 
 async def test_repair_on_existing_repo_is_only_a_proposal(
@@ -351,4 +370,5 @@ async def test_repair_rolls_back_branch_on_failure(tmp_path: Path, db: Database,
                                                   writer=w, reader=r)
     assert out.status == "rolled_back"
     assert list(remote.repos[FIXTURE].refs) == ["main"]
+    assert set(alerts(db)) == {"repair_failed"}  # no "PR opened" for a PR that never was
     assert remote.files_at(FIXTURE, "main")["calc.py"] == BUGGY
