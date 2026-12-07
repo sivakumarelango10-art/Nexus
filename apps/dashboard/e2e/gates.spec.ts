@@ -145,6 +145,28 @@ test("platform health shows the backend's real diagnostics", async ({ page, requ
   if (!problems.length) await expect(panel).toContainText(`All ${report.checks.length} checks ok.`);
 });
 
+test("live scene follows a backend event it did not cause (SSE push, no reload)", async ({
+  page, request, consoleErrors }) => {
+  void consoleErrors;
+  const token = { headers: { "X-Nexus-Token": "nexus-e2e-token" } };
+  await page.goto("/?gl=force");
+  await ready(page);
+  const agent = page.locator("[data-agent-state]");
+  await expect(agent).toHaveAttribute("data-agent-state", "scanning");
+  let navigations = 0;
+  page.on("framenavigated", () => { navigations += 1; });
+  try {
+    expect((await request.post(`${API}/api/control/stop`, token)).status()).toBe(200);
+    await expect(agent).toHaveAttribute("data-agent-state", "stopped");
+    await expect(page.locator(".stage-caption-agent")).toHaveText("agent at Audit vault");
+  } finally {
+    expect((await request.post(`${API}/api/control/resume`, token)).status()).toBe(200);
+  }
+  await expect(agent).toHaveAttribute("data-agent-state", "scanning");
+  await expect(page.locator(".stage-caption-agent")).toHaveText("agent at Scanner");
+  expect(navigations).toBe(0);
+});
+
 test("emergency stop round-trip through the dashboard", async ({ page, consoleErrors }) => {
   void consoleErrors;
   await page.goto("/security");
