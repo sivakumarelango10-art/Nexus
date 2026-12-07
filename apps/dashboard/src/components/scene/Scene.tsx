@@ -5,94 +5,16 @@ import { Bloom, EffectComposer, SMAA, Vignette } from "@react-three/postprocessi
 import { Component, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import * as THREE from "three";
 import { nextTier, TIER_SETTINGS, type TierState } from "@/lib/quality";
-import { cameraFor, STATIONS, type Station } from "@/lib/scene-map";
+import { cameraFor, STATIONS, stationActivity, type Station } from "@/lib/scene-map";
 import type { AgentState, NexusState } from "@/lib/types";
 import { GlbAvatar, ProceduralAvatar } from "./Avatar";
+import { Room } from "./Environment";
+import { StationModel } from "./Stations";
 
 const KIND_STATION: Record<string, Station> = {
   discover: "scanner", scan: "scanner", repair: "forge", merge_pending: "review",
   create_project: "lab",
 };
-
-/* ------------------------------------------------------------------ holographic screen */
-const HOLO_VERT = /* glsl */ `
-varying vec2 vUv;
-void main() {
-  vUv = uv;
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-}`;
-const HOLO_FRAG = /* glsl */ `
-uniform vec3 uColor;
-uniform float uTime;
-uniform float uIntensity;
-varying vec2 vUv;
-void main() {
-  vec2 c = vUv - 0.5;
-  float edge = smoothstep(0.5, 0.44, max(abs(c.x), abs(c.y)));
-  float frame = 1.0 - smoothstep(0.0, 0.025, 0.5 - max(abs(c.x), abs(c.y)));
-  float scan = 0.55 + 0.45 * sin(vUv.y * 140.0 - uTime * 3.0);
-  float rows = step(0.5, fract(vUv.y * 9.0 + 0.2)) * step(0.12, vUv.x) * step(vUv.x, 0.12 +
-    0.7 * fract(sin(floor(vUv.y * 9.0) * 12.9898) * 43758.5453));
-  float a = (0.10 + 0.22 * rows) * scan * edge + frame * 0.9;
-  gl_FragColor = vec4(uColor * uIntensity, a * uIntensity);
-}`;
-
-function HoloScreen({ color, active, reduced }: { color: string; active: boolean;
-  reduced: boolean }) {
-  const material = useMemo(() => new THREE.ShaderMaterial({
-    vertexShader: HOLO_VERT, fragmentShader: HOLO_FRAG, transparent: true, depthWrite: false,
-    blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
-    uniforms: { uColor: { value: new THREE.Color(color) }, uTime: { value: 0 },
-      uIntensity: { value: 0.6 } },
-  }), [color]);
-  const mesh = useRef<THREE.Mesh>(null);
-  useEffect(() => () => material.dispose(), [material]);
-  useFrame(({ clock }, delta) => {
-    const m = mesh.current?.material as THREE.ShaderMaterial | undefined;
-    if (!m) return;
-    const u = m.uniforms;
-    if (!reduced && u.uTime) u.uTime.value = clock.elapsedTime;
-    const goal = active ? 1.6 : 0.6;
-    if (u.uIntensity) u.uIntensity.value += (goal - u.uIntensity.value) * (1 - Math.exp(-delta * 4));
-  });
-  return (
-    <mesh ref={mesh} position={[0, 1.55, 0]} material={material}>
-      <planeGeometry args={[1.5, 0.9]} />
-    </mesh>
-  );
-}
-
-function Workstation({ station, active, reduced }: { station: Station; active: boolean;
-  reduced: boolean }) {
-  const s = STATIONS[station];
-  const toCenter = Math.atan2(-s.position[0], -s.position[2]);
-  return (
-    <group position={s.position} rotation={[0, station === "core" ? 0 : toCenter, 0]}>
-      <mesh position={[0, 0.42, 0]} receiveShadow castShadow>
-        <cylinderGeometry args={[0.55, 0.7, 0.84, 6]} />
-        <meshStandardMaterial color="#111827" metalness={0.6} roughness={0.45} />
-      </mesh>
-      <mesh position={[0, 0.85, 0]} rotation={[-Math.PI / 2, 0, 0]}>
-        <ringGeometry args={[0.5, 0.56, 48]} />
-        <meshBasicMaterial color={s.color} toneMapped={false} transparent
-          opacity={active ? 1 : 0.35} />
-      </mesh>
-      <HoloScreen color={s.color} active={active} reduced={reduced} />
-    </group>
-  );
-}
-
-function Floor() {
-  return (
-    <group>
-      <mesh rotation={[-Math.PI / 2, 0, 0]} receiveShadow>
-        <circleGeometry args={[9, 64]} />
-        <meshStandardMaterial color="#070b14" metalness={0.2} roughness={0.85} />
-      </mesh>
-      <gridHelper args={[18, 36, "#1e3a4c", "#0f1d2a"]} position={[0, 0.002, 0]} />
-    </group>
-  );
-}
 
 /* ------------------------------------------------------------------ data stream particles */
 const STREAM_VERT = /* glsl */ `
@@ -265,37 +187,65 @@ class AvatarBoundary extends Component<{ fallback: ReactNode; children: ReactNod
 }
 
 /* ------------------------------------------------------------------ scene */
+const BUSY_STATES = new Set<AgentState>(["discovering", "scanning", "repairing", "reviewing",
+  "creating", "working", "coordinating"]);
+const CORE_FACING = new THREE.Vector3(0, 0, 10); // at the core the agent faces the operator
+
 export default function Scene({ agent, agentStation, routeStation, state, reduced, avatarUrl,
-  paused, onContextLost, onContextRestored }: {
+  avatarLiteUrl, paused, onContextLost, onContextRestored, hovered, onHover, onSelect }: {
   agent: AgentState;
   agentStation: Station;
   routeStation: Station;
   state: NexusState | null;
   reduced: boolean;
   avatarUrl: string | null;
+  avatarLiteUrl: string | null;
   paused: boolean;
   onContextLost: () => void;
   onContextRestored: () => void;
+  hovered: Station | null;
+  onHover: (s: Station | null) => void;
+  onSelect: (s: Station) => void;
 }) {
   const [tierState, setTierState] = useState<TierState>({ tier: "medium", belowSince: null,
     aboveSince: null });
   const tier = TIER_SETTINGS[tierState.tier];
   const [hidden, setHidden] = useState(false);
   const pulses = usePulses(state);
+  const activity = useMemo(() => stationActivity(state), [state]);
+  const busy = BUSY_STATES.has(agent);
   const avatarTarget = useMemo(() => {
     const [x, , z] = STATIONS[agentStation].position;
     const len = Math.hypot(x, z) || 1;
-    return new THREE.Vector3(x - (x / len) * 0.95, 0, z - (z / len) * 0.95 + (len < 0.1 ? 1 : 0));
+    if (Math.hypot(x, z) < 0.1) return new THREE.Vector3(1.15, 0, 1.0); // beside the reactor
+    return new THREE.Vector3(x - (x / len) * 1.25, 0, z - (z / len) * 1.25);
   }, [agentStation]);
+  const facing = useMemo(() => agentStation === "core" ? CORE_FACING
+    : new THREE.Vector3(...STATIONS[agentStation].position), [agentStation]);
+  const url = tierState.tier === "low" && avatarLiteUrl ? avatarLiteUrl : avatarUrl;
 
   useEffect(() => {
     const onVis = () => setHidden(document.visibilityState === "hidden");
     document.addEventListener("visibilitychange", onVis);
     return () => document.removeEventListener("visibilitychange", onVis);
   }, []);
+  // R3F force-loses the context of a canvas it disposes (unmount, hot reload): that is not a
+  // GPU loss, and must not leave the next canvas hidden. A fresh canvas has a fresh context.
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    onContextRestored();
+    return () => { alive.current = false; };
+  }, [onContextRestored]);
+  useEffect(() => {
+    document.body.style.cursor = hovered ? "pointer" : "";
+    return () => { document.body.style.cursor = ""; };
+  }, [hovered]);
+  const hover = onHover;
 
   const proceduralAvatar = <ProceduralAvatar state={agent} target={avatarTarget}
-    reduced={reduced} />;
+    facing={facing} reduced={reduced} />;
+  const accent = agent === "stopped" ? "#ef4444" : STATIONS[agentStation].color;
 
   return (
     <Canvas
@@ -306,46 +256,58 @@ export default function Scene({ agent, agentStation, routeStation, state, reduce
       frameloop={paused || hidden ? "never" : "always"}
       gl={{ antialias: false, powerPreference: "high-performance", alpha: false,
         stencil: false }}
-      camera={{ position: [0, 4.3, 8.4], fov: 40, near: 0.1, far: 60 }}
+      camera={{ position: [0, 4.6, 9.6], fov: 34, near: 0.1, far: 60 }}
+      onPointerMissed={() => hover(null)}
       onCreated={({ gl }) => {
         gl.toneMapping = THREE.ACESFilmicToneMapping;
         gl.outputColorSpace = THREE.SRGBColorSpace;
         const canvas = gl.domElement;
-        canvas.addEventListener("webglcontextlost", (e) => { e.preventDefault(); onContextLost(); });
+        canvas.addEventListener("webglcontextlost", (e) => {
+          e.preventDefault();
+          if (alive.current) onContextLost();
+        });
         canvas.addEventListener("webglcontextrestored", () => onContextRestored());
       }}
     >
-      <color attach="background" args={["#05080f"]} />
-      <fog attach="fog" args={["#05080f", 9, 22]} />
-      <hemisphereLight args={["#9ecbff", "#05080f", 0.45]} />
-      <directionalLight position={[4, 7, 5]} intensity={1.4} castShadow={tier.shadows}
-        shadow-mapSize={[2048, 2048]} />
-      <pointLight position={[0, 2.5, 0]} intensity={6} distance={9}
-        color={STATIONS[agentStation].color} />
-      <spotLight position={[avatarTarget.x, 4.2, avatarTarget.z + 2.2]} angle={0.45}
-        penumbra={0.8} intensity={22} distance={9} color="#cfe8ff"
+      <color attach="background" args={["#04070d"]} />
+      <fog attach="fog" args={["#04070d", 11, 26]} />
+      <hemisphereLight args={["#9ecbff", "#0b1220", 0.55]} />
+      <directionalLight position={[4, 8, 6]} intensity={1.6} castShadow={tier.shadows}
+        shadow-mapSize={[2048, 2048]} shadow-camera-left={-7} shadow-camera-right={7}
+        shadow-camera-top={7} shadow-camera-bottom={-7} shadow-bias={-0.0004} />
+      <directionalLight position={[-5, 4, -7]} intensity={0.9} color="#6d8cff" />
+      <pointLight position={[0, 2.6, 0]} intensity={5} distance={9} color={accent} />
+      <spotLight position={[avatarTarget.x, 4.4, avatarTarget.z + 2.4]} angle={0.42}
+        penumbra={0.85} intensity={26} distance={10} color="#e3f1ff"
         target-position={[avatarTarget.x, 1, avatarTarget.z]} />
-      <Floor />
+      <Room accent={accent} busy={busy ? 1 : 0} reduced={reduced} activity={activity}
+        repositories={state?.portfolio.repositories ?? 0}
+        scanned={state?.portfolio.scanned ?? 0} />
       {(Object.keys(STATIONS) as Station[]).map((s) => (
-        <Workstation key={s} station={s} active={s === agentStation || s === routeStation}
-          reduced={reduced} />
+        <StationModel key={s} station={s} activity={activity[s]}
+          focus={s === routeStation} hovered={s === hovered} reduced={reduced}
+          pending={state?.autonomy?.pending_approvals ?? 0} onHover={hover}
+          onSelect={onSelect} />
       ))}
-      {avatarUrl ? (
+      {url ? (
         <AvatarBoundary fallback={proceduralAvatar}>
           <Suspense fallback={proceduralAvatar}>
-            <GlbAvatar url={avatarUrl} state={agent} target={avatarTarget} reduced={reduced} />
+            <GlbAvatar url={url} state={agent} target={avatarTarget} facing={facing}
+              reduced={reduced} />
           </Suspense>
         </AvatarBoundary>
       ) : proceduralAvatar}
-      {!reduced && tier.particles > 0 && <DataStream count={tier.particles} station={agentStation} />}
+      {!reduced && busy && tier.particles > 0 && (
+        <DataStream count={tier.particles} station={agentStation} />
+      )}
       <Pulses pulses={pulses} />
       <CameraRig station={routeStation} reduced={reduced} />
       <FrameMonitor onSample={(ms) => setTierState((s) => nextTier(s, ms, performance.now()))} />
       {tier.bloom && (
         <EffectComposer multisampling={0}>
-          <Bloom luminanceThreshold={0.55} luminanceSmoothing={0.2} intensity={0.85} mipmapBlur />
+          <Bloom luminanceThreshold={0.6} luminanceSmoothing={0.2} intensity={0.9} mipmapBlur />
           <SMAA />
-          <Vignette darkness={0.5} offset={0.32} />
+          <Vignette darkness={0.55} offset={0.3} />
         </EffectComposer>
       )}
     </Canvas>

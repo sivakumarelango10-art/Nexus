@@ -2,7 +2,7 @@ import { STATIONS, type Station } from "@/lib/scene-map";
 
 const W = 640;
 const H = 240;
-const toSvg = (x: number, z: number): [number, number] => [W / 2 + x * 70, H / 2 + z * 30];
+const toSvg = (x: number, z: number): [number, number] => [W / 2 + x * 56, 150 + z * 30];
 
 /** Same information as the 3D scene, as an SVG map. Used for no-WebGL, software renderers,
  *  context loss and scene errors. */

@@ -13,11 +13,10 @@ export const metadata: Metadata = {
 
 export const viewport: Viewport = { themeColor: "#05080f", colorScheme: "dark" };
 
-/** A licensed realistic avatar can be dropped at public/models/avatar.glb; it is detected on
- *  the server so the browser never requests a missing file (no 404 console errors). */
-function avatarUrl(): string | null {
-  return existsSync(join(process.cwd(), "public", "models", "avatar.glb"))
-    ? "/models/avatar.glb" : null;
+/** The rigged avatar (built by assets-src/avatar/build_avatar.py) and its low-tier LOD are
+ *  detected on the server so the browser never requests a missing file (no 404 errors). */
+function model(name: string): string | null {
+  return existsSync(join(process.cwd(), "public", "models", name)) ? `/models/${name}` : null;
 }
 
 export default function RootLayout({ children }: { children: ReactNode }) {
@@ -25,7 +24,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
     <html lang="en">
       <body>
         <MotionRoot>
-          <Shell avatarUrl={avatarUrl()}>{children}</Shell>
+          <Shell avatarUrl={model("avatar.glb")} avatarLiteUrl={model("avatar-lod1.glb")}>{children}</Shell>
         </MotionRoot>
       </body>
     </html>

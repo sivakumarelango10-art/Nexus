@@ -3,7 +3,9 @@ import { relativeTime } from "@/lib/api";
 import { backoff } from "@/lib/live";
 import { exitDuration, stagger } from "@/lib/motion";
 import { DOWN_AFTER_MS, nextTier, UP_AFTER_MS, type TierState } from "@/lib/quality";
-import { cameraFor, STATE_STATION, stationForRoute } from "@/lib/scene-map";
+import { cameraFor, STATE_STATION, STATION_ROUTE, stationActivity, stationForRoute }
+  from "@/lib/scene-map";
+import type { NexusState } from "@/lib/types";
 import { classifyRenderer } from "@/lib/webgl";
 
 describe("quality hysteresis", () => {
@@ -80,5 +82,53 @@ describe("scene mapping", () => {
     expect(classifyRenderer("ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device))").ok).toBe(false);
     expect(classifyRenderer("SwiftShader", true).ok).toBe(true);
     expect(classifyRenderer("").ok).toBe(false);
+  });
+});
+
+function liveState(over: Partial<NexusState> = {}): NexusState {
+  return {
+    version: "test", agent: { state: "idle", job: null, target: null, since: null }, stop: false,
+    queue: {}, jobs: [], repairs: [], ideas: [],
+    portfolio: { repositories: 43, scanned: 41, average_health: 80, by_category: {} },
+    notifications: { unread: 3 } as NexusState["notifications"],
+    autonomy: { mode: 5, mode_name: "full", default_mode: 5, pending_approvals: 0 },
+    agents: { roles: [], active_goals: 0, running_tasks: 0, goals: [] },
+    ...over,
+  };
+}
+
+describe("station activity (motion only from real work)", () => {
+  it("is at rest with no data and with an idle backend", () => {
+    expect(Object.values(stationActivity(null)).every((a) => !a.active)).toBe(true);
+    const idle = stationActivity(liveState());
+    expect(Object.values(idle).some((a) => a.active)).toBe(false);
+    expect(idle.scanner.detail).toBe("41/43 repositories scanned");
+    expect(idle.vault.detail).toBe("3 unread alerts");
+  });
+
+  it("lights the station where real jobs run, scaled by count", () => {
+    const jobs = [1, 2].map((id) => ({ id, kind: "scan", target: "r", status: "running",
+      attempts: 1, error: "", updated_at: "" }));
+    const a = stationActivity(liveState({ jobs }));
+    expect(a.scanner.active).toBe(true);
+    expect(a.scanner.detail).toBe("2 scans in progress");
+    expect(a.scanner.level).toBeCloseTo(2 / 3);
+    expect(a.forge.active).toBe(false);
+  });
+
+  it("flags approvals and the emergency stop for the operator", () => {
+    const waiting = stationActivity(liveState({ autonomy: { mode: 5, mode_name: "full",
+      default_mode: 5, pending_approvals: 2 } }));
+    expect(waiting.review).toMatchObject({ active: true, alert: true,
+      detail: "2 approvals waiting" });
+    const stopped = stationActivity(liveState({ stop: true,
+      agent: { state: "stopped", job: null, target: null, since: null } }));
+    expect(stopped.vault).toMatchObject({ active: true, alert: true,
+      detail: "emergency stop engaged" });
+  });
+
+  it("routes every station to a real view", () => {
+    expect(Object.values(STATION_ROUTE).map((r) => r.href)).toEqual(
+      ["/agents", "/repositories", "/tasks", "/autonomy", "/projects", "/security"]);
   });
 });

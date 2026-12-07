@@ -1,6 +1,7 @@
 node_modules/
 .next/
 .next-e2e/
+.next-dev/
 out/
 playwright-report/
 test-results/
@@ -8,3 +9,8 @@ test-results/
 next-env.d.ts
 .env*
 public/models/*.glb
+# the generated avatar is original (assets-src/avatar/build_avatar.py), so it is tracked
+!public/models/avatar.glb
+!public/models/avatar-lod1.glb
+# written by `next dev` on every start
+AGENTS.md

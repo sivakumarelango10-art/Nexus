@@ -14,37 +14,47 @@ const STATE_COLOR: Record<AgentState, string> = {
 const BUSY = new Set<AgentState>(["discovering", "scanning", "repairing", "reviewing",
   "creating", "working", "coordinating"]);
 
-/** Moves the avatar to the station where the real work is happening. */
-function useLocomotion(target: THREE.Vector3, reduced: boolean) {
+const WALK_SPEED = 1.4; // metres per second, a calm walk
+
+/** Shortest signed angle from a to b. */
+function turn(a: number, b: number): number {
+  return Math.atan2(Math.sin(b - a), Math.cos(b - a));
+}
+
+/** Walks the avatar to the station where the real work is, at a constant pace, then turns to
+ *  face `facing`. `speed` is 0..1 (drives the walk cycle); reduced motion teleports. */
+function useLocomotion(target: THREE.Vector3, facing: THREE.Vector3, reduced: boolean) {
   const group = useRef<THREE.Group>(null);
   const moving = useRef(0);
   useFrame((_, delta) => {
     const g = group.current;
     if (!g) return;
-    const dist = g.position.distanceTo(target);
-    if (reduced || dist < 0.002) {
-      g.position.copy(target);
-      moving.current = 0;
-    } else {
-      g.position.lerp(target, 1 - Math.exp(-delta * 2.4));
-      moving.current = Math.min(1, dist);
-    }
     const dx = target.x - g.position.x;
     const dz = target.z - g.position.z;
-    if (!reduced && Math.hypot(dx, dz) > 0.05) {
-      const heading = Math.atan2(dx, dz);
-      g.rotation.y += (heading - g.rotation.y) * (1 - Math.exp(-delta * 6));
+    const dist = Math.hypot(dx, dz);
+    if (reduced || dist < 0.01) {
+      g.position.set(target.x, 0, target.z);
+      moving.current = 0;
     } else {
-      g.rotation.y += (0 - g.rotation.y) * (1 - Math.exp(-delta * 3));
+      const v = Math.min(WALK_SPEED, dist * 2.2); // slows down over the last half metre
+      const step = Math.min(dist, v * Math.min(delta, 0.1));
+      g.position.x += (dx / dist) * step;
+      g.position.z += (dz / dist) * step;
+      moving.current = v / WALK_SPEED;
     }
+    const walking = moving.current > 0.05;
+    const heading = walking ? Math.atan2(dx, dz)
+      : Math.atan2(facing.x - g.position.x, facing.z - g.position.z);
+    const d = turn(g.rotation.y, heading);
+    g.rotation.y += reduced ? d : d * (1 - Math.exp(-delta * (walking ? 8 : 4)));
   });
   return { group, moving };
 }
 
-export function ProceduralAvatar({ state, target, reduced }: {
-  state: AgentState; target: THREE.Vector3; reduced: boolean;
+export function ProceduralAvatar({ state, target, facing, reduced }: {
+  state: AgentState; target: THREE.Vector3; facing: THREE.Vector3; reduced: boolean;
 }) {
-  const { group, moving } = useLocomotion(target, reduced);
+  const { group, moving } = useLocomotion(target, facing, reduced);
   const body = useRef<THREE.Group>(null);
   const halo = useRef<THREE.Mesh>(null);
   const armL = useRef<THREE.Mesh>(null);
@@ -110,23 +120,56 @@ const ARM = (() => {
   return g;
 })();
 
-/** Licensed GLB slot: public/models/avatar.glb. Clips named after states cross-fade (400 ms). */
-export function GlbAvatar({ url, state, target, reduced }: {
-  url: string; state: AgentState; target: THREE.Vector3; reduced: boolean;
+/** Agent state → clip in the Blender-built GLB (apps/dashboard/assets-src/avatar). */
+export const STATE_CLIP: Record<AgentState, string> = {
+  idle: "Idle", working: "Coordinating", discovering: "Discovering", scanning: "Scanning",
+  repairing: "Repairing", reviewing: "Reviewing", creating: "Creating",
+  coordinating: "Coordinating", stopped: "EmergencyStopped",
+};
+
+/** Rigged GLB avatar: clips cross-fade (400 ms, 150 ms with reduced motion); it walks between
+ *  stations and its emissive trim ("Accent" material) takes the agent's state colour. */
+export function GlbAvatar({ url, state, target, facing, reduced }: {
+  url: string; state: AgentState; target: THREE.Vector3; facing: THREE.Vector3;
+  reduced: boolean;
 }) {
-  const { group } = useLocomotion(target, reduced);
+  const { group, moving } = useLocomotion(target, facing, reduced);
   const { scene, animations } = useGLTF(url);
-  const { actions, names } = useAnimations(animations, group);
+  const { actions } = useAnimations(animations, group);
   const current = useRef<string | null>(null);
+  const accent = useRef<THREE.MeshStandardMaterial[]>([]);
+  const goal = useMemo(() => new THREE.Color(), []);
+
   useEffect(() => {
-    const wanted = names.find((n) => n.toLowerCase().includes(state)) ??
-      names.find((n) => /idle/i.test(n)) ?? names[0];
-    if (!wanted || wanted === current.current) return;
-    const next = actions[wanted];
-    const prev = current.current ? actions[current.current] : null;
-    next?.reset().play();
-    if (prev && next) prev.crossFadeTo(next, reduced ? 0.15 : 0.4, false);
-    current.current = wanted;
-  }, [state, actions, names, reduced]);
+    const found: THREE.MeshStandardMaterial[] = [];
+    scene.traverse((o) => {
+      const mesh = o as THREE.Mesh;
+      if (!mesh.isMesh) return;
+      mesh.castShadow = true;
+      mesh.frustumCulled = false; // skinned bounds do not follow the pose
+      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      for (const m of mats) {
+        if (m.name === "Accent" && m instanceof THREE.MeshStandardMaterial) found.push(m);
+      }
+    });
+    accent.current = found;
+  }, [scene]);
+
+  useFrame((_, delta) => {
+    const walking = moving.current > 0.12 && state !== "stopped";
+    const wanted = walking ? "Walking" : STATE_CLIP[state];
+    const next = actions[wanted] ?? actions.Idle;
+    if (next && wanted !== current.current) {
+      const prev = current.current ? actions[current.current] : null;
+      next.reset().setEffectiveWeight(1).play();
+      if (prev) prev.crossFadeTo(next, reduced ? 0.15 : 0.4, false);
+      current.current = wanted;
+    }
+    // reduced motion: hold the pose
+    next?.setEffectiveTimeScale(walking ? 0.55 + moving.current * 0.55 : reduced ? 0 : 1);
+    goal.set(STATE_COLOR[state]);
+    for (const m of accent.current) m.emissive.lerp(goal, 1 - Math.exp(-delta * 4));
+  });
+
   return <group ref={group}><primitive object={scene} /></group>;
 }

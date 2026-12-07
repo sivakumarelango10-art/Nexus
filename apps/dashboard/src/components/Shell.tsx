@@ -25,7 +25,8 @@ const NAV = [
 const CONNECTION_LABEL = { live: "Live", stale: "Stale", offline: "Backend offline",
   connecting: "Connecting" } as const;
 
-export function Shell({ children, avatarUrl }: { children: ReactNode; avatarUrl: string | null }) {
+export function Shell({ children, avatarUrl, avatarLiteUrl }: { children: ReactNode;
+  avatarUrl: string | null; avatarLiteUrl: string | null }) {
   const pathname = usePathname();
   const live = useLive();
   const now = useNow();
@@ -104,7 +105,7 @@ export function Shell({ children, avatarUrl }: { children: ReactNode; avatarUrl:
             <span className="control-error" role="status">{controlError ?? ""}</span>
           </div>
         </header>
-        <Stage avatarUrl={avatarUrl} agent={agent} pathname={pathname} state={live.state} />
+        <Stage avatarUrl={avatarUrl} avatarLiteUrl={avatarLiteUrl} agent={agent} pathname={pathname} state={live.state} />
         <main id="main" className="content">{children}</main>
       </div>
     </div>
