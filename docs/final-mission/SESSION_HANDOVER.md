@@ -10,8 +10,8 @@ background observation is claimed after that point.
 | Item | State |
 |---|---|
 | Operational acceptance | 47 / 49. Open: **23** (on-time 02:00 cycle) and **24** (restart recovery) |
-| UI acceptance | see `ACCEPTANCE_MATRIX.md` (UI-01…UI-23, scored separately) |
-| Code | 3D command centre (commit `044af43`), Integrations, tier fix, leak gate, docs: see `git log` |
+| UI acceptance | 22 / 23 pass, 1 partial (UI-04), scored separately (`ACCEPTANCE_MATRIX.md`) |
+| Code | 3D command centre `044af43`; Integrations, tier fix, leak gate, docs `971db53`; pushed, CI green |
 | Tests | pytest 474 passed; vitest 26; Playwright 52 gates + perf + soak (`FUNCTIONAL_TEST_REPORT.md`) |
 | Owner's running services | API on :8765 and dashboard on :3000 (started from the Startup shortcut). Do not stop them for tests: the e2e suite uses :8799 and :3100 |
 | Release | **No `v0.1.0` tag.** It needs 49 / 49 and the owner's explicit approval |

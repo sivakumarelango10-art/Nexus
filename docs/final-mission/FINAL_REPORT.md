@@ -17,7 +17,7 @@ The steps for each are in `SESSION_HANDOVER.md`. No `v0.1.0` tag was created.
 | Score | Value | Source |
 |---|---|---|
 | Operational acceptance | **47 / 49** (23 and 24 pending) | `ACCEPTANCE_MATRIX.md`, canonical `docs/ACCEPTANCE_MATRIX.md` |
-| UI acceptance (separate) | see `ACCEPTANCE_MATRIX.md` (UI-01…UI-23) | same |
+| UI acceptance (separate) | **22 / 23** pass, 1 partial (UI-04: configuration in the terminal by design) | same |
 
 ## What this mission delivered
 

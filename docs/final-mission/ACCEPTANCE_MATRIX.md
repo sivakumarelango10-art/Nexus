@@ -17,7 +17,7 @@ criterion. Open:
 Criterion 30 (email and Telegram) stays ✅ real, with one security caveat: the Gmail app
 password must be rotated by the owner and the channel re-tested (`SECURITY_REPORT.md`).
 
-## UI acceptance: 21 of 23 pass, 1 partial, 1 pending
+## UI acceptance: 22 of 23 pass, 1 partial
 
 | ID | Requirement | Status | Evidence |
 |---|---|---|---|
@@ -39,7 +39,7 @@ password must be rotated by the owner and the channel re-tested (`SECURITY_REPOR
 | UI-16 | No horizontal overflow | ✅ | overflow gate at 6 sizes (found and fixed two at 390 px) |
 | UI-17 | No layout shift | ✅ | CLS 0 on all 10 routes (found and fixed on `/integrations`) |
 | UI-18 | 3D performance meets the measured target | ✅ | RTX A2000, high tier: p95 16.70 ms, 113 draw calls (`PERFORMANCE_REPORT.md`). One ~0.9 s pause when stepping up to high |
-| UI-19 | No leaks during long-duration tests | ⏳ | 10-minute soak (`e2e/soak.spec.ts`): result below |
+| UI-19 | No leaks during long-duration tests | ✅ | 10-minute soak on the A2000 (`npm run e2e:soak`): 39 laps, 234 station visits; JS heap after GC 23.1 → 23.1 MB, geometries 79 → 79, textures 31 → 31, shader programs 41 → 41, DOM nodes 152 → 152 (`PERFORMANCE_REPORT.md`) |
 | UI-20 | Visual review and screenshot evidence | ✅ | `THREE_D_VISUAL_AUDIT.md`, `evidence/*.jpg` |
 | UI-21 | Integrations show real status and receipts | ✅ | e2e "integrations: a real test call…"; unprobed checks show "not checked" |
 | UI-22 | No fake controls, activity or misleading status | ✅ | motion only from real activity; no pause/resume/reassign buttons the backend cannot do; "ok" for unprobed checks removed |
@@ -47,5 +47,5 @@ password must be rotated by the owner and the channel re-tested (`SECURITY_REPOR
 
 ## Product experience score
 
-21 / 23 UI checks pass (91 %), one partial (UI-04) and one pending (UI-19). This is a product
-score, separate from the 47 / 49 operational score.
+22 / 23 UI checks pass (96 %); one is partial (UI-04: configuration stays in the terminal by
+design). This is a product score, separate from the 47 / 49 operational score.

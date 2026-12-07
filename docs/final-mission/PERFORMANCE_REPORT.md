@@ -45,6 +45,24 @@ does not step down again on this GPU. Removing it would mean compiling the shado
 advance (for example with `renderer.compileAsync` on a hidden copy of the scene); that is
 listed as a follow-up, not done.
 
+## Long session: no leaks (UI-19)
+
+`e2e/soak.spec.ts` (`npm run e2e:soak`, project `soak`, RTX A2000, `--expose-gc`) cycles
+through the six station views with client-side navigation for 10 minutes, so the same 3D
+canvas lives the whole time while the SSE stream keeps updating it. Run on 2026-12-07 at
+about 23:25–23:36 IST: 39 laps, 234 station visits.
+
+| Measure (after garbage collection) | Start | After 10 min |
+|---|---|---|
+| JS heap | 23.1 MB | 23.1 MB |
+| Live geometries | 79 | 79 |
+| Live textures | 31 | 31 |
+| Shader programs | 41 | 41 |
+| DOM nodes | 152 | 152 |
+
+Samples every 8 laps were identical too. The gate allows small noise (heap +25 % + 5 MB,
+geometries +5, textures +2, programs +2); none was used.
+
 ## Other budgets
 
 | Item | Value | Budget / note |

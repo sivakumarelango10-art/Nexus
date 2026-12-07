@@ -18,6 +18,8 @@ test touched the owner's database, sent a real notification, or stopped the owne
 | Dashboard unit | `npm test` (vitest) | **26 passed** |
 | Dashboard e2e | `npm run e2e:build` + `playwright --project=chromium --project=no-webgl` | **52 passed** (see the final run below) |
 | 3D performance | `npm run e2e:perf` on the RTX A2000 | pass (`PERFORMANCE_REPORT.md`) |
+| Long session (leaks) | `npm run e2e:soak` on the RTX A2000, 10 min | pass: heap, geometries, textures, programs and DOM nodes unchanged |
+| CI | GitHub Actions on `971db53` | backend and dashboard jobs green |
 
 ## What the 52 e2e tests cover
 
@@ -53,4 +55,5 @@ controlled restart).
 
 ## Final run
 
-The final e2e run's numbers are appended below when it completes.
+On the final build (2026-12-07, about 23:20 IST): 52 passed in 2.6 min, with the integrations
+snapshot regenerated from that build and reviewed; then the soak passed (10.7 min).
