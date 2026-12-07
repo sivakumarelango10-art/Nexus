@@ -11,8 +11,8 @@ stripped of control characters and length-limited.
 |---|---|---|
 | Dashboard notification centre | always on | in daily use |
 | Windows desktop toast | yes (`NEXUS_NOTIFY_DESKTOP=true`) | **40 real deliveries, 0 failed** (`notification_deliveries`, 2026-12-07 17:00 IST; all 40 predate the receipt column, so their `receipt` is empty, and the history is intact after the additive migration) |
-| Email (SMTP) | **no** | **Not live-tested.** Code and unit tests only (mocked SMTP). Needs your SMTP account. |
-| Telegram bot | **no** | **Not live-tested.** Code and unit tests only (mocked HTTP). Needs a bot token and chat id. |
+| Email (SMTP) | **yes** (Gmail, 587 STARTTLS, 2026-12-07) | **Live test 2026-12-07 ~21:50 IST, TEST `8AB7EA` (notification #45):** Gmail accepted the message (`SMTP server accepted…`, attempt 2; attempt 1 failed because the stored app password was malformed, see below). Inbox arrival: **awaiting the owner's confirmation.** |
+| Telegram bot | **yes** (`@NexusAI_Notify2026_bot`, private chat) | **Live test, same TEST `8AB7EA`:** Bot API created `message_id 4`. Arrival: **awaiting the owner's confirmation.** |
 
 Email and Telegram stay "not live-tested" until you configure them and a real test alert arrives
 (section 4). On 2026-12-07 (15:30 and again 17:00 IST) `nexus notify check` reported neither configured (no SMTP or Telegram
@@ -20,6 +20,25 @@ settings, neither secret stored): the live test is **blocked on the owner's cred
 Failure handling (retry with backoff, permanent failures not retried, a broken channel never
 stopping a cycle) and duplicate prevention (dedupe window, escalation re-sent) are verified by
 `tests/unit/test_notifications.py` with fake SMTP and HTTP, not against the real services.
+
+### Set-up incident, 2026-12-07 (what went wrong and what changed)
+
+- **Telegram "no message seen yet"**: not a token, webhook or polling problem. Read-only
+  diagnosis: `getMe` OK (the right bot), no webhook, no 409 conflict, long polling worked, 2
+  pending updates from one private chat. The wizard checked once, when Enter was pressed. The
+  first time, the message was typed into the terminal and the bot had no update yet (its first
+  update came seconds later). The second check found the chat. **Changed:** the wizard now
+  polls for up to 120 s after Enter, and the prompt says "in the Telegram app (not here)".
+- **Email `SMTPServerDisconnected`**: TCP, EHLO and STARTTLS were fine; Gmail dropped the
+  connection at login. The stored value was 6 groups of 4 letters, where a Gmail app password
+  has 4. The last 4 groups logged in (`235`), so the value was re-stored without the 2 extra
+  groups, and the retry was accepted. **Changed:** the wizard refuses a Gmail app password that
+  is not 16 letters (spaces optional) and a bot token of the wrong shape, and says what shape
+  it expected without echoing anything.
+- **Settings lost**: the wizard wrote `.env` only at the end, so the email settings were lost
+  when the Telegram step stopped. **Changed:** each finished section is saved at once.
+- **A secret typed at a visible prompt**: it was refused, as before, and never saved. The
+  wizard now says so explicitly and advises revoking it, because it was visible on screen.
 
 ## 2. Events
 

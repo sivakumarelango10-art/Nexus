@@ -10,8 +10,10 @@ import pytest
 from nexus.notify.channels import SMTP_PASSWORD, TELEGRAM_TOKEN
 from nexus.notify.setup_wizard import Io, SetupError, run_setup, update_env
 
-FAKE_PASSWORD = "app-" + "pw-for-tests"  # synthetic
-FAKE_TOKEN = "123456:" + "TEST-token-not-real"  # synthetic
+# synthetic, correctly shaped, built so no scanner matches this file
+FAKE_PASSWORD = " ".join(["abcd", "efgh", "ijkl", "mnop"])  # as Google displays it
+FAKE_PASSWORD_STORED = FAKE_PASSWORD.replace(" ", "")
+FAKE_TOKEN = "123456789:" + "TESTtokenNotReal" * 2 + "xyz"
 
 
 class Script:
@@ -77,12 +79,12 @@ def test_full_setup_stores_secrets_hidden_and_records_arrival(tmp_path: Path) ->
                      send_test=send_test,
                      record_arrival=lambda *a: arrivals.append(a))
     assert code == 0
-    assert script.stored == {SMTP_PASSWORD: FAKE_PASSWORD, TELEGRAM_TOKEN: FAKE_TOKEN}
+    assert script.stored == {SMTP_PASSWORD: FAKE_PASSWORD_STORED, TELEGRAM_TOKEN: FAKE_TOKEN}
     env = (tmp_path / ".env").read_text(encoding="utf-8")
     assert "OTHER=1" in env and "NEXUS_SMTP_HOST=smtp.gmail.com" in env
     assert "NEXUS_NOTIFY_EMAIL_TO=owner@example.com" in env
     assert "NEXUS_TELEGRAM_CHAT_ID=4242" in env
-    for secret_value in (FAKE_PASSWORD, FAKE_TOKEN):
+    for secret_value in (FAKE_PASSWORD, FAKE_PASSWORD_STORED, FAKE_TOKEN):
         assert secret_value not in env
         assert all(secret_value not in line for line in script.said + script.prompts)
     assert len(sent) == 1 and arrivals == [(sent[0], "email", True), (sent[0], "telegram", True)]
@@ -105,3 +107,53 @@ def test_stored_secret_can_be_kept_without_retyping(tmp_path: Path) -> None:
     assert run_setup(tmp_path, script.io(), current={}, find_chats=list,
                      send_test=lambda _t: {}, record_arrival=lambda *a: None) == 0
     assert script.stored == {SMTP_PASSWORD: "existing"}
+
+
+def test_a_doubled_paste_is_refused_without_echo(tmp_path: Path) -> None:
+    doubled = " ".join(["qrst", "uvwx", *FAKE_PASSWORD.split()])  # 6 groups: seen for real
+    script = Script(answers=["y", "a@example.com", "", "", "", "n", "n"],
+                    hidden=[doubled, FAKE_PASSWORD])
+    assert run_setup(tmp_path, script.io(), current={}, find_chats=list,
+                     send_test=lambda _t: {}, record_arrival=lambda *a: None) == 0
+    assert script.stored == {SMTP_PASSWORD: FAKE_PASSWORD_STORED}
+    assert any("not stored: expected 16 letters" in line and "24 characters" in line
+               for line in script.said)
+    assert all(doubled.replace(" ", "") not in line and "qrst" not in line
+               for line in script.said)
+
+
+def test_a_secret_typed_at_a_visible_prompt_is_flagged_not_saved(tmp_path: Path) -> None:
+    script = Script(answers=["y", "a@example.com", FAKE_PASSWORD, "", "", "", "n", "n"],
+                    hidden=[FAKE_PASSWORD])
+    assert run_setup(tmp_path, script.io(), current={}, find_chats=list,
+                     send_test=lambda _t: {}, record_arrival=lambda *a: None) == 0
+    assert any("looks like a password or token: it was NOT saved" in s for s in script.said)
+    assert FAKE_PASSWORD not in (tmp_path / ".env").read_text(encoding="utf-8")
+
+
+def test_telegram_waits_for_the_message_instead_of_checking_once(tmp_path: Path) -> None:
+    polls: list[int] = []
+    slept: list[float] = []
+
+    def find_chats() -> list[dict[str, Any]]:
+        polls.append(1)  # the message reaches the bot only on the third poll
+        return [{"id": 77, "type": "private", "name": "me"}] if len(polls) >= 3 else []
+
+    script = Script(answers=["n", "y", "", "", "n"], hidden=[FAKE_TOKEN])
+    assert run_setup(tmp_path, script.io(), current={}, find_chats=find_chats,
+                     send_test=lambda _t: {}, record_arrival=lambda *a: None,
+                     sleep=slept.append) == 0
+    assert len(polls) == 3 and slept == [5, 5]  # one Enter, then polling
+    assert "NEXUS_TELEGRAM_CHAT_ID=77" in (tmp_path / ".env").read_text(encoding="utf-8")
+
+
+def test_email_settings_are_kept_when_telegram_setup_stops(tmp_path: Path) -> None:
+    # Telegram: 3 x (Enter, then polling finds nothing), then 3 empty chat-id answers
+    script = Script(answers=["y", "a@example.com", "", "", "", "y", "", "", "", "", "", ""],
+                    hidden=[FAKE_PASSWORD, FAKE_TOKEN])
+    code = run_setup(tmp_path, script.io(), current={}, find_chats=list,
+                     send_test=lambda _t: {}, record_arrival=lambda *a: None,
+                     sleep=lambda _s: None)
+    assert code == 2  # no chat found and no chat id typed
+    env = (tmp_path / ".env").read_text(encoding="utf-8")
+    assert "NEXUS_SMTP_USER=a@example.com" in env and "TELEGRAM" not in env
