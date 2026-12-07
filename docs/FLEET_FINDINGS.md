@@ -276,3 +276,27 @@ locations as #113). No values are reproduced here:
 None is a real credential. They must stay detectable: these tests prove that the secret
 scanner and redaction catch exactly such strings. All are left `open` for the owner to triage
 (`uv run nexus findings Nexus --triage ID --as false_positive --reason "<why>"`), as before.
+
+### NEXUS self-scan #132 (commit `9915363`, the fixed scanner)
+
+Rescanned 15:41–15:46 IST after the fix was pushed: **succeeded, 100 % coverage, high
+confidence**, 8 of 8 checks completed. pytest passed inside the sandbox, ruff and bandit ran,
+and tsc, ESLint, node tests and npm audit passed. The false finding #3118 is now `fixed`, and
+the SECURITY_AUDIT quote is no longer reported. The 8 remaining high/critical results are the
+test fixtures in the table above (#3109–#3116 by location), still `open` for the owner.
+
+It was also the **first live use of the shared dependency cache**:
+
+| Step | Scan #131 (cache miss) | Scan #132 (cache hit) |
+|---|---|---|
+| `python-tools` | timed out at 300 s | 50.9 s |
+| `node-install:apps/dashboard` | 409.6 s | 44.8 s |
+
+`nexus cache status`: pip 1 key / 1 hit, npm 1 key / 1 hit; 2 misses, 2 hits in all.
+
+The fleet still listed NEXUS as `outdated` after #132, because the inventory held the commit
+from the last discovery (2026-12-06). Another small defect (D-09), fixed in the commit after
+`9915363`: a completed scan now records the head it cloned as the repository's latest commit,
+and discovery reporting a newer commit still makes it outdated
+(`test_scan_of_a_newer_head_than_the_inventory_is_fresh_not_outdated`). NEXUS itself will show
+`outdated` again after every new commit until the nightly cycle rescans it. That is correct.

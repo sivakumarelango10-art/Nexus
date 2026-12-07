@@ -12,6 +12,8 @@ results is checked the same way; its own result is given in the session report.
 | `d734f9b` | records CI green on `c35e3a5` | 47761924065 | ✅ | ✅ |
 | `eab8af9` | `nexus notify check` | (pushed together with `63c7a2d`; CI ran on the tip) | | |
 | `63c7a2d` | closure pass: fleet rescan results, restart drill, notification check | 47789207885 | ✅ | ✅ |
+| `9915363` | afternoon fixes: log isolation, approval content pin, scanner prerequisite, notification classification and receipts, wrapper trace | 47797485024 | ✅ | ✅ |
+| next | fleet freshness (D-09), evidence for `9915363` and scan #132 | checked after the push, reported in the session | | |
 
 ## Local gates on the working tree before the afternoon commit (2026-12-07)
 
@@ -19,7 +21,7 @@ results is checked the same way; its own result is given in the session report.
 |---|---|
 | `ruff check backend tests` | clean |
 | `pyright` | 0 errors |
-| `pytest` (default markers) | 430 passed, 5 deselected |
+| `pytest` (default markers) | 431 passed, 5 deselected |
 | `pytest -m docker` | 4 passed |
 | `pytest -m live` | 1 passed (read-only GitHub) |
 | `gitleaks git .` / `gitleaks dir docs` | no unreviewed leaks |

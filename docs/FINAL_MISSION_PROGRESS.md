@@ -74,7 +74,8 @@ Times are IST (UTC+5:30) unless marked UTC.
 | D-04 | notifications | Low | A Telegram 200 without `ok`/`message_id` counted as sent | fake 200 `{"ok": true}` | requires `message_id`; receipt `telegram message_id N` | `test_telegram_failures_are_classified` (5 cases) | no | tests |
 | D-05 | scheduler | Medium | The sign-in health check after the real restart ended 0xC000013A and left no trace | real restart 2026-12-07 13:14 | wrapper writes JSON `start`/`end` lines with the exit code | `test_wrapper_leaves_a_trace_when_windows_stops_the_run`, manual run in a scratch root | the next restart | open until the next restart |
 | D-06 | docs / secrets | Low | SECURITY_AUDIT.md quoted the synthetic AWS-style key; gitleaks full history: 1 unreviewed hit | `gitleaks git .` | literal removed; old fingerprint reviewed in `.gitleaksignore` | `gitleaks git .`: no leaks | no | 15:27 scan clean |
-| D-08 | scanner | High (wrong finding) | When the Python tool install failed, the test step still ran and "No module named pytest" became a high `test-failure` against the scanned repository (NEXUS scan #131, finding #3118). The test step depended only on the deps group. | scan with `python-tools` timing out | the test step `needs` the tools group; output showing the tool is missing makes the step "scanner tool unavailable" (not parsed, not covered); tools install limit 300 → 600 s | two tests in `test_scan_coverage.py` (both fail on the old code) | no | 430 passed; NEXUS rescan after the push |
+| D-08 | scanner | High (wrong finding) | When the Python tool install failed, the test step still ran and "No module named pytest" became a high `test-failure` against the scanned repository (NEXUS scan #131, finding #3118). The test step depended only on the deps group. | scan with `python-tools` timing out | the test step `needs` the tools group; output showing the tool is missing makes the step "scanner tool unavailable" (not parsed, not covered); tools install limit 300 → 600 s | two tests in `test_scan_coverage.py` (both fail on the old code) | no | 431 passed; NEXUS rescan after the push |
+| D-09 | fleet | Low | A scan of a newer head than the inventory's `last_commit_sha` (set by the last discovery) was shown as `outdated` | push, then scan without a discovery: NEXUS scan #132 | a completed scan records the head it cloned as the latest commit | `test_scan_of_a_newer_head_than_the_inventory_is_fresh_not_outdated` (fails on the old code) | no | test |
 | D-07 | acceptance docs | Low | Matrix row 41 still said 411 tests; row 47 named an older commit | read the matrix | updated | n/a | no | this pass |
 
 Not defects (checked):
@@ -88,12 +89,22 @@ Not defects (checked):
 |---|---|
 | ruff | clean |
 | pyright | 0 errors |
-| pytest (default) | **430 passed**, 5 deselected |
+| pytest (default) | **431 passed**, 5 deselected |
 | pytest -m docker | 4 passed (real sandbox) |
 | pytest -m live | 1 passed (read-only GitHub) |
 | gitleaks (history and working tree) | no unreviewed leaks |
 | pip-audit (runtime deps) | no known vulnerabilities |
 | npm audit (dashboard, prod and all) | 0 vulnerabilities |
+
+## 2026-12-07 15:46: after the fix commit
+
+- `9915363` pushed; CI run 47797485024: backend ✅, dashboard ✅.
+- Receipt column applied to the live database through the normal additive path
+  (`nexus doctor --no-probe`); audit chain OK, 543 entries.
+- NEXUS scan #132 of `9915363`: succeeded, 100 %, high confidence; #3118 `fixed`.
+  First live dependency-cache hits: python-tools 50.9 s (was a 300 s timeout), dashboard
+  npm install 44.8 s (was 409.6 s).
+- D-09 found and fixed (next commit).
 
 ## Still open after this pass
 

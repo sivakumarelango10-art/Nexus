@@ -33,7 +33,7 @@ the reason, never skipped silently. While a scan worker holds `.venv\Scripts\nex
 | Suite | Result |
 |---|---|
 | ruff, pyright | clean |
-| pytest | **430 passed**, 5 deselected (1 live, 4 docker); 2026-12-07 afternoon. `-m docker`: 4 passed; `-m live`: 1 passed |
+| pytest | **431 passed**, 5 deselected (1 live, 4 docker); 2026-12-07 afternoon. `-m docker`: 4 passed; `-m live`: 1 passed |
 | pytest -m docker | **4 passed** |
 | pytest -m live | **1 passed** (read-only calls to the owner's GitHub account) |
 | ESLint, tsc | clean |

@@ -35,7 +35,7 @@ earlier stage-by-stage record is in [IMPLEMENTATION_TRACKER](IMPLEMENTATION_TRAC
 | 13 | Quota scope `provider` kept; no key rotation to get around limits | ✅ real | setting unchanged; `test_429_never_rotates_to_another_project_or_account_by_default` |
 | 14 | Project creator: templates install, build and test | ✅ real (sandbox) | `pytest -m docker`: 4 passed; a broken Node test script found and fixed |
 | 15 | Project creator: create a real repository | 🔒 blocked (owner decision) | approval #3 (`create_repo`, private `mindvault-cli`, 9 starter files, no secrets found, name free on GitHub) is pending, expires 2026-12-14 03:07 UTC. Content reviewed 2026-12-07: 1,476 bytes, gitleaks clean, manifest SHA-256 `625f5930…e992b6` ([FINAL_COMPLETION_REPORT §F](FINAL_COMPLETION_REPORT.md)). New approvals now pin this hash (S-2) |
-| 16 | Shared dependency cache, size cap enforced | ✅ real + ✅ tested | live hit 12.1 s → 5.4 s; cap after every cycle (`test_unattended_cycle.py`) |
+| 16 | Shared dependency cache, size cap enforced | ✅ real + ✅ tested | live hit 12.1 s → 5.4 s; first hits in the live database 2026-12-07 (NEXUS scan #132: npm install 409.6 s → 44.8 s, Python tools timeout → 50.9 s); cap after every cycle (`test_unattended_cycle.py`) |
 | 17 | 3D command centre shows real backend state live | ✅ real API, seeded data | Workflow O e2e test; gate 10 ([3D_COMMAND_CENTRE §4](3D_COMMAND_CENTRE.md)) |
 | 18 | UI gates: zero console errors, CLS 0, WebGL loss recovery, reduced motion, axe | ✅ real (Chromium) | `npm run e2e`; result in [TESTING_AND_QA §2](TESTING_AND_QA.md) |
 | 19 | Frame-time budget on the target GPU | ✅ real | gate 7: p95 16.80 ms at tier medium on this PC, 2026-12-07 |
@@ -77,7 +77,7 @@ earlier stage-by-stage record is in [IMPLEMENTATION_TRACKER](IMPLEMENTATION_TRAC
 | # | Gate | Status | Result |
 |---|---|---|---|
 | 40 | ruff, pyright | ✅ | clean |
-| 41 | pytest (unit + integration) | ✅ | 430 passed, 5 deselected (marker tests, below) |
+| 41 | pytest (unit + integration) | ✅ | 431 passed, 5 deselected (marker tests, below) |
 | 42 | pytest -m docker | ✅ | 4 passed (re-run 2026-12-07 afternoon) |
 | 43 | pytest -m live | ✅ | 1 passed (read-only GitHub calls) |
 | 44 | ESLint, tsc, vitest, production build | ✅ | clean; 18 passed |

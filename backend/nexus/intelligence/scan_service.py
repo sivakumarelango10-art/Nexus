@@ -291,6 +291,11 @@ def scan_repository(settings: Settings, db: Database, full_name: str, *, deep: b
         if status in ("succeeded", "partial"):
             repo_row.health_score = score
             repo_row.last_scanned_at = datetime.now(UTC)
+            if head_sha:
+                # the clone just fetched the default branch: a newer observation than the last
+                # discovery, so the fleet must not call this scan "outdated" against an older
+                # inventory value (seen on NEXUS: scan of the newest push shown as outdated)
+                repo_row.last_commit_sha = head_sha
         elif status == "empty":  # checked: the daily planner moves on to other repositories
             repo_row.health_score = None
             repo_row.last_scanned_at = datetime.now(UTC)

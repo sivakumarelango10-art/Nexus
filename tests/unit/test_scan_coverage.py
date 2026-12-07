@@ -379,3 +379,33 @@ def test_missing_test_runner_is_recorded_as_not_run_not_as_a_failing_suite(
     out = scan_service.analyze_tree(settings_for(tmp_path), _python_project(tmp_path), True,
                                     sandbox=box)
     assert [f.rule for f in out.findings if f.tool == "pytest"] == ["test-failure"]
+
+
+def test_scan_of_a_newer_head_than_the_inventory_is_fresh_not_outdated(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # NEXUS scan #132 cloned the newest push, but the inventory still held the commit from the
+    # last discovery, so the fleet showed the brand-new scan as "outdated".
+    from nexus.intelligence.fleet import fleet_status
+
+    settings, db = _empty_repo_db(tmp_path, size_kb=512)
+    with db.session() as s:
+        repo = s.get(Repository, 7)
+        assert repo is not None
+        repo.last_commit_sha = "old0000"
+    monkeypatch.setattr(scan_service, "ensure_clone",
+                        lambda *_a, **_k: SimpleNamespace(head_sha="new1111", path=tmp_path))
+    monkeypatch.setattr(scan_service, "analyze_tree", _fake_analysis(FULL, []))
+    report = scan_service.scan_repository(settings, db, "o/blank")
+    assert report.status == "succeeded"
+    (row,) = fleet_status(db)["repositories"]
+    assert row["state"] == "fresh" and row["behind_head"] is False
+    with db.session() as s:
+        repo = s.get(Repository, 7)
+        assert repo is not None and repo.last_commit_sha == "new1111"
+    # discovery later reporting a newer commit makes it outdated again
+    with db.session() as s:
+        repo = s.get(Repository, 7)
+        assert repo is not None
+        repo.last_commit_sha = "newer22"
+    (row,) = fleet_status(db)["repositories"]
+    assert row["state"] == "outdated"

@@ -20,9 +20,9 @@ exercised on this PC.
 
 Earlier today: the fleet rescan (27/27 jobs succeeded) and a simulated restart drill.
 This afternoon: Windows restarted for real at 13:14 (not caused by NEXUS), and the 23 recovery
-checks were run on that boot. 22 passed; the sign-in health check did not (below). Seven defects
+checks were run on that boot. 22 passed; the sign-in health check did not (below). Eight defects
 were found and fixed with regression tests ([FINAL_MISSION_PROGRESS](FINAL_MISSION_PROGRESS.md),
-D-01 to D-06 and D-08):
+D-01 to D-06, D-08, D-09):
 - the test suite was writing into the live log;
 - a `create_repo` approval pinned the name but not the content;
 - SMTP 5xx answers were retried;
@@ -30,7 +30,8 @@ D-01 to D-06 and D-08):
 - the task wrapper left no trace when stopped;
 - a doc quoted the synthetic test key;
 - the scanner blamed a repository for its own failed tool install: NEXUS self-scan #131
-  got a false high `test-failure`.
+  got a false high `test-failure`. Rescan #132 of the fix: succeeded, 100 %;
+- a scan of a newer commit than the inventory knew was shown as `outdated` (D-09).
 
 Still open, and why:
 
@@ -65,7 +66,7 @@ and links: [ACCEPTANCE_MATRIX](ACCEPTANCE_MATRIX.md).
 | 13 | No quota evasion (`provider` scope) | yes | `test_429_never_rotates…` | setting unchanged | quota groups: owner decision | ✅ |
 | 14 | Project templates install, build, test | yes | `pytest -m docker` 4 passed | real sandbox | — | ✅ |
 | 15 | Create a real repository | yes | `test_creator.py` (fake GitHub) | approval #3 requested, pending (section F) | **owner decision** | 🔒 |
-| 16 | Dependency cache with size cap | yes | `test_depcache.py`, `test_unattended_cycle.py` | 12.1 s → 5.4 s hit (separate run) | no scan in the live database has used it yet (D) | ✅ |
+| 16 | Dependency cache with size cap | yes | `test_depcache.py`, `test_unattended_cycle.py` | 12.1 s → 5.4 s hit (separate run); live: NEXUS scan #132, npm 409.6 s → 44.8 s, Python tools 50.9 s | — | ✅ |
 | 17 | 3D centre shows live backend state | yes | Workflow O e2e, gate 10 | real API, seeded data | — | ✅ |
 | 18 | UI gates (errors, CLS, WebGL loss, reduced motion, axe) | yes | 48 Playwright tests | Chromium on this PC | — | ✅ |
 | 19 | Frame-time budget | yes | gate 7 | p95 16.80 ms | — | ✅ |
@@ -102,7 +103,7 @@ documented expectation (health check result 0 at sign-in) was not met.
 
 | Suite | Result |
 |---|---|
-| Backend tests (`pytest`) | **430 passed**, 0 failed; 5 deselected by marker and run separately (afternoon pass) |
+| Backend tests (`pytest`) | **431 passed**, 0 failed; 5 deselected by marker and run separately (afternoon pass) |
 | Sandbox tests (`pytest -m docker`) | **4 passed** (afternoon pass) |
 | Live GitHub (`pytest -m live`) | **1 passed** (afternoon pass) |
 | Frontend unit (vitest) | **18 passed** (3 files; release pass, dashboard unchanged since) |
@@ -138,7 +139,7 @@ need the owner's GitHub login or Docker out of the default run.
 | Memory | 16 entries, all embedded; 5 recalled by later goals |
 | Project creation | approval #3 requested by the weekly job; templates verified in the sandbox |
 | 3D live data | Workflow O: an API stop/resume moved the avatar over SSE with no page navigation |
-| Dependency cache | 0 hits / 0 misses in the live database: the rescan worker started (09:28 IST) before the cache was committed (09:47). The 2026-12-08 cycle will be the first live use. |
+| Dependency cache (afternoon) | first live use: NEXUS scan #131 missed (2 keys), #132 hit both. npm install 409.6 s → 44.8 s; Python tools 300 s timeout → 50.9 s |
 
 ## E. Security report
 

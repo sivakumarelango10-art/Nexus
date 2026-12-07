@@ -18,6 +18,8 @@ release is in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 - Scanner: when the Python tool install fails, the test step is skipped instead of reporting
   "No module named pytest" as a failing test suite of the scanned repository. A step whose
   own tool is missing is recorded as not run. The tool install limit goes from 300 s to 600 s.
+- Fleet: a completed scan records the commit it cloned, so a scan of a newer push than the last
+  discovery is no longer shown as `outdated`.
 - Scheduled-task wrapper: writes JSON `start`/`end` lines (with the exit code) to
   `scheduler.log`, so a run that Windows stops still leaves a trace.
 
