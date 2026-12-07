@@ -38,7 +38,7 @@ password must be rotated by the owner and the channel re-tested (`SECURITY_REPOR
 | UI-15 | No console errors or unhandled exceptions | ✅ | every e2e test fails on any console error |
 | UI-16 | No horizontal overflow | ✅ | overflow gate at 6 sizes (found and fixed two at 390 px) |
 | UI-17 | No layout shift | ✅ | CLS 0 on all 10 routes (found and fixed on `/integrations`) |
-| UI-18 | 3D performance meets the measured target | ✅ | RTX A2000, high tier: p95 16.70 ms, 113 draw calls (`PERFORMANCE_REPORT.md`). One ~0.9 s pause when stepping up to high |
+| UI-18 | 3D performance meets the measured target | ✅ | RTX A2000, high tier: p95 16.70 ms, 113 draw calls (`PERFORMANCE_REPORT.md`). Stepping up to high: no shader compiled at the switch, one frame of ~0.13 s (was ~0.9 s) |
 | UI-19 | No leaks during long-duration tests | ✅ | 10-minute soak on the A2000 (`npm run e2e:soak`): 39 laps, 234 station visits; JS heap after GC 23.1 → 23.1 MB, geometries 79 → 79, textures 31 → 31, shader programs 41 → 41, DOM nodes 152 → 152 (`PERFORMANCE_REPORT.md`) |
 | UI-20 | Visual review and screenshot evidence | ✅ | `THREE_D_VISUAL_AUDIT.md`, `evidence/*.jpg` |
 | UI-21 | Integrations show real status and receipts | ✅ | e2e "integrations: a real test call…"; unprobed checks show "not checked" |

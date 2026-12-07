@@ -46,6 +46,7 @@ test touched the owner's database, sent a real notification, or stopped the owne
 | CLS on `/integrations` (0.0018, then 0.0012) | panels changed height while loading; then the AI notes moved when the provider table arrived | fixed-height panel bodies; AI body swapped in one step |
 | Overflow at 390×844 | `/notifications` header button 127 px off screen; top-bar text overlap | wrapping headers; tighter top bar under 480 px |
 | Perf on the A2000 | the high tier was unreachable (vsync-capped frame time) | step up after holding budget; ceiling after a failed trial |
+| Perf on the A2000 | stepping up to high froze the scene for ~0.9 s (shaders compiled on the spot) | shader warm-up before the switch; now 0 shaders compiled, ~0.13 s; gated |
 | Visual review | unprobed Docker check shown as "ok"; vault view blocked by the core; "not checked" pill truncated | "not checked" status; off-axis vault camera; wider status column |
 
 ## Live checks on the owner's machine

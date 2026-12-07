@@ -2,7 +2,8 @@
 
 import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import { Bloom, EffectComposer, SMAA, Vignette } from "@react-three/postprocessing";
-import { Component, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Component, Suspense, useEffect, useMemo, useRef, useState, type ReactNode,
+  type RefObject } from "react";
 import * as THREE from "three";
 import { nextTier, TIER_SETTINGS, type TierState } from "@/lib/quality";
 import { cameraFor, STATIONS, stationActivity, type Station } from "@/lib/scene-map";
@@ -68,9 +69,13 @@ function buildStream(count: number) {
 
 const TMP_COLOR = new THREE.Color();
 
+/** Allocated once at the largest tier's size; a tier change only moves the draw range. Rebuilding
+ *  it would dispose the old material first, release its shader and compile it again. */
+const MAX_PARTICLES = Math.max(...Object.values(TIER_SETTINGS).map((t) => t.particles));
+
 function DataStream({ count, station }: { count: number; station: Station }) {
   const ref = useRef<THREE.Points>(null);
-  const stream = useMemo(() => buildStream(count), [count]);
+  const stream = useMemo(() => buildStream(MAX_PARTICLES), []);
   useEffect(() => () => {
     stream.geometry.dispose();
     stream.material.dispose();
@@ -78,6 +83,7 @@ function DataStream({ count, station }: { count: number; station: Station }) {
   useFrame(({ clock }, delta) => {
     const p = ref.current;
     if (!p) return;
+    p.geometry.setDrawRange(0, count);
     const [x, , z] = STATIONS[station].position;
     const k = 1 - Math.exp(-delta * 3);
     p.position.x += (x - p.position.x) * k;
@@ -193,6 +199,124 @@ function FrameMonitor({ onSample }: { onSample: (ms: number) => void }) {
   return null;
 }
 
+/** three.js removed PCFSoftShadowMap (it swaps in PCFShadowMap at the first shadow render), so
+ *  ask for PCFShadowMap directly: the warmed shaders then match the ones the switch uses. */
+const SHADOWS = { type: THREE.PCFShadowMap };
+const SHADOW_SIDE: Record<number, THREE.Side> = { [THREE.FrontSide]: THREE.BackSide,
+  [THREE.BackSide]: THREE.FrontSide, [THREE.DoubleSide]: THREE.DoubleSide };
+
+/** Stand-ins for the shadow pass: one object per depth-shader variant the real pass will need
+ *  (plain, skinned or instanced; material side; receiveShadow), sharing the real geometry and
+ *  drawn with the same MeshDepthMaterial setup as three's WebGLShadowMap. Its materials are
+ *  never disposed: disposing would release the very programs this compiles. */
+function shadowPassProxies(scene: THREE.Object3D): THREE.Group {
+  const group = new THREE.Group();
+  const seen = new Set<string>();
+  scene.traverse((o) => {
+    const mesh = o as THREE.Mesh;
+    if (!mesh.isMesh || !mesh.castShadow || !mesh.visible) return;
+    const material = (Array.isArray(mesh.material) ? mesh.material[0] : mesh.material) as
+      THREE.Material | undefined;
+    if (!material) return;
+    const side = material.shadowSide ?? SHADOW_SIDE[material.side] ?? THREE.BackSide;
+    const skinned = (mesh as THREE.SkinnedMesh).isSkinnedMesh === true;
+    const instanced = (mesh as THREE.InstancedMesh).isInstancedMesh === true;
+    const key = `${skinned}|${instanced}|${side}|${mesh.receiveShadow}|${
+      Object.keys(mesh.geometry.morphAttributes).length > 0}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const depth = new THREE.MeshDepthMaterial({ side });
+    let proxy: THREE.Mesh;
+    if (skinned) {
+      const real = mesh as THREE.SkinnedMesh;
+      const sk = new THREE.SkinnedMesh(real.geometry, depth);
+      sk.bind(real.skeleton, real.bindMatrix);
+      proxy = sk;
+    } else if (instanced) {
+      const real = mesh as THREE.InstancedMesh;
+      const im = new THREE.InstancedMesh(real.geometry, depth, real.count);
+      im.instanceMatrix = real.instanceMatrix;
+      im.instanceColor = real.instanceColor;
+      proxy = im;
+    } else {
+      proxy = new THREE.Mesh(mesh.geometry, depth);
+    }
+    proxy.receiveShadow = mesh.receiveShadow;
+    group.add(proxy);
+  });
+  return group;
+}
+
+/** Compiles the shader variants that real-time shadows need, in the background, before the
+ *  quality tier turns shadows on. Turning them on otherwise recompiles every material in one
+ *  frame (measured: ~0.9 s on the RTX A2000). compileAsync uses KHR_parallel_shader_compile;
+ *  each material keeps every program it has compiled, so the later switch finds them ready.
+ *  Programs are keyed by the render target too: the scene is drawn into the post-processing
+ *  buffer (no tone mapping, linear colour), so the warm-up compiles into a render target.
+ *  The shadow pass's own depth shaders are compiled through stand-ins (shadowPassProxies).
+ *  The renderer and light are changed only for the synchronous part of the call. */
+function ShaderWarmup({ keyLight, onReady }: {
+  keyLight: RefObject<THREE.DirectionalLight | null>; onReady: () => void;
+}) {
+  const get = useThree((s) => s.get);
+  useEffect(() => {
+    let cancelled = false;
+    const { gl, scene, camera } = get();
+    const light = keyLight.current;
+    const before = { enabled: gl.shadowMap.enabled, type: gl.shadowMap.type,
+      cast: light?.castShadow ?? false };
+    const previousTarget = gl.getRenderTarget();
+    const target = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType });
+    let compiled: Promise<unknown> = Promise.resolve();
+    try {
+      gl.setRenderTarget(target);
+      gl.shadowMap.enabled = true;
+      gl.shadowMap.type = SHADOWS.type;
+      if (light) light.castShadow = true;
+      const main = gl.compileAsync(scene, camera);
+      // the shadow pass draws without a scene, so without fog
+      const fog = scene.fog;
+      scene.fog = null;
+      const proxies = shadowPassProxies(scene);
+      let hemi: THREE.Light | undefined;
+      scene.traverse((o) => { if ((o as THREE.HemisphereLight).isHemisphereLight) hemi ??= o as THREE.Light; });
+      try {
+        const steady = gl.compileAsync(proxies, camera, scene);
+        // First frame after the switch: three renders the shadow map before it updates the
+        // lights, so that pass still sees 0 directional shadows while shadows are on. A
+        // hemisphere light flagged castShadow reproduces exactly that (it fills the shadow
+        // list but is never counted as a shadow light).
+        let first: Promise<unknown> = Promise.resolve();
+        if (light && hemi) {
+          light.castShadow = false;
+          hemi.castShadow = true;
+          try {
+            first = gl.compileAsync(proxies, camera, scene);
+          } finally {
+            hemi.castShadow = false;
+            light.castShadow = true;
+          }
+        }
+        compiled = Promise.all([main, steady, first]);
+      } finally {
+        scene.fog = fog;
+      }
+    } finally {
+      gl.shadowMap.enabled = before.enabled;
+      gl.shadowMap.type = before.type;
+      if (light) light.castShadow = before.cast;
+      gl.setRenderTarget(previousTarget);
+    }
+    const done = () => {
+      target.dispose();
+      if (!cancelled) onReady();
+    };
+    compiled.then(done, done);
+    return () => { cancelled = true; };
+  }, [get, keyLight, onReady]);
+  return null;
+}
+
 class AvatarBoundary extends Component<{ fallback: ReactNode; children: ReactNode },
   { failed: boolean }> {
   state = { failed: false };
@@ -224,6 +348,30 @@ export default function Scene({ agent, agentStation, routeStation, state, reduce
   const [tierState, setTierState] = useState<TierState>({ tier: "medium", belowSince: null,
     aboveSince: null });
   const tier = TIER_SETTINGS[tierState.tier];
+  // the tier logic runs once a second from FrameMonitor; refs keep it out of render
+  const tierRef = useRef(tierState);
+  const warm = useRef<"idle" | "warming" | "ready">("idle");
+  const [warming, setWarming] = useState(false);
+  const keyLight = useRef<THREE.DirectionalLight>(null);
+  const onSample = (ms: number) => {
+    const current = tierRef.current;
+    const next = nextTier(current, ms, performance.now());
+    if (TIER_SETTINGS[next.tier].shadows && !TIER_SETTINGS[current.tier].shadows
+      && warm.current !== "ready") {
+      // hold the current tier (its timers too) until the shadow shaders are compiled
+      if (warm.current === "idle") {
+        warm.current = "warming";
+        setWarming(true);
+      }
+      return;
+    }
+    tierRef.current = next;
+    setTierState(next);
+  };
+  const onWarm = useMemo(() => () => {
+    warm.current = "ready";
+    setWarming(false);
+  }, []);
   const [hidden, setHidden] = useState(false);
   const pulses = usePulses(state);
   const activity = useMemo(() => stationActivity(state), [state]);
@@ -266,7 +414,7 @@ export default function Scene({ agent, agentStation, routeStation, state, reduce
       className="scene-canvas"
       data-tier={tierState.tier}
       dpr={[1, tier.dpr]}
-      shadows={tier.shadows}
+      shadows={tier.shadows ? SHADOWS : false}
       frameloop={paused || hidden ? "never" : "always"}
       gl={{ antialias: false, powerPreference: "high-performance", alpha: false,
         stencil: false }}
@@ -287,7 +435,7 @@ export default function Scene({ agent, agentStation, routeStation, state, reduce
       <color attach="background" args={["#04070d"]} />
       <fog attach="fog" args={["#04070d", 11, 26]} />
       <hemisphereLight args={["#9ecbff", "#0b1220", 0.55]} />
-      <directionalLight position={[4, 8, 6]} intensity={1.6} castShadow={tier.shadows}
+      <directionalLight ref={keyLight} position={[4, 8, 6]} intensity={1.6} castShadow={tier.shadows}
         shadow-mapSize={[2048, 2048]} shadow-camera-left={-7} shadow-camera-right={7}
         shadow-camera-top={7} shadow-camera-bottom={-7} shadow-bias={-0.0004} />
       <directionalLight position={[-5, 4, -7]} intensity={0.9} color="#6d8cff" />
@@ -317,7 +465,8 @@ export default function Scene({ agent, agentStation, routeStation, state, reduce
       )}
       <Pulses pulses={pulses} />
       <CameraRig station={routeStation} reduced={reduced} />
-      <FrameMonitor onSample={(ms) => setTierState((s) => nextTier(s, ms, performance.now()))} />
+      <FrameMonitor onSample={onSample} />
+      {warming && <ShaderWarmup keyLight={keyLight} onReady={onWarm} />}
       {tier.bloom && (
         <EffectComposer multisampling={0}>
           <Bloom luminanceThreshold={0.6} luminanceSmoothing={0.2} intensity={0.9} mipmapBlur />

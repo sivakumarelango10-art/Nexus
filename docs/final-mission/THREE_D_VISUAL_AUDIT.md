@@ -36,5 +36,5 @@ no private repository appears in this public repository.
 - The avatar is a stylised android with rigid armour segments, not a photoreal human. Fingers
   do not move.
 - The 2D fallback map shows the same stations and data but none of the 3D detail.
-- Stepping up to the high tier causes one ~0.9 s pause about 10 s after load (shader
-  compilation for real-time shadows). See `PERFORMANCE_REPORT.md`.
+- Stepping up to the high tier costs one frame of about 0.13 s, about 10 s after load (it was
+  about 0.9 s before the shader warm-up). See `PERFORMANCE_REPORT.md`.

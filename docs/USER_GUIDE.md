@@ -56,7 +56,7 @@ something needs you, such as approvals waiting or an engaged emergency stop.
   page. The list also shows each station's live detail as text.
 - The scene picks its quality by itself: it starts at medium, moves up to high (real-time
   shadows, more particles) if your GPU holds 60 frames per second for 10 seconds, and moves
-  down if it cannot. The step up can cause one short pause.
+  down if it cannot. The step up can cause one barely visible hitch (about a tenth of a second).
 - Without WebGL, or while the graphics driver recovers from a reset, you get a 2D map with
   the same information. With "reduce motion" turned on in Windows, the avatar holds its pose
   and transitions are cut to 150 ms or less.

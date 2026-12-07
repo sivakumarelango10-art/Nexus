@@ -8,7 +8,49 @@ test("gate 7: p95 frame time within budget", async ({ page, consoleErrors }) => 
   await ready(page);
   const mode = await page.locator(".stage").getAttribute("data-mode");
   test.skip(mode !== "3d", "no hardware WebGL in this browser session");
-  await page.waitForTimeout(20_000); // the quality tier may step up after 10 s holding budget
+  // The tier may step up after 10 s holding the budget. Watch every frame across that switch:
+  // its shaders are compiled in advance (ShaderWarmup), so the switch must compile none and
+  // must not freeze the scene (it took ~0.9 s before the warm-up existed).
+  const sw = await page.evaluate(() => new Promise<{ at: number; before: number; after: number;
+    worst: number } | null>((resolve) => {
+    const canvas = document.querySelector("canvas") as HTMLCanvasElement;
+    const tierOf = () => document.querySelector("[data-tier]")?.getAttribute("data-tier");
+    const start = performance.now();
+    let last = start;
+    let tier = tierOf();
+    let programs = Number(canvas.dataset.programs);
+    let found: { at: number; before: number; after: number; worst: number } | null = null;
+    const tick = (t: number) => {
+      const d = t - last;
+      last = t;
+      if (!found && tierOf() !== tier) {
+        tier = tierOf();
+        // the count is published once a second, before the tier change commits: it already
+        // includes the warmed programs, and not yet anything the switch compiles
+        programs = Number(canvas.dataset.programs);
+        found = { at: (t - start) / 1000, before: programs, after: programs, worst: 0 };
+      }
+      if (found && t - start - found.at * 1000 < 2500) found.worst = Math.max(found.worst, d);
+      if (!found) programs = Number(canvas.dataset.programs);
+      if (found && t - start - found.at * 1000 > 2500) {
+        found.after = Number(canvas.dataset.programs);
+        resolve(found);
+        return;
+      }
+      if (t - start > 28_000) resolve(found);
+      else requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }));
+  if (sw) {
+    console.log(`tier switch at ${sw.at.toFixed(1)} s: worst frame ${sw.worst.toFixed(0)} ms; ` +
+      `shader programs ${sw.before} -> ${sw.after}`);
+    expect(sw.after, "shaders compiled at the tier switch").toBeLessThanOrEqual(sw.before);
+    expect(sw.worst, "frame time across the tier switch").toBeLessThan(250);
+  } else {
+    console.log("no tier switch within 28 s");
+  }
+  await page.waitForTimeout(1500);
   const frames: number[] = await page.evaluate(() => new Promise((resolve) => {
     const out: number[] = [];
     let last = performance.now();

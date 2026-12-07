@@ -43,7 +43,8 @@ The steps for each are in `SESSION_HANDOVER.md`. No `v0.1.0` tag was created.
 
 ## Known limits (not hidden)
 
-- Stepping up to the high tier causes one ~0.9 s pause per session (shadow shader compile).
+- Stepping up to the high tier costs one frame of about 0.13 s per session (was about 0.9 s;
+  the shaders are now compiled in advance, the rest is the graphics driver's first draw).
 - Integrations are configured in the terminal, not in the browser (a security decision).
 - The avatar is a stylised android with static fingers.
 - No recorded screen-reader session; accessibility evidence is automated.
