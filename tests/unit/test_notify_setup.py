@@ -52,6 +52,13 @@ def test_update_env_refuses_secrets_and_injection(tmp_path: Path,
         update_env(tmp_path / ".env", values)
 
 
+def test_update_env_keeps_lf_files_lf(tmp_path: Path) -> None:
+    env = tmp_path / ".env"
+    env.write_bytes(b"A=1\n")
+    update_env(env, {"B": "2"})
+    assert env.read_bytes() == b"A=1\nB=2\n"
+
+
 def test_full_setup_stores_secrets_hidden_and_records_arrival(tmp_path: Path) -> None:
     (tmp_path / ".env").write_text("OTHER=1\n", encoding="utf-8")
     script = Script(

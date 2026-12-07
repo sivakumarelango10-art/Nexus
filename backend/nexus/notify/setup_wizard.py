@@ -34,16 +34,16 @@ def update_env(path: Path, values: Mapping[str, str]) -> None:
             raise SetupError(f"refusing to write an unsafe value for {key}")
         if key in (SMTP_PASSWORD, TELEGRAM_TOKEN):
             raise SetupError(f"{key} is a secret and never goes into .env")
-    text = path.read_text(encoding="utf-8-sig") if path.exists() else ""
-    newline = "\r\n" if "\r\n" in text else "\n"
-    lines = text.splitlines()
+    raw = path.read_bytes() if path.exists() else b""
+    newline = "\r\n" if b"\r\n" in raw else "\n"  # keep the file's own line endings
+    lines = raw.decode("utf-8-sig").splitlines()
     pending = dict(values)
     for i, line in enumerate(lines):
         m = _KEY.match(line)
         if m and m.group(1) in pending:
             lines[i] = f"{m.group(1)}={pending.pop(m.group(1))}"
     lines += [f"{k}={v}" for k, v in pending.items()]
-    path.write_text(newline.join(lines) + newline, encoding="utf-8")
+    path.write_bytes((newline.join(lines) + newline).encode("utf-8"))
 
 
 @dataclass
