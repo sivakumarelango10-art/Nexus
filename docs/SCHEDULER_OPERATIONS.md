@@ -184,7 +184,14 @@ copy: its scratch folder has no backups, and its newest cycle was the injected i
 
 ### Verifying a real reboot
 
-Not done yet: it needs the owner to restart the PC. Plan, with nothing running that matters
+One real restart has been checked so far (2026-12-07 13:14, NEXUS idle). NEXUS came back intact,
+but the sign-in health check ended with 0xC000013A and left no output, so the check is not
+passed. Full record: [operations/REAL_REBOOT_VERIFICATION.md](operations/REAL_REBOOT_VERIFICATION.md).
+Since then `run_nexus_task.ps1` writes a JSON `start` line before each scheduled command and an
+`end` line with the exit code after it, in `data/logs/scheduler.log`: a run Windows stops leaves
+a `start` without an `end`.
+
+Plan for the next restart, with nothing running that matters
 (no cycle, no repair goal; check with `uv run nexus jobs` and `uv run nexus agents status`):
 
 1. Before: `uv run nexus backup`, `uv run nexus audit-verify` (note the entry count),
@@ -200,8 +207,11 @@ Not done yet: it needs the owner to restart the PC. Plan, with nothing running t
    ```powershell
    Get-ScheduledTask 'NEXUS AI health check' | Get-ScheduledTaskInfo
    ```
+   ```powershell
+   Get-Content F:\Nexus\data\logs\scheduler.log -Tail 5
+   ```
    Expect: database OK and the audit chain continuing from the noted count; the health-check task
-   ran at sign-in with result 0; API and dashboard up (`scripts\windows\start_nexus.ps1
+   ran at sign-in with result 0, with a `health-check` `start` and `end` (`"exit":0`) line; API and dashboard up (`scripts\windows\start_nexus.ps1
    -CheckOnly`); no job `running` without a live worker after its lease; the daily task still
    *Start only if on AC power*, next run 02:00.
 4. Optional, for leftover work: restart while `uv run nexus worker` is processing a scan, then

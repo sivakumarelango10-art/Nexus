@@ -208,3 +208,71 @@ block in `test_redaction.py`. The same items were reviewed in
 [SECURITY_AUDIT](SECURITY_AUDIT.md). They are left `open` for the owner to triage as false
 positives (`uv run nexus findings Nexus --triage ID --as false_positive --reason "test fixture"`);
 NEXUS does not triage on its own.
+
+## Afternoon verification, 2026-12-07
+
+Read from the live database and GitHub (read-only). No repository other than NEXUS was changed.
+
+**Fleet state:** 43 repositories: 38 fresh, 2 partial, 2 empty, 1 NEXUS (see below).
+0 failed, 0 inaccessible, 0 excluded.
+
+**Partial scans: the exact checks that did not complete**
+
+| Repository | Scan | Coverage | Check not completed | Reason class | What did complete |
+|---|---|---|---|---|---|
+| KalviLearn | #111 | 67 % | `node-test` timed out at the 900 s step limit | timeout. `npm test` runs `scripts/test-evaluation-pipeline.ts`, which drives the app's code-execution pipeline over Python/JS/C++/Java submissions in the network-less sandbox; where it stalls was not determined | install, Prisma generate, `tsc`, `npm audit`, secret scan |
+| Typing-Agent | #119 | 75 % | `python-deps` timed out at 900 s, so `pytest` was skipped as its prerequisite | missing dependencies: PaddlePaddle, PaddleOCR, OpenCV and PySide6 are very large wheels | ruff, bandit, pip-audit, secret scan |
+
+These are justified limitations, not scanner errors. Raising the 900 s limit would slow every
+cycle for two repositories; that is the owner's call.
+
+**Empty repositories:** both have no commits. GitHub answers HTTP 409 "Git Repository is empty"
+on `/commits` (checked 2026-12-07). They are public and accessible: genuinely empty, not
+misclassified.
+
+**Known findings, re-checked:** Qraftly #1518 `fixed`; Storeside #1604, #1605, #1606 `fixed`,
+with #3104/#3105 open at low/probable; Theervu AI #1607 open. The scan copy still has no source
+file importing `@prisma/client`, no script calling Prisma, and a schema with 0 models.
+**Recommendation (proposal only): A**, remove both Prisma packages. Theervu AI was not touched.
+
+### NEXUS self-scan #131 (commit `63c7a2d`): a scanner defect, fixed
+
+The scan finished `partial` (71 %, health 34). Investigating it found a NEXUS scanner defect
+(D-08 in [FINAL_MISSION_PROGRESS](FINAL_MISSION_PROGRESS.md)):
+
+- `python-tools` (installs ruff, bandit, pip-audit and pytest) timed out at its 300 s limit.
+  It had taken 50 s in scan #113. The other network step was slow too (`python-deps` 266 s
+  against 51 s) while Docker and its other containers were starting, so the slow part was the
+  link or the machine's load, not the new dependency cache (named Docker volumes, first use,
+  a miss).
+- ruff and bandit were correctly skipped. **pytest still ran**, printed
+  "No module named pytest", and became a **high `test-failure` finding (#3118) against
+  NEXUS**: an environment failure blamed on the repository.
+
+Fix (`scanners.py`, `scan_service.py`):
+- the test step also needs the tools step (`needs=`), so it is skipped when the tools step fails;
+- a step may declare output that means its own tool is missing; that step is logged as
+  "scanner tool unavailable", is never parsed into findings, and does not count as covered;
+- the tools install limit goes from 300 s to 600 s.
+
+Tests: `test_failed_tool_install_skips_the_test_run_instead_of_blaming_the_repository` and
+`test_missing_test_runner_is_recorded_as_not_run_not_as_a_failing_suite`. Both fail on the old
+code. #3118 stays in scan #131's history: findings are not overwritten.
+
+**The 9 high/critical secret-pattern results**, inspected one by one in scan #131 (same
+locations as #113). No values are reproduced here:
+
+| Finding (#131) | Location | Context | Classification |
+|---|---|---|---|
+| #3108 | `docs/SECURITY_AUDIT.md:58` | the audit quoting the synthetic AWS-style test key | documentation of a fixture; the literal was removed from the doc this afternoon |
+| #3109 | `tests/unit/test_finding_triage.py:46` | `test_database_urls_local_vs_remote`, host `localhost` | test value for the local-URL rule |
+| #3110 | `tests/unit/test_memory.py:113` | `test_paraphrases_are_folded_by_embedding`, host `db.internal` | fixture proving memory refuses secrets |
+| #3111 | `tests/unit/test_memory.py:114` | same test, synthetic AWS-style key | fixture (already reviewed in `.gitleaksignore`) |
+| #3112 | `tests/unit/test_memory.py:130` | `test_placeholder_passwords_are_not_secrets`, host `prod` | test value |
+| #3113 | `tests/unit/test_phase2_scanning.py:268` | `test_secret_scan_skips_documentation_database_urls`, host `db.internal` | test value written into a temporary file |
+| #3114, #3115 | `tests/unit/test_phase2_scanning.py:501–502` | `test_vendor_prefixed_placeholder_passwords_are_placeholders`, hosts `ep-x.neon.tech` and `prod` | test values (the test asserts they are *not* placeholders) |
+| #3116 | `tests/unit/test_redaction.py:28` | `test_private_key_block`, a PEM whose body is just `MIIE...` | truncated fixture, no key material |
+
+None is a real credential. They must stay detectable: these tests prove that the secret
+scanner and redaction catch exactly such strings. All are left `open` for the owner to triage
+(`uv run nexus findings Nexus --triage ID --as false_positive --reason "<why>"`), as before.

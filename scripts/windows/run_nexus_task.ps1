@@ -24,6 +24,15 @@ if (-not $Uv) {
 }
 $log = Join-Path $Root "data\logs\scheduler.log"
 New-Item -ItemType Directory -Force -Path (Split-Path $log) | Out-Null
+# One JSON line before and after the command (UTF-8, no BOM), so a run that Windows stops
+# early (sign-out, shutdown, time limit) still leaves a trace: a "start" with no "end".
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+function Write-Marker([string]$Phase, [hashtable]$Extra = @{}) {
+    $entry = @{ wrapper = $Phase; command = $Command; pid = $PID;
+                at = (Get-Date).ToString("o") } + $Extra
+    [IO.File]::AppendAllText($log, ($entry | ConvertTo-Json -Compress) + "`n", $utf8)
+}
+Write-Marker "start" @{ delay_s = $DelaySeconds }
 if ($DelaySeconds -gt 0) { Start-Sleep -Seconds $DelaySeconds }
 $env:PYTHONUTF8 = "1"
 $env:PYTHONIOENCODING = "utf-8"
@@ -38,4 +47,5 @@ $p = Start-Process -FilePath "cmd.exe" -ArgumentList $line -WorkingDirectory $Ro
     -WindowStyle Hidden -PassThru
 $null = $p.Handle  # makes ExitCode available after the process exits (PowerShell 5.1)
 $p.WaitForExit()
+Write-Marker "end" @{ exit = $p.ExitCode }
 exit $p.ExitCode

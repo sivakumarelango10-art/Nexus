@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import smtplib
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -214,9 +215,33 @@ def test_telegram_errors_never_contain_the_bot_token(tmp_path: Path,
     assert d.channel == "telegram" and d.status == "pending" and seen
     assert token not in (d.last_error or "") and "ConnectError" in (d.last_error or "")
     ok = channels_mod.TelegramChannel(settings, transport=httpx.MockTransport(
-        lambda r: httpx.Response(200, json={"ok": True})))
+        lambda r: httpx.Response(200, json={"ok": True, "result": {"message_id": 77}})))
     assert deliver_pending(db, settings, channels={"telegram": ok},
                            now=NOW + timedelta(minutes=2))["sent"] == 1
+    (d,) = deliveries(db)
+    assert d.status == "sent" and d.receipt == "telegram message_id 77"
+
+
+@pytest.mark.parametrize(("status", "body", "permanent"), [
+    (401, {"ok": False, "description": "Unauthorized"}, True),      # revoked / wrong token
+    (400, {"ok": False, "description": "chat not found"}, True),
+    (429, {"ok": False, "parameters": {"retry_after": 5}}, False),  # rate limited: later
+    (502, None, False),
+    (200, {"ok": True}, False),                                     # no message id: unproven
+])
+def test_telegram_failures_are_classified(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                          status: int, body: Any, permanent: bool) -> None:
+    settings, _db = make(tmp_path, NEXUS_TELEGRAM_CHAT_ID="42")
+    monkeypatch.setenv("NEXUS_TELEGRAM_BOT_TOKEN", "123456789:" + "Z9y8X7w6V5" * 4)
+    channel = channels_mod.TelegramChannel(settings, transport=httpx.MockTransport(
+        lambda r: httpx.Response(status, json=body) if body is not None
+        else httpx.Response(status, text="Bad Gateway")))
+    with pytest.raises(channels_mod.DeliveryError) as err:
+        channel.send(Notification(id=1, category="test", severity="INFO", title="t",
+                                  message="m", source="test", dedupe_key="k",
+                                  created_at=NOW, last_seen_at=NOW))
+    assert err.value.permanent is permanent
+    assert "Z9y8X7w6V5" not in str(err.value)
 
 
 def test_email_channel_sends_through_smtp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -245,9 +270,53 @@ def test_email_channel_sends_through_smtp(tmp_path: Path, monkeypatch: pytest.Mo
     row = Notification(id=7, category="backup_failed", severity="ERROR", title="Backup failed",
                        message="disk full", source="test", repository="o/r", job_id=3,
                        dedupe_key="k", created_at=NOW, last_seen_at=NOW)
-    channel.send(row)
+    receipt = channel.send(row)
     assert sent[0]["Subject"] == "NEXUS ERROR: Backup failed"
     assert "app-password" not in sent[0].as_string() and "o/r" in sent[0].get_content()
+    # an SMTP 250 proves the hand-over to the server, not that the mail reached the inbox
+    assert receipt is not None and "accepted" in receipt and "not confirmed" in receipt
+
+
+@pytest.mark.parametrize(("error", "permanent"), [
+    (smtplib.SMTPRecipientsRefused({"me@test": (550, b"no such user")}), True),
+    (smtplib.SMTPRecipientsRefused({"me@test": (451, b"greylisted")}), False),
+    (smtplib.SMTPSenderRefused(553, b"sender not allowed", "me@test"), True),
+    (smtplib.SMTPDataError(552, b"message too large"), True),
+    (smtplib.SMTPDataError(421, b"service not available"), False),
+    (smtplib.SMTPServerDisconnected("gone"), False),
+    (TimeoutError("timed out"), False),
+    (smtplib.SMTPAuthenticationError(535, b"bad credentials"), True),
+])
+def test_smtp_failures_are_classified(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                      error: Exception, permanent: bool) -> None:
+    settings, _db = make(tmp_path, NEXUS_SMTP_HOST="smtp.test", NEXUS_SMTP_USER="me@test",
+                         NEXUS_NOTIFY_EMAIL_TO="me@test")
+    monkeypatch.setenv("NEXUS_SMTP_PASSWORD", "app-password")
+
+    class FailingSMTP:
+        def __init__(self, host: str, port: int) -> None:
+            pass
+
+        def __enter__(self) -> FailingSMTP:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+        def login(self, user: str, password: str) -> None:
+            if isinstance(error, smtplib.SMTPAuthenticationError):
+                raise error
+
+        def send_message(self, msg: Any) -> None:
+            raise error
+
+    channel = channels_mod.EmailChannel(settings, smtp_factory=FailingSMTP)
+    with pytest.raises(channels_mod.DeliveryError) as err:
+        channel.send(Notification(id=1, category="test", severity="INFO", title="t",
+                                  message="m", source="test", dedupe_key="k",
+                                  created_at=NOW, last_seen_at=NOW))
+    assert err.value.permanent is permanent
+    assert "app-password" not in str(err.value) and "me@test" not in str(err.value)
 
 
 def test_only_enabled_channels_are_built_and_disabled_ones_never_send(tmp_path: Path) -> None:

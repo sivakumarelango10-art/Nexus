@@ -48,6 +48,7 @@ def test_cli_prints_entries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                             capsys: pytest.CaptureFixture[str]) -> None:
     db = _db(tmp_path)
     monkeypatch.setenv("NEXUS_DATABASE_URL", db.engine.url.render_as_string(hide_password=False))
+    monkeypatch.setenv("NEXUS_DATA_DIR", str(tmp_path / "data"))  # logs stay in tmp_path
     assert main(["audit-log", "--action", "scan."]) == 0
     out = capsys.readouterr().out
     assert "scan.finished" in out and "approval" not in out

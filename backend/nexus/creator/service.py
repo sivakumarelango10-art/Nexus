@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import unicodedata
@@ -17,7 +18,7 @@ from nexus.ai.structured import generate_json
 from nexus.config import Settings
 from nexus.core.policy import PolicyViolation, WritePolicy
 from nexus.creator.templates import TEMPLATES, IdeaText, render
-from nexus.db.models import ProjectIdea, Repository
+from nexus.db.models import Approval, ProjectIdea, Repository
 from nexus.db.session import Database
 from nexus.github.client import GitHubClient
 from nexus.github.writer import GitHubWriter
@@ -152,12 +153,16 @@ def request_creation(db: Database, settings: Settings, idea_id: int) -> int:
             raise CreatorError(f"idea {idea_id} is not a proposed idea")
         name, title, template = row.name, row.title, row.template
         score, reasons = row.score, list(row.score_reasons or [])
+        scored = score_idea({**row.payload, "name": row.name, "template": row.template}, [])
+    files = render(scored.template, scored.idea)
     full = f"{settings.github_owner}/{name}"
     approval_id, created = approvals.request(db, approvals.ApprovalRequest(
         kind="create_repo", repository=full, pin=name, subject_id=idea_id,
         subject_key=f"idea:{idea_id}", title=f"Create private repository {name}",
         details={"title": title, "template": template, "score": score,
-                 "score_reasons": reasons[:5], "visibility": "private"}), ACTOR)
+                 "score_reasons": reasons[:5], "visibility": "private",
+                 "files": file_manifest(files), "manifest_sha256": manifest_sha256(files)}),
+        ACTOR)
     if created:
         notify(db, settings, Event(
             Category.APPROVAL_REQUIRED, Severity.INFO, f"Approval needed: new project {name}",
@@ -165,6 +170,31 @@ def request_creation(db: Database, settings: Settings, idea_id: int) -> int:
             source="creator", repository=full, dedupe_key=f"approval:{approval_id}",
             dedupe_minutes=60 * 24 * 30))
     return approval_id
+
+
+def file_manifest(files: dict[str, str]) -> list[dict[str, Any]]:
+    """What the owner approves: every path with its size and SHA-256 (UTF-8 bytes)."""
+    return [{"path": path, "bytes": len(text.encode("utf-8")),
+             "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}
+            for path, text in sorted(files.items())]
+
+
+def manifest_sha256(files: dict[str, str]) -> str:
+    """One hash over the sorted `path sha256` lines: pins the exact starter content."""
+    lines = "\n".join(f"{f['path']} {f['sha256']}" for f in file_manifest(files))
+    return hashlib.sha256(lines.encode("utf-8")).hexdigest()
+
+
+def _approved_manifest(db: Database, full: str, name: str) -> str | None:
+    """The content hash the owner approved for this repository, if the approval pinned one
+    (approvals requested before content pinning carry only the name)."""
+    with db.session() as s:
+        row = s.scalars(select(Approval).where(
+            Approval.kind == "create_repo", Approval.repository == full.lower(),
+            Approval.pin == name, Approval.status == "approved").order_by(
+            Approval.id.desc())).first()
+        value = (row.details or {}).get("manifest_sha256") if row is not None else None
+    return str(value) if value else None
 
 
 def best_idea(db: Database, min_score: float = 3.0) -> int | None:
@@ -186,8 +216,14 @@ async def create_project(db: Database, idea_id: int, *, writer: GitHubWriter,
             raise CreatorError(f"idea {idea_id} is not a proposed idea")
         scored = score_idea({**row.payload, "name": row.name, "template": row.template}, [])
     full = f"{owner}/{scored.idea.name}"
+    rendered = render(scored.template, scored.idea)
     try:
         policy.check_new_repo(scored.idea.name, private=True)
+        # before any GitHub write: the content must be what the owner approved
+        pinned = _approved_manifest(db, full, scored.idea.name)
+        if pinned is not None and pinned != manifest_sha256(rendered):
+            raise PolicyViolation(f"the starter files for {full} changed after approval "
+                                  "(content hash differs); ask for a new approval")
         if not await name_available(reader, db, owner, scored.idea.name):
             raise CreatorError(f"{full} already exists")
         await writer.create_private_repository(scored.idea.name, scored.idea.title)
@@ -198,7 +234,7 @@ async def create_project(db: Database, idea_id: int, *, writer: GitHubWriter,
                 break
         if not head:
             raise CreatorError("new repository has no main branch")
-        files: dict[str, str | None] = dict(render(scored.template, scored.idea))
+        files: dict[str, str | None] = dict(rendered)
         await writer.commit_files(full, "main", "main", head, files,
                                   "chore: starter project scaffolded by NEXUS AI")
     except (CreatorError, PolicyViolation) as exc:
@@ -211,6 +247,7 @@ async def create_project(db: Database, idea_id: int, *, writer: GitHubWriter,
         row3 = s.get(ProjectIdea, idea_id)
         if row3 is not None:
             row3.status, row3.repo_full_name = "created", full
-        audit.append(s, ACTOR, "project.created", full, {"idea_id": idea_id,
-                                                          "template": scored.template})
+        audit.append(s, ACTOR, "project.created", full, {
+            "idea_id": idea_id, "template": scored.template,
+            "manifest_sha256": manifest_sha256(rendered), "files": len(rendered)})
     return full

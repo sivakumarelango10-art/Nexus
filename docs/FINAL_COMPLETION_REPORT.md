@@ -1,15 +1,15 @@
 # Final completion report
 
-Updated 2026-12-07 12:10 IST (06:40 UTC), after the closure pass on the last five criteria.
+Updated 2026-12-07 15:50 IST (10:20 UTC), after a real Windows restart and the afternoon verification pass ([FINAL_MISSION_PROGRESS](FINAL_MISSION_PROGRESS.md)).
 
 ## A. Executive summary
 
 | | |
 |---|---|
 | **Final status** | **IMPLEMENTATION COMPLETE, OPERATIONAL VERIFICATION BLOCKED** (section G) |
-| **Completion** | Implementation **100 %** of the mandatory criteria (49 / 49). Operational verification **92 %** (45 / 49 verified; 3 blocked on the owner, 1 waiting for its scheduled time). Every criterion has equal weight; section B lists all of them. |
+| **Completion** | Implementation **100 %** of the mandatory criteria (49 / 49). Operational verification **92 %** (45 / 49 verified; 2 blocked on the owner, 1 failed a check on a real restart and needs another one, 1 waiting for its scheduled time). Every criterion has equal weight; section B lists all of them. |
 | **Release version** | `0.1.0` (untagged: a tag on the public repository needs the owner's approval) |
-| **Release commit** | `c35e3a5` on `main` (CI green); later commits add the closure work below (CI: section C) |
+| **Release commit** | `63c7a2d` on `main` (CI run 47789207885 green). This pass's fixes follow it; their CI is recorded in [operations/RELEASE_EVIDENCE](operations/RELEASE_EVIDENCE.md) after the push |
 | **Release date** | 2026-12-07 |
 
 NEXUS discovers, scans, diagnoses, repairs, publishes and merges on the owner's real GitHub
@@ -18,17 +18,27 @@ long-term memory, hybrid local/cloud AI, a sandboxed project creator, scheduled 
 cycles with backups and recovery, notifications, and a live 3D command centre. All of it was
 exercised on this PC.
 
-Closed in this pass: the fleet rescan (27/27 jobs succeeded, Qraftly and Storeside verdicts
-confirmed on unchanged commits) and a simulated restart drill on a copy of the live database.
-Also added: validation of the email and Telegram configuration (`nexus notify check`).
+Earlier today: the fleet rescan (27/27 jobs succeeded) and a simulated restart drill.
+This afternoon: Windows restarted for real at 13:14 (not caused by NEXUS), and the 23 recovery
+checks were run on that boot. 22 passed; the sign-in health check did not (below). Seven defects
+were found and fixed with regression tests ([FINAL_MISSION_PROGRESS](FINAL_MISSION_PROGRESS.md),
+D-01 to D-06 and D-08):
+- the test suite was writing into the live log;
+- a `create_repo` approval pinned the name but not the content;
+- SMTP 5xx answers were retried;
+- a Telegram reply without a message id counted as sent;
+- the task wrapper left no trace when stopped;
+- a doc quoted the synthetic test key;
+- the scanner blamed a repository for its own failed tool install: NEXUS self-scan #131
+  got a false high `test-failure`.
 
 Still open, and why:
 
 | # | Criterion | Why it is not verified |
 |---|---|---|
-| 15 | Create a real repository | waits for the owner's decision on approval #3 |
-| 24 | Reboot survival | simulated drill passed; a real Windows reboot needs the owner |
-| 30 | Email and Telegram | no credentials configured; no real send has happened |
+| 15 | Create a real repository | yes | `test_creator.py` (fake GitHub), content pin test | approval #3 requested, pending; content reviewed, manifest hash in section F | **owner decision** | 🔒 |
+| 24 | Reboot survival | real restart 2026-12-07 13:14: NEXUS came back intact, but the sign-in health check ended 0xC000013A with no output. Needs one more restart with the new wrapper trace |
+| 30 | Email and Telegram | yes | `test_notifications.py` (fakes, 13 failure classes, receipts), config validation | none: not configured | **owner credentials** | 🔒 |
 | 23 | On-time 02:00 run | the next slot is 2026-12-08 02:00; it has not happened yet |
 
 ## B. Acceptance matrix
@@ -64,7 +74,7 @@ and links: [ACCEPTANCE_MATRIX](ACCEPTANCE_MATRIX.md).
 | 22 | Unattended daily cycle | yes | `test_unattended_cycle.py` | cycle #1 (scheduled catch-up) | — | ✅ |
 | 22a | Scheduled tasks start while the API runs | yes | `test_windows_scripts.py` | wrapper run with `nexus.exe` held: exit 0 | — | ✅ |
 | 23 | On-time 02:00 run | yes | — | not yet: next slot 2026-12-08 02:00 | **time** | ⏳ |
-| 24 | Reboot / sign-out survival | yes | restart drill (simulated, section D) | no real reboot | **owner go-ahead for a reboot** | 🔒 |
+| 24 | Reboot / sign-out survival | yes | restart drill (simulated), wrapper trace test | **real restart 2026-12-07 13:14**: 22 of 23 checks passed; sign-in health check 0xC000013A ([operations/REAL_REBOOT_VERIFICATION](operations/REAL_REBOOT_VERIFICATION.md)) | **one more restart** | ❌ |
 | 25 | Missed / interrupted cycles never shown as success | yes | `test_unattended_cycle.py` | Workflow Q drill; restart drill | — | ✅ |
 | 26 | Docker down → postponed, one alert | yes | queue tests | found live by cycle #1 | — | ✅ |
 | 27 | Backups and verified restore | yes | `test_backup.py` | restore drill + NEXUS on a restored copy | — | ✅ |
@@ -76,7 +86,7 @@ and links: [ACCEPTANCE_MATRIX](ACCEPTANCE_MATRIX.md).
 | 32 | Audit log readable and verified | yes | `test_audit_view.py` | `audit-verify` OK | — | ✅ |
 | 33 | Dependency vulnerabilities | — | pip-audit, npm audit | 0 / 0 | — | ✅ |
 | 34 | Static analysis | — | bandit | 0 high | — | ✅ |
-| 35 | No secrets in history | — | gitleaks | 3 false positives, reviewed | — | ✅ |
+| 35 | No secrets in history | — | gitleaks | 4 false positives, reviewed; 0 unreviewed (15:27 IST) | — | ✅ |
 | 36 | CI supply chain | yes | zizmor | 0 findings; actions pinned | — | ✅ |
 | 37 | Repository content can't escape the sandbox | yes | sandbox tests | — | tested only | ✅ |
 | 38 | Writes only where allowed; real merges need approval | yes | `test_autonomy.py`, writer tests | write scope empty | — | ✅ |
@@ -84,34 +94,34 @@ and links: [ACCEPTANCE_MATRIX](ACCEPTANCE_MATRIX.md).
 | 40–46 | Lint, types, unit, docker, live, dashboard, e2e, database checks | — | section C | — | — | ✅ |
 | 47 | CI green on the release commit | — | GitHub Actions | `c35e3a5`: backend and dashboard jobs green | — | ✅ |
 
-45 verified + 3 blocked (15, 24, 30) + 1 pending (23) = 49. No criterion was redefined: 23
-moved from "blocked" to "pending" because the PC is on mains power and only the time is
-missing; it is still counted as not verified.
+45 verified + 2 blocked (15, 30) + 1 failed (24) + 1 pending (23) = 49. No criterion was
+redefined. 24 was tried for real and is recorded as failed rather than passed: its own
+documented expectation (health check result 0 at sign-in) was not met.
 
 ## C. Test results
 
 | Suite | Result |
 |---|---|
-| Backend tests (`pytest`) | **413 passed**, 0 failed; 5 deselected by marker and run separately (closure pass) |
-| Sandbox tests (`pytest -m docker`) | **4 passed** (release pass) |
-| Live GitHub (`pytest -m live`) | **1 passed** (release pass) |
+| Backend tests (`pytest`) | **430 passed**, 0 failed; 5 deselected by marker and run separately (afternoon pass) |
+| Sandbox tests (`pytest -m docker`) | **4 passed** (afternoon pass) |
+| Live GitHub (`pytest -m live`) | **1 passed** (afternoon pass) |
 | Frontend unit (vitest) | **18 passed** (3 files; release pass, dashboard unchanged since) |
 | Playwright (`npm run e2e`) | **48 passed**, 0 failed (46 chromium, 1 no-webgl, 1 perf; release pass, dashboard unchanged since) |
 | Type check | pyright **0 errors**; tsc **clean** |
 | Lint | ruff **clean**; ESLint **0 warnings** |
 | Build | `next build` (production, into `.next-e2e`) **passed** |
-| Security | pip-audit 0, npm audit 0, bandit 0 high, zizmor 0, gitleaks 0 real ([SECURITY_AUDIT](SECURITY_AUDIT.md)) |
-| CI | green on `c35e3a5` (release) and `d734f9b`. The commits of this closure pass are checked in GitHub Actions after they are pushed; the result is in the Actions tab and the release summary, not claimed here in advance. |
+| Security | pip-audit 0, npm audit 0 (both re-run in the afternoon pass), bandit 0 high, zizmor 0, gitleaks 0 unreviewed ([SECURITY_AUDIT](SECURITY_AUDIT.md)) |
+| CI | green on `c35e3a5`, `d734f9b` and `63c7a2d` (run 47789207885). The afternoon commits are checked after they are pushed and recorded in [RELEASE_EVIDENCE](operations/RELEASE_EVIDENCE.md), not claimed here in advance. |
 
 No test was removed, skipped or weakened. The `live` and `docker` markers only keep tests that
 need the owner's GitHub login or Docker out of the default run.
 
-## D. Operational evidence (live database, 2026-12-07 06:35 UTC)
+## D. Operational evidence (live database, 2026-12-07 06:35 UTC; afternoon rows marked)
 
 | Item | Evidence |
 |---|---|
 | Repository inventory | 43 repositories (3 private) |
-| Fleet | 38 fresh, 2 partial (KalviLearn 67 %, Typing-Agent 75 %), 2 empty (no commits), 1 outdated (NEXUS: new commits after its scan) |
+| Fleet | 38 fresh, 2 partial (KalviLearn 67 %: test step timeout; Typing-Agent 75 %: dependency install timeout), 2 empty (GitHub 409, verified), 1 NEXUS. Afternoon: NEXUS scan #131 partial 71 % because of scanner defect D-08 (fixed); rescan of the fixed commit in [FLEET_FINDINGS](FLEET_FINDINGS.md) |
 | Fleet rescan | jobs #98–#124: 27 succeeded, 0 failed, 0 retried, 0 cancelled; 25 complete scans, 2 partial; finished 06:27 UTC. Per repository: [FLEET_FINDINGS](FLEET_FINDINGS.md). |
 | Qraftly | scan #126 on unchanged commit `89b7237`: clean, 100 %, high, health 100; false positive #1518 no longer reported |
 | Storeside | scan #129 on unchanged commit `cea8421`: 100 %, high, health 98; #1604 gone and tests pass; #1605/#1606 now low `outside-tsconfig` (#3104/#3105) |
@@ -120,6 +130,7 @@ need the owner's GitHub login or Docker out of the default run.
 | Scheduler | cycle #1: scheduled, slot 2026-12-07, ran 03:04–03:07 UTC as the catch-up after the 02:00 slot was skipped on battery. Task *NEXUS AI daily cycle*: start only on AC power (unchanged), next run 2026-12-08 02:00, PC on mains at 11:45 IST. Its *Last Run Result* 1 predates the wrapper fix. **The 2026-12-08 run is pending.** |
 | Backups | `nexus-20261207-045145.db` (newest of 9); one taken by every cycle |
 | Restore | drill: integrity ok, audit chain ok, 21 tables, 3,294 rows; NEXUS started on a restored copy in a separate folder ([BACKUP_AND_RECOVERY §3](BACKUP_AND_RECOVERY.md)) |
+| Restart (real, afternoon) | 2026-12-07 13:14 IST, clean restart (Kernel-Power 109), NEXUS idle. After it: DB quick_check ok, API and dashboard 200, both tasks Ready, AC-only unchanged, 0 locks, 0 running jobs, fixture PRs still #1 and #2, audit chain OK (541), memory 16, providers healthy. **Sign-in health check: 0xC000013A, no output.** Docker Desktop does not autostart (owner setting); NEXUS started it in 14.7 s. [REAL_REBOOT_VERIFICATION](operations/REAL_REBOOT_VERIFICATION.md) |
 | Restart (simulated) | on a copy of the live database: integrity ok; interrupted cycle and discovery run → `interrupted`; expired job lease re-queued, valid lease left alone; cut-off scan → failed; cut-off repair → failed, finding reopened; agent tasks re-run or failed by attempts, lock released; replayed publish/merge refused with 0 GitHub calls; API health ok; audit chain OK 537 → 542. **Not a Windows reboot** ([SCHEDULER_OPERATIONS §6a](SCHEDULER_OPERATIONS.md)). |
 | Notifications | 39 desktop deliveries, all sent, 0 failed. `nexus notify check`: channels on = dashboard, desktop; email and Telegram not configured, no secrets stored. |
 | Provider health | Ollama up (3 models, `qwen3:4b`); cloud slots: Gemini 10, Groq 5; quota scope `provider` |
@@ -161,7 +172,7 @@ need the owner's GitHub login or Docker out of the default run.
 |---|---|
 | Missing credentials | Email (SMTP account + app password) and Telegram (bot token + chat id): one real test send each. Procedure: [NOTIFICATIONS §3–4](NOTIFICATIONS.md); secrets go into Windows Credential Manager (`nexus keys set`), never `.env` or Git. |
 | User decision | **Approval #3**, see below. The quota groups (keep `provider` scope until decided). Tagging `0.1.0`. Triage of NEXUS's own test-fixture findings. |
-| Owner action | A real Windows reboot test (plan: [SCHEDULER_OPERATIONS §6a](SCHEDULER_OPERATIONS.md)) |
+| Owner action | One more Windows restart, at any convenient time, then the checks in [SCHEDULER_OPERATIONS §6a](SCHEDULER_OPERATIONS.md) (the wrapper now records start and end) |
 | Time | The 2026-12-08 02:00 scheduled cycle (on mains power, task unchanged) |
 | Missing permissions | None. Real repositories other than the fixture are read-only by design. |
 | External services | None blocking. Cloud AI is optional; local AI works. |
@@ -171,11 +182,13 @@ rows; nothing was executed):
 
 | | |
 |---|---|
-| Operation | `create_repo`, pinned to the name `mindvault-cli` |
+| Operation | `create_repo`, pinned to the name `mindvault-cli` (requested before content pinning existed, so the record holds no file hash) |
 | Repository | `sivakumarelango10-art/mindvault-cli`, **private**, description "Personal Knowledge Vault CLI", auto-initialised `main` |
 | Then | one commit on `main`, "chore: starter project scaffolded by NEXUS AI", with the `python-cli` template: `.gitignore`, `README.md`, `ROADMAP.md`, `mindvault_cli/__init__.py`, `mindvault_cli/__main__.py`, `pytest.ini`, `requirements.txt`, `tests/__init__.py`, `tests/test_cli.py` (9 files, 1.5 KB) |
 | Purpose | idea #1, score 4.1: a CLI to capture, tag, search and link markdown notes |
-| Sensitive content | none: the rendered files contain no key, token, password, private key or email address |
+| Sensitive content | none: reviewed again 2026-12-07 15:15. gitleaks clean; no key, token, password, private key, email address, local path, git remote or shell script |
+| Content (SHA-256 of each file, as rendered from the stored idea) | `.gitignore` 67 B `db2b69ef…`, `README.md` 649 B `a6e31d05…`, `ROADMAP.md` 282 B `8f32764e…`, `mindvault_cli/__init__.py` 0 B `e3b0c442…`, `mindvault_cli/__main__.py` 334 B `0b4da9dd…`, `pytest.ini` 42 B `b160d82f…`, `requirements.txt` 10 B `e5d99437…`, `tests/__init__.py` 0 B `e3b0c442…`, `tests/test_cli.py` 92 B `317bae87…`; 1,476 B in all |
+| Manifest SHA-256 | `625f5930cd6f34e4492bcda5f992c5e882194967a660c12a65e15a3fa1e992b6`. After execution, the `project.created` audit entry records the hash that was published; it must match |
 | Name | free on GitHub (checked read-only) |
 | Expires | 2026-12-14 03:07 UTC |
 | Not authorized by it | anything public, any other repository, any later commit, CI or secrets |
@@ -185,5 +198,9 @@ rows; nothing was executed):
 **IMPLEMENTATION COMPLETE, OPERATIONAL VERIFICATION BLOCKED.**
 
 Every mandatory requirement is implemented and tested, and 45 of 49 are verified in real
-operation. It is not VERIFIED COMPLETE: criteria 15, 24 and 30 need the owner (a decision, a
-reboot, credentials), and 23 needs the 2026-12-08 02:00 run to happen.
+operation. It is not VERIFIED COMPLETE:
+- 15 and 30 need the owner (a decision, credentials);
+- 24 failed one check on a real restart and needs another;
+- 23 needs the 2026-12-08 02:00 run to happen.
+
+No critical defect is known or hidden, so it is not RELEASE BLOCKED.

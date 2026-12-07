@@ -125,7 +125,7 @@ class DesktopChannel:
         self._powershell = powershell
         self._run = runner  # None: the module-level `run`, looked up at send time
 
-    def send(self, notification: Notification) -> None:
+    def send(self, notification: Notification) -> str | None:
         if sys.platform != "win32":
             raise DeliveryError("desktop notifications need Windows", permanent=True)
         env = {**os.environ, "NEXUS_TOAST_TITLE": _headline(notification)[:120],
@@ -139,6 +139,7 @@ class DesktopChannel:
         if result.timed_out or result.returncode != 0:
             raise DeliveryError(f"toast failed (exit {result.returncode}): "
                                 f"{(result.stderr or result.stdout)[-200:]}")
+        return "shown by Windows"
 
 
 class EmailChannel:
@@ -148,7 +149,7 @@ class EmailChannel:
         self.settings = settings
         self._factory = smtp_factory
 
-    def send(self, notification: Notification) -> None:
+    def send(self, notification: Notification) -> str | None:
         s = self.settings
         if not (s.smtp_host and s.notify_email_to):
             raise DeliveryError("email is not configured", permanent=True)
@@ -173,11 +174,22 @@ class EmailChannel:
                     client.starttls()
                 if s.smtp_user and password:
                     client.login(s.smtp_user, password)
-                client.send_message(msg)
+                refused = client.send_message(msg)
         except smtplib.SMTPAuthenticationError as exc:
             raise DeliveryError(f"SMTP login rejected ({exc.smtp_code})", permanent=True) from None
+        except smtplib.SMTPRecipientsRefused as exc:
+            codes = sorted({code for code, _msg in exc.recipients.values()})
+            raise DeliveryError(f"SMTP refused the recipient ({', '.join(map(str, codes))})",
+                                permanent=all(500 <= c < 600 for c in codes)) from None
+        except smtplib.SMTPResponseException as exc:
+            # 5xx is a final answer (bad sender, policy, size); 4xx is "try again later"
+            raise DeliveryError(f"SMTP error: {exc.__class__.__name__} ({exc.smtp_code})",
+                                permanent=500 <= exc.smtp_code < 600) from None
         except (smtplib.SMTPException, OSError) as exc:
             raise DeliveryError(f"SMTP error: {exc.__class__.__name__}") from None
+        if refused:
+            raise DeliveryError("SMTP refused the recipient", permanent=True)
+        return "SMTP server accepted the message (delivery to the inbox is not confirmed)"
 
 
 class TelegramChannel:
@@ -187,7 +199,7 @@ class TelegramChannel:
         self.settings = settings
         self._transport = transport
 
-    def send(self, notification: Notification) -> None:
+    def send(self, notification: Notification) -> str | None:
         token = secret(TELEGRAM_TOKEN)
         if not token or not self.settings.telegram_chat_id:
             raise DeliveryError(f"{TELEGRAM_TOKEN} or chat id is not set", permanent=True)
@@ -202,6 +214,14 @@ class TelegramChannel:
         if response.status_code >= 400:
             permanent = response.status_code in (400, 401, 403, 404)
             raise DeliveryError(f"telegram HTTP {response.status_code}", permanent=permanent)
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        result = body.get("result") if isinstance(body, dict) and body.get("ok") else None
+        if not isinstance(result, dict) or "message_id" not in result:
+            raise DeliveryError("telegram answered without a message id")
+        return f"telegram message_id {result['message_id']}"
 
 
 def build_channels(settings: Settings) -> dict[str, Channel]:

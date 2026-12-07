@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -113,7 +114,7 @@ def analyze_tree(settings: Settings, root: Path, deep: bool,
         with box.session(root, images[0]) as session:
             failed_groups: set[str] = set()
             for st in steps:
-                if st.group and st.group in failed_groups:
+                if (st.group and st.group in failed_groups) or failed_groups & set(st.needs):
                     step_log.append({"name": st.name, "skipped": "prerequisite failed",
                                      "analysis": st.analysis})
                     continue
@@ -122,6 +123,12 @@ def analyze_tree(settings: Settings, root: Path, deep: bool,
                 if on_phase:
                     on_phase("installing" if not st.analysis else "scanning")
                 result, cache_note = _run_step(session, st, root, cache, repository)
+                if st.unavailable and re.search(st.unavailable,
+                                                f"{result.stdout}\n{result.stderr}",
+                                                re.MULTILINE):
+                    step_log.append({"name": st.name, "skipped": "scanner tool unavailable",
+                                     "analysis": st.analysis})
+                    continue
                 entry: dict[str, object] = {**result.summary(), "analysis": st.analysis}
                 if cache_note:
                     entry["cache"] = cache_note

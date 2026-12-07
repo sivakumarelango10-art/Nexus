@@ -5,7 +5,27 @@ release is in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
 ## Unreleased: completion audit (2026-12-07)
 
+### Fixed (afternoon pass, after a real Windows restart)
+- The test suite no longer writes into the live `data/logs/nexus.jsonl`. A CLI test pointed the
+  root log handler at the real data directory and kept it for the session. A conftest guard
+  restores the root logger after every test, and fails a test that logs into `data/`.
+- A `create_repo` approval now pins the exact starter files: each path's size and SHA-256, plus
+  one `manifest_sha256`. Changed content is refused before any GitHub request, and the
+  `project.created` audit entry records the published hash.
+- Email: SMTP 5xx answers (refused sender or recipient, message too large) fail at once instead
+  of being retried 5 times; 4xx answers are still retried. Telegram: a reply without a
+  `message_id` is no longer counted as sent.
+- Scanner: when the Python tool install fails, the test step is skipped instead of reporting
+  "No module named pytest" as a failing test suite of the scanned repository. A step whose
+  own tool is missing is recorded as not run. The tool install limit goes from 300 s to 600 s.
+- Scheduled-task wrapper: writes JSON `start`/`end` lines (with the exit code) to
+  `scheduler.log`, so a run that Windows stops still leaves a trace.
+
 ### Added
+- `notification_deliveries.receipt`: what the provider confirmed for each sent alert (SMTP
+  acceptance, Telegram `message_id`, desktop toast shown). `nexus notify test` prints it.
+- docs/operations: `REAL_REBOOT_VERIFICATION.md`, `CYCLE_2026-12-08_REPORT.md`,
+  `RELEASE_EVIDENCE.md`; `docs/FINAL_MISSION_PROGRESS.md` (progress log and defect register).
 - `nexus notify check` and a `nexus doctor` warning: email and Telegram configuration is
   validated (half-configured channel, token without chat id and the reverse, malformed address
   or chat id, unknown minimum severity) without printing any value. Tests never read the

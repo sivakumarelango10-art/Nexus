@@ -392,6 +392,9 @@ class NotificationDelivery(Base):
     last_error: Mapped[str | None] = mapped_column(String(300))
     next_attempt_at: Mapped[datetime] = mapped_column(default=utcnow, index=True)
     delivered_at: Mapped[datetime | None]
+    # what the provider confirmed, e.g. "SMTP accepted ..." or "telegram message_id 42": proof
+    # of hand-over, not of reading (an SMTP 250 is not proof the mail reached the inbox)
+    receipt: Mapped[str | None] = mapped_column(String(200))
 
     notification: Mapped[Notification] = relationship(back_populates="deliveries")
 

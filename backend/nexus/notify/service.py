@@ -78,7 +78,7 @@ class DeliveryError(RuntimeError):
 class Channel(Protocol):
     name: str
 
-    def send(self, notification: Notification) -> None: ...
+    def send(self, notification: Notification) -> str | None: ...
 
 
 @dataclass
@@ -224,7 +224,7 @@ def _attempt(delivery: NotificationDelivery, channel: Channel | None, now: datet
     try:
         if channel is None:
             raise DeliveryError(f"channel {delivery.channel} is not configured", permanent=True)
-        channel.send(delivery.notification)
+        receipt = channel.send(delivery.notification)
     except Exception as exc:  # noqa: BLE001 - recorded on the delivery row
         permanent = isinstance(exc, DeliveryError) and exc.permanent
         delivery.last_error = clean(f"{exc.__class__.__name__}: {exc}", 300)
@@ -238,6 +238,7 @@ def _attempt(delivery: NotificationDelivery, channel: Channel | None, now: datet
     delivery.status = "sent"
     delivery.delivered_at = now
     delivery.last_error = None
+    delivery.receipt = clean(receipt, 200) if receipt else None
     return "sent"
 
 
@@ -291,5 +292,6 @@ def to_dict(row: Notification) -> dict[str, Any]:
         "created_at": row.created_at.isoformat(), "last_seen_at": row.last_seen_at.isoformat(),
         "acknowledged_at": row.acknowledged_at.isoformat() if row.acknowledged_at else None,
         "deliveries": [{"channel": d.channel, "status": d.status, "attempts": d.attempts,
-                        "last_error": d.last_error} for d in row.deliveries],
+                        "last_error": d.last_error, "receipt": d.receipt}
+                       for d in row.deliveries],
     }

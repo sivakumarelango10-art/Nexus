@@ -16,7 +16,7 @@ fixes listed under "Changed by this audit". Re-run the commands in the last sect
 | Dashboard dependencies | `npm audit` (prod and all) | **0 vulnerabilities** |
 | Python static analysis | `bandit -r backend/nexus` (13,240 LoC) | 0 High, 4 Medium (all false positives, below), 16 Low |
 | CI workflows | `zizmor` 1.33.1 (offline) | **0 findings** after the fixes below (before: actions on mutable tags, persisted checkout token) |
-| Secrets in git history | `gitleaks git .` (8.30.1, full history) | 3 hits, **all false positives** (below) |
+| Secrets in git history | `gitleaks git .` (8.30.1, full history) | 4 hits, **all false positives** (below); 0 unreviewed on 2026-12-07 15:27 IST |
 | Secrets in runtime data | `gitleaks dir` on logs, reports, evidence, database | logs/reports/evidence clean; 1 database hit is a finding fingerprint, not a credential |
 | Tracked secret files | `git ls-files` for `.env`, keys, credentials | only `.env.example` (all values empty, checked across history) |
 | API write surface | AST check of `backend/nexus/api/app.py` | **19 / 19** state-changing endpoints call `require_token` (constant-time compare, fails closed when no token is configured) |
@@ -38,8 +38,8 @@ No open High or Critical issue in NEXUS itself.
    A moved or compromised tag can no longer change what CI executes.
 2. **`persist-credentials: false`** on every checkout. No job pushes, so the job token is no
    longer left in `.git/config` for later steps (`uv sync`, `npm ci`, the test suite) to read.
-3. **`.gitleaksignore`** records the three reviewed false positives by fingerprint, so a future
-   scan shows only new hits.
+3. **`.gitleaksignore`** records the reviewed false positives by fingerprint (four since the
+   afternoon review), so a future scan shows only new hits.
 
 Earlier in this release (CHANGELOG "Unreleased: unattended cycle"):
 - A repository-shipped `.nexus/` folder is discarded before the sandbox copy runs.
@@ -48,6 +48,17 @@ Earlier in this release (CHANGELOG "Unreleased: unattended cycle"):
 - The dependency cache is mounted only for install steps, keyed by lockfile hash, and wiped on
   an integrity error.
 
+## Follow-up review (2026-12-07 afternoon)
+
+Found while verifying the release after a real Windows restart. Each fix has a regression test.
+
+| ID | Severity | Finding and evidence | Exploitability / impact | Fix | Regression test | Residual risk |
+|---|---|---|---|---|---|---|
+| S-1 | Medium (data integrity) | **The test suite wrote into the live operational log.** `test_cli_prints_entries` ran `nexus.cli.main` without `NEXUS_DATA_DIR`, so `configure_logging` pointed a root file handler at `data/logs/nexus.jsonl`. The handler stayed for the rest of the session: 343 test log lines landed there in one run at 14:45 IST (fake approvals, "Disk full", made-up repositories). | Not reachable by an attacker. Operational evidence read from that log could be mixed with test events. | `tests/conftest.py` `_no_writes_to_the_real_log`: every test gets the root logger back as it was, and fails if it aims a file handler inside `data/`. The CLI test now uses a `tmp_path` data directory. | The guard itself: it failed the old test as expected. A full run left the log at 232,267 bytes before and after. | Test lines already in the file stay there (it was not edited). They name made-up repositories such as `habit-forge` and `o/r`. |
+| S-2 | Medium (repository safety) | **A `create_repo` approval pinned only the repository name.** The 9 starter files were rendered when the approval was carried out, so a template change between approval and execution would publish content the owner never reviewed. | Needs a NEXUS code change in between, which is trusted code; low likelihood. The impact is content in the owner's GitHub account that they didn't approve. | `request_creation` stores each file's path, size and SHA-256, plus a `manifest_sha256`. `create_project` recomputes it **before any GitHub request** and refuses with `PolicyViolation` on a mismatch. The idea stays `proposed`. The audit entry `project.created` records the published hash. | `test_approval_pins_the_starter_files_and_changed_content_is_refused` (0 GitHub writes on mismatch) | Approval #3 was requested before this change and carries no hash: its expected hash is in [FINAL_COMPLETION_REPORT §F](FINAL_COMPLETION_REPORT.md). Compare it with the audit entry after execution. |
+| S-3 | Low (notification reliability) | **Permanent SMTP rejections were retried.** A 5xx refusal (sender 553, recipient 550, size 552) was treated as temporary and retried 5 times. Separately, a Telegram 200 reply without `ok`/`message_id` counted as sent. | No security impact. Pointless retries; a send that Telegram did not actually accept was shown as `sent`. | 5xx is permanent and 4xx temporary. All-recipients-refused is classified by its codes. Telegram must return a `message_id`. Each successful delivery stores a **receipt** (new nullable column `notification_deliveries.receipt`). | `test_smtp_failures_are_classified` (8 cases), `test_telegram_failures_are_classified` (5 cases), receipt asserted for both channels. Error texts are checked to contain no password, token or address. | A receipt proves hand-over to the provider, not inbox delivery ([NOTIFICATIONS §4](NOTIFICATIONS.md)). |
+| S-4 | Medium (scheduler reliability) | **The sign-in health check left no trace when Windows stopped it.** After the real restart on 2026-12-07 it ended with 0xC000013A and wrote nothing. The Task Scheduler history log is off on this PC. | Not exploitable. A missed alert after a restart would go unnoticed. | `run_nexus_task.ps1` writes JSON `start` and `end` lines (with the exit code) around the command. | `test_wrapper_leaves_a_trace_when_windows_stops_the_run`, plus a manual run in a scratch folder (exit code passed through). | Root cause not found; see [REAL_REBOOT_VERIFICATION](operations/REAL_REBOOT_VERIFICATION.md). |
+
 ## Findings reviewed and accepted
 
 | Finding | Where | Assessment |
@@ -55,7 +66,8 @@ Earlier in this release (CHANGELOG "Unreleased: unattended cycle"):
 | bandit B108 `/tmp` ×3 | `execution/sandbox.py:117,157` | The paths are inside the container: a private, size-limited, `nosuid` tmpfs. They are never host paths. |
 | bandit B104 bind-all | `intelligence/secrets_scan.py:65` | `0.0.0.0` is a member of a set of host names to **match** in scanned config text; nothing binds to it. Already marked `noqa: S104`. |
 | bandit Low ×16 | `subprocess` use (B404/B603), the env-var name `NEXUS_TELEGRAM_BOT_TOKEN` (B105) | Commands are argument lists with no shell and no user-controlled executable. B105 matched a variable *name*. |
-| gitleaks aws-access-token | `tests/unit/test_memory.py:114` | The synthetic `AKIAABCDEFGHIJKLMNOP` fixture proves the memory store refuses secrets. |
+| gitleaks aws-access-token | `tests/unit/test_memory.py:114` | The synthetic AWS-style test key (a made-up `AKIA…` value) proves the memory store refuses secrets. |
+| gitleaks aws-access-token | `docs/SECURITY_AUDIT.md:58` at `eae7559` | This document quoted the same synthetic key. The literal was removed afterwards; the old commit's fingerprint is in `.gitleaksignore`. |
 | gitleaks generic-api-key ×2 | `.env.example:19,21` (initial commit) | The rule's match runs from an empty `GROQ_API_KEY_0n=` into the next line's variable name. No key line in the file's history has ever had a value. |
 | gitleaks generic-api-key | `data/database` (WAL page) | A bandit finding row's dedup fingerprint `backend/tests/test_api.py=<hash>` from a scanned repository. Not a credential. |
 

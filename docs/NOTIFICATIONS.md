@@ -103,15 +103,33 @@ It never prints a value. Exit code 1 when there is a problem; `nexus doctor` sho
 ```powershell
 uv run nexus notify test --severity ERROR
 ```
-This prints the stored alert with each channel's delivery status. An INFO test stays
-dashboard-only when the channel minimums are higher, as designed. The dashboard has a *Send test
-alert* button (WARNING).
+This prints the stored alert with each channel's delivery status and **receipt**. An INFO test
+stays dashboard-only when the channel minimums are higher, as designed. The dashboard has a
+*Send test alert* button (WARNING).
+
+What a receipt proves, and what it does not:
+
+| Channel | Receipt on success | Proves | Does not prove |
+|---|---|---|---|
+| Email | `SMTP server accepted the message (delivery to the inbox is not confirmed)` | your SMTP server took the message (250) | that it reached the inbox: it can still bounce later or land in spam. Check the inbox. |
+| Telegram | `telegram message_id N` | the Bot API created message N in the configured chat | that someone read it |
+| Desktop | `shown by Windows` | the toast call succeeded | that Focus Assist did not hide it |
+
+So a live test counts as passed when the receipt is there **and** you have seen the message
+arrive. Record both in section 1.
 
 ## 5. Delivery, retries and failures
 
 - A failed send is retried after 1, 2, 4 and 8 minutes (5 attempts in all).
-- Errors that cannot succeed fail at once: bad credentials, unknown chat, or the channel
-  switched off.
+- Errors that cannot succeed fail at once:
+  - email: login rejected (535), and any 5xx answer, such as a refused sender or recipient
+    (550, 553) or a message that is too large (552);
+  - Telegram: HTTP 400, 401, 403 or 404 (bad token, unknown chat, bot blocked);
+  - a channel that was switched off.
+- Temporary errors follow the retry schedule: SMTP 4xx (greylisting, 421), a dropped
+  connection, a timeout or DNS failure, Telegram 429 or 5xx, and a Telegram reply without a
+  message id.
+- Error texts never contain the password, the bot token or the recipient address.
 - Pending retries are sent by the API health loop (every 5 minutes) and at the end of each cycle.
   To send them by hand:
   ```powershell

@@ -4,3 +4,5 @@
 # empty GROQ_API_KEY_0n= lines: the rule's match runs on into the next line's variable name
 36456f90e71d602f025c5e9665e9d9ae03c53733:.env.example:generic-api-key:19
 36456f90e71d602f025c5e9665e9d9ae03c53733:.env.example:generic-api-key:21
+# docs/SECURITY_AUDIT.md quoted the synthetic test key from tests/unit/test_memory.py (reviewed 2026-12-07; the literal was removed from the doc afterwards)
+eae7559e573a726984703bb568bfeacfcfd05ba7:docs/SECURITY_AUDIT.md:aws-access-token:58

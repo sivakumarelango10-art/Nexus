@@ -308,3 +308,74 @@ def test_cancel_endpoint_needs_the_token(tmp_path: Path) -> None:
         JobQueue(db).complete(finished, {})
         assert http.post(f"/api/jobs/{finished}/cancel", headers=auth).status_code == 409
         assert http.post("/api/jobs/999/cancel", headers=auth).status_code == 404
+
+
+def _python_project(tmp_path: Path) -> Path:
+    root = tmp_path / "proj"
+    (root / "tests").mkdir(parents=True, exist_ok=True)
+    (root / "requirements.txt").write_text("requests\n", encoding="utf-8")
+    (root / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (root / "tests" / "test_app.py").write_text("def test_x():\n    assert True\n",
+                                                encoding="utf-8")
+    return root
+
+
+def _scripted_box(outcomes: dict[str, tuple[int, str, bool]], ran: list[str]) -> Any:
+    from contextlib import nullcontext
+
+    from nexus.execution.sandbox import StepResult
+
+    class Session:
+        def step(self, name: str, *_a: object, **_k: object) -> StepResult:
+            ran.append(name)
+            code, out, timed_out = outcomes.get(name.split(":", 1)[0], (0, "", False))
+            return StepResult(name, code, out, "", timed_out, 1.0, False)
+
+    class Box:
+        def available(self) -> bool:
+            return True
+
+        def session(self, *_a: object) -> Any:
+            return nullcontext(Session())
+
+    return Box()
+
+
+def test_failed_tool_install_skips_the_test_run_instead_of_blaming_the_repository(
+        tmp_path: Path) -> None:
+    # NEXUS self-scan #131: python-tools timed out, so pytest was never installed; the test step
+    # still ran, said "No module named pytest", and became a high test-failure finding.
+    from tests.unit.test_repair import settings_for
+
+    ran: list[str] = []
+    box = _scripted_box({"python-tools": (-1, "", True)}, ran)
+    out = scan_service.analyze_tree(settings_for(tmp_path), _python_project(tmp_path), True,
+                                    sandbox=box)
+    states = {str(s["name"]).split(":")[0]: s.get("skipped") for s in out.steps}
+    assert states["pytest"] == "prerequisite failed" and "pytest:." not in ran
+    assert states["ruff"] == states["bandit"] == "prerequisite failed"
+    assert not [f for f in out.findings if f.tool == "pytest"]
+    assert coverage_report(out.steps, "partial")["categories"]["test"] == "skipped"
+
+
+def test_missing_test_runner_is_recorded_as_not_run_not_as_a_failing_suite(
+        tmp_path: Path) -> None:
+    from tests.unit.test_repair import settings_for
+
+    ran: list[str] = []
+    box = _scripted_box({"pytest": (1, "/work/.nexus/venv/bin/python: No module named pytest",
+                                    False)}, ran)
+    out = scan_service.analyze_tree(settings_for(tmp_path), _python_project(tmp_path), True,
+                                    sandbox=box)
+    (pytest_step,) = [s for s in out.steps if str(s["name"]).startswith("pytest:")]
+    assert pytest_step["skipped"] == "scanner tool unavailable"
+    assert not [f for f in out.findings if f.tool == "pytest"]
+    assert coverage_of(out.steps) < 1.0  # an unrun suite never counts as covered
+
+    # a real failing suite is still reported
+    ran.clear()
+    box = _scripted_box({"pytest": (1, "FAILED tests/test_app.py::test_x - assert False",
+                                    False)}, ran)
+    out = scan_service.analyze_tree(settings_for(tmp_path), _python_project(tmp_path), True,
+                                    sandbox=box)
+    assert [f.rule for f in out.findings if f.tool == "pytest"] == ["test-failure"]

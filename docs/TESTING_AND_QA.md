@@ -33,7 +33,7 @@ the reason, never skipped silently. While a scan worker holds `.venv\Scripts\nex
 | Suite | Result |
 |---|---|
 | ruff, pyright | clean |
-| pytest | **413 passed**, 5 deselected (1 live, 4 docker) |
+| pytest | **430 passed**, 5 deselected (1 live, 4 docker); 2026-12-07 afternoon. `-m docker`: 4 passed; `-m live`: 1 passed |
 | pytest -m docker | **4 passed** |
 | pytest -m live | **1 passed** (read-only calls to the owner's GitHub account) |
 | ESLint, tsc | clean |
@@ -65,7 +65,7 @@ the in-memory GitHub and fake providers in the test suite.
 | N | Backup and restore | **verified (real)** | Backup, restore drill, and NEXUS started against a restored copy in a separate folder ([BACKUP_AND_RECOVERY §3](BACKUP_AND_RECOVERY.md)) |
 | O | 3D command centre | **verified (real API, seeded data)** | E2E: stop and resume through the API while the page only watches; the avatar follows over SSE with no navigation. Gate 10: avatar state equals the backend's job state. |
 | P | Notifications | **desktop verified (real); email and Telegram blocked** | 39 real desktop deliveries, 0 failed. Email and Telegram are not configured: `nexus notify check` on 2026-12-07 found no settings and no stored secrets. Live sends are blocked on owner credentials; failure handling and duplicate prevention are tested with fakes ([NOTIFICATIONS §1](NOTIFICATIONS.md)) |
-| Q | Recovery | **verified (real, scratch data)**; real reboot not done | Drill below, and a simulated restart drill on a copy of the live database ([SCHEDULER_OPERATIONS §6a](SCHEDULER_OPERATIONS.md)). A real Windows reboot needs the owner. |
+| Q | Recovery | **verified (real, scratch data)**; real reboot: **one check failed** | Drill below, and a simulated restart drill on a copy of the live database ([SCHEDULER_OPERATIONS §6a](SCHEDULER_OPERATIONS.md)). A real restart on 2026-12-07 13:14, with NEXUS idle: data, services, policy and audit chain intact, but the sign-in health check ended 0xC000013A without output ([operations/REAL_REBOOT_VERIFICATION](operations/REAL_REBOOT_VERIFICATION.md)). |
 
 ### Workflow Q drill (2026-12-07)
 

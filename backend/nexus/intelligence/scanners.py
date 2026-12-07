@@ -37,6 +37,10 @@ class ScanStep:
     analysis: bool = True  # counts towards scan coverage (installs do not)
     cache: str | None = None  # shared dependency cache ecosystem (install steps only)
     cache_dir: str = "."  # project directory whose lockfile keys the cache
+    needs: tuple[str, ...] = ()  # other groups whose required step must have succeeded
+    # output that means the scanner's own tool is missing: the step is logged as skipped (not
+    # run), never parsed into findings against the repository
+    unavailable: str | None = None
 
 
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
@@ -83,7 +87,9 @@ def python_steps(project: PythonProject, run_tests: bool) -> list[ScanStep]:
         ScanStep(f"python-tools:{label}", PYTHON_IMAGE,
                  f"cd /tmp && python -I -m venv {VENV} && {pip} ruff bandit pip-audit pytest",
                  network=True, required=True, group=tools_group, analysis=False,
-                 parser=_deps_parser("python-tools"), timeout_s=300, cache="pip"),
+                 # 600 s: usually ~50 s, but scan #131 took over 300 s on a slow link right
+                 # after Docker started, and that one timeout skipped lint, security and tests
+                 parser=_deps_parser("python-tools"), timeout_s=600, cache="pip"),
         ScanStep(f"ruff:{label}", PYTHON_IMAGE,
                  f"{VENV}/bin/ruff check {d} --no-cache --output-format json --exit-zero "
                  "--select E9,F,B --extend-exclude .nexus,node_modules",
@@ -106,10 +112,13 @@ def python_steps(project: PythonProject, run_tests: bool) -> list[ScanStep]:
             f"python-deps:{label}", PYTHON_IMAGE, " && ".join(installs) or "true",
             network=True, required=True, group=tests_group, analysis=False,
             parser=_deps_parser("pip"), timeout_s=900))
+        # pytest itself comes from the tools step: if that failed, a test run would only
+        # report "No module named pytest" against the repository (seen on NEXUS, scan #131)
         steps.append(ScanStep(
             f"pytest:{label}", PYTHON_IMAGE,
             f"cd {d} && {VENV}/bin/python -m pytest -q -p no:cacheprovider --no-header "
-            "--maxfail=20 2>&1", network=False, parser=parse_pytest, group=tests_group))
+            "--maxfail=20 2>&1", network=False, parser=parse_pytest, group=tests_group,
+            needs=(tools_group,), unavailable=r"No module named ['\"]?pytest['\"]?\s*$"))
     return steps
 
 

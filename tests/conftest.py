@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -54,6 +56,33 @@ def _no_real_alerts(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, str]]:
     monkeypatch.setattr("smtplib.SMTP", refuse_smtp)
     monkeypatch.setattr("smtplib.SMTP_SSL", refuse_smtp)
     return toasts
+
+
+_REAL_DATA_DIR = (Path(__file__).resolve().parents[1] / "data").resolve()
+
+
+@pytest.fixture(autouse=True)
+def _no_writes_to_the_real_log() -> Iterator[None]:
+    """`cli.main` calls `configure_logging(settings.log_dir)`, which installs a file handler on
+    the root logger. Before this guard, a test that ran the CLI without `NEXUS_DATA_DIR` pointed
+    that handler at the owner's data/logs/nexus.jsonl, and every later test in the session wrote
+    fake events ("Disk full", approvals for made-up repos) into the real operational log.
+    Each test now gets the root logger back as it found it, and fails if it aimed a handler at
+    the real data directory."""
+    root = logging.getLogger()
+    handlers, level = list(root.handlers), root.level
+    yield
+    added = [h for h in root.handlers if h not in handlers]
+    leaked = [h.baseFilename for h in added if isinstance(h, logging.FileHandler)
+              and Path(h.baseFilename).resolve().is_relative_to(_REAL_DATA_DIR)]
+    for h in added:
+        root.removeHandler(h)
+        h.close()
+    for h in handlers:
+        if h not in root.handlers:
+            root.addHandler(h)
+    root.setLevel(level)
+    assert not leaked, f"test logged into the real data directory: {leaked}"
 
 
 @pytest.fixture
