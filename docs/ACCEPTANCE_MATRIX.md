@@ -1,7 +1,7 @@
 # Acceptance matrix
 
 Every requirement of the completion mission, with its status and evidence. Checked on
-2026-12-07 (updated 15:45 IST, after a real Windows restart; see [FINAL_MISSION_PROGRESS](FINAL_MISSION_PROGRESS.md)). The workflow-level detail (A–Q) is in [TESTING_AND_QA §3](TESTING_AND_QA.md), and the
+2026-12-07 (updated 16:25 IST: approval #3 executed; earlier a real Windows restart; see [FINAL_MISSION_PROGRESS](FINAL_MISSION_PROGRESS.md)). The workflow-level detail (A–Q) is in [TESTING_AND_QA §3](TESTING_AND_QA.md), and the
 earlier stage-by-stage record is in [IMPLEMENTATION_TRACKER](IMPLEMENTATION_TRACKER.md).
 
 | Status | Meaning |
@@ -34,7 +34,7 @@ earlier stage-by-stage record is in [IMPLEMENTATION_TRACKER](IMPLEMENTATION_TRAC
 | 12 | AI circuit breaker and 429 back-off | ✅ tested | `test_ai_router.py` |
 | 13 | Quota scope `provider` kept; no key rotation to get around limits | ✅ real | setting unchanged; `test_429_never_rotates_to_another_project_or_account_by_default` |
 | 14 | Project creator: templates install, build and test | ✅ real (sandbox) | `pytest -m docker`: 4 passed; a broken Node test script found and fixed |
-| 15 | Project creator: create a real repository | 🔒 blocked (owner decision) | approval #3 (`create_repo`, private `mindvault-cli`, 9 starter files, no secrets found, name free on GitHub) is pending, expires 2026-12-14 03:07 UTC. Content reviewed 2026-12-07: 1,476 bytes, gitleaks clean, manifest SHA-256 `625f5930…e992b6` ([FINAL_COMPLETION_REPORT §F](FINAL_COMPLETION_REPORT.md)). New approvals now pin this hash (S-2) |
+| 15 | Project creator: create a real repository | ✅ real | approval #3 approved by the owner in chat and executed 2026-12-07 10:48 UTC (job #125): private `mindvault-cli` created, commit `4b7db3c` with exactly the 9 approved files, every SHA-256 equal to the approved manifest `625f5930…e992b6`; audit #546–#550 ([FINAL_COMPLETION_REPORT §F](FINAL_COMPLETION_REPORT.md)) |
 | 16 | Shared dependency cache, size cap enforced | ✅ real + ✅ tested | live hit 12.1 s → 5.4 s; first hits in the live database 2026-12-07 (NEXUS scan #132: npm install 409.6 s → 44.8 s, Python tools timeout → 50.9 s); cap after every cycle (`test_unattended_cycle.py`) |
 | 17 | 3D command centre shows real backend state live | ✅ real API, seeded data | Workflow O e2e test; gate 10 ([3D_COMMAND_CENTRE §4](3D_COMMAND_CENTRE.md)) |
 | 18 | UI gates: zero console errors, CLS 0, WebGL loss recovery, reduced motion, axe | ✅ real (Chromium) | `npm run e2e`; result in [TESTING_AND_QA §2](TESTING_AND_QA.md) |

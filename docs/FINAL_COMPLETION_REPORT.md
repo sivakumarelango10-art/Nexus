@@ -7,7 +7,7 @@ Updated 2026-12-07 15:50 IST (10:20 UTC), after a real Windows restart and the a
 | | |
 |---|---|
 | **Final status** | **IMPLEMENTATION COMPLETE, OPERATIONAL VERIFICATION BLOCKED** (section G) |
-| **Completion** | Implementation **100 %** of the mandatory criteria (49 / 49). Operational verification **92 %** (45 / 49 verified; 2 blocked on the owner, 1 failed a check on a real restart and needs another one, 1 waiting for its scheduled time). Every criterion has equal weight; section B lists all of them. |
+| **Completion** | Implementation **100 %** of the mandatory criteria (49 / 49). Operational verification **94 %** (46 / 49 verified; 1 blocked on owner credentials, 1 failed a check on a real restart and needs another one, 1 waiting for its scheduled time). Every criterion has equal weight; section B lists all of them. |
 | **Release version** | `0.1.0` (untagged: a tag on the public repository needs the owner's approval) |
 | **Release commit** | `63c7a2d` on `main` (CI run 47789207885 green). This pass's fixes follow it; their CI is recorded in [operations/RELEASE_EVIDENCE](operations/RELEASE_EVIDENCE.md) after the push |
 | **Release date** | 2026-12-07 |
@@ -37,9 +37,8 @@ Still open, and why:
 
 | # | Criterion | Why it is not verified |
 |---|---|---|
-| 15 | Create a real repository | yes | `test_creator.py` (fake GitHub), content pin test | approval #3 requested, pending; content reviewed, manifest hash in section F | **owner decision** | 🔒 |
 | 24 | Reboot survival | real restart 2026-12-07 13:14: NEXUS came back intact, but the sign-in health check ended 0xC000013A with no output. Needs one more restart with the new wrapper trace |
-| 30 | Email and Telegram | yes | `test_notifications.py` (fakes, 13 failure classes, receipts), config validation | none: not configured | **owner credentials** | 🔒 |
+| 30 | Email and Telegram | no credentials configured; no real send has happened |
 | 23 | On-time 02:00 run | the next slot is 2026-12-08 02:00; it has not happened yet |
 
 ## B. Acceptance matrix
@@ -65,7 +64,7 @@ and links: [ACCEPTANCE_MATRIX](ACCEPTANCE_MATRIX.md).
 | 12 | AI breaker and 429 back-off | yes | `test_ai_router.py` | — | tested only | ✅ |
 | 13 | No quota evasion (`provider` scope) | yes | `test_429_never_rotates…` | setting unchanged | quota groups: owner decision | ✅ |
 | 14 | Project templates install, build, test | yes | `pytest -m docker` 4 passed | real sandbox | — | ✅ |
-| 15 | Create a real repository | yes | `test_creator.py` (fake GitHub) | approval #3 requested, pending (section F) | **owner decision** | 🔒 |
+| 15 | Create a real repository | yes | `test_creator.py` (fake GitHub), content pin test | **live 2026-12-07 10:48 UTC**: approval #3 approved by the owner, executed by the worker (job #125); private repo created, commit `4b7db3c`, 9 files, every SHA-256 equal to the approved manifest; audit #546–#550 | — | ✅ |
 | 16 | Dependency cache with size cap | yes | `test_depcache.py`, `test_unattended_cycle.py` | 12.1 s → 5.4 s hit (separate run); live: NEXUS scan #132, npm 409.6 s → 44.8 s, Python tools 50.9 s | — | ✅ |
 | 17 | 3D centre shows live backend state | yes | Workflow O e2e, gate 10 | real API, seeded data | — | ✅ |
 | 18 | UI gates (errors, CLS, WebGL loss, reduced motion, axe) | yes | 48 Playwright tests | Chromium on this PC | — | ✅ |
@@ -82,7 +81,7 @@ and links: [ACCEPTANCE_MATRIX](ACCEPTANCE_MATRIX.md).
 | 28 | No duplicate or destructive action after interruption | yes | `test_orchestrator.py`, `test_approval_failures.py` | Workflow Q; restart drill: replayed publish/merge refused, 0 GitHub calls | — | ✅ |
 | 29 | Dashboard and desktop notifications | yes | `test_notifications.py` | 39 desktop deliveries, 0 failed | — | ✅ |
 | 29a | Notification events | yes | `test_repair.py`, `test_notifications.py` | scan, security, cycle alerts delivered | PR/merge events new since the fixture runs | ✅ |
-| 30 | Email and Telegram | yes | `test_notifications.py` (fakes), config validation | none: not configured | **owner credentials** | 🔒 |
+| 30 | Email and Telegram | yes | `test_notifications.py` (fakes, 13 failure classes, receipts), config validation | none: not configured | **owner credentials** | 🔒 |
 | 31 | One health report | yes | `test_diagnostics.py`, e2e | `nexus doctor`, Platform health panel | — | ✅ |
 | 32 | Audit log readable and verified | yes | `test_audit_view.py` | `audit-verify` OK | — | ✅ |
 | 33 | Dependency vulnerabilities | — | pip-audit, npm audit | 0 / 0 | — | ✅ |
@@ -95,7 +94,7 @@ and links: [ACCEPTANCE_MATRIX](ACCEPTANCE_MATRIX.md).
 | 40–46 | Lint, types, unit, docker, live, dashboard, e2e, database checks | — | section C | — | — | ✅ |
 | 47 | CI green on the release commit | — | GitHub Actions | `c35e3a5`: backend and dashboard jobs green | — | ✅ |
 
-45 verified + 2 blocked (15, 30) + 1 failed (24) + 1 pending (23) = 49. No criterion was
+46 verified + 1 blocked (30) + 1 failed (24) + 1 pending (23) = 49. Criterion 15 was verified live on 2026-12-07 after the owner approved #3. No criterion was
 redefined. 24 was tried for real and is recorded as failed rather than passed: its own
 documented expectation (health check result 0 at sign-in) was not met.
 
@@ -172,13 +171,13 @@ need the owner's GitHub login or Docker out of the default run.
 | Blocked by | Item |
 |---|---|
 | Missing credentials | Email (SMTP account + app password) and Telegram (bot token + chat id): one real test send each. Procedure: [NOTIFICATIONS §3–4](NOTIFICATIONS.md); secrets go into Windows Credential Manager (`nexus keys set`), never `.env` or Git. |
-| User decision | **Approval #3**, see below. The quota groups (keep `provider` scope until decided). Tagging `0.1.0`. Triage of NEXUS's own test-fixture findings. |
+| User decision | The quota groups (keep `provider` scope until decided). Tagging `0.1.0`. Triage of NEXUS's own test-fixture findings. |
 | Owner action | One more Windows restart, at any convenient time, then the checks in [SCHEDULER_OPERATIONS §6a](SCHEDULER_OPERATIONS.md) (the wrapper now records start and end) |
 | Time | The 2026-12-08 02:00 scheduled cycle (on mains power, task unchanged) |
 | Missing permissions | None. Real repositories other than the fixture are read-only by design. |
 | External services | None blocking. Cloud AI is optional; local AI works. |
 
-**Approval #3, exactly what it authorizes** (read from the `approvals` and `project_ideas`
+**Approval #3 (approved by the owner and executed 2026-12-07 10:48 UTC; result below the table): exactly what it authorized** (read from the `approvals` and `project_ideas`
 rows; nothing was executed):
 
 | | |
@@ -194,13 +193,22 @@ rows; nothing was executed):
 | Expires | 2026-12-14 03:07 UTC |
 | Not authorized by it | anything public, any other repository, any later commit, CI or secrets |
 
+**Result, verified on GitHub (read-only) after execution:** the repository is private, the default
+branch is `main`, and the description is "Personal Knowledge Vault CLI". There are two commits:
+`692a856` "Initial commit" (GitHub's auto-init) and `4b7db3c` "chore: starter project scaffolded
+by NEXUS AI". The tree has exactly the 9 approved files, and each one's SHA-256 matches the
+manifest above (no extra or missing file). Audit: #546 `approval.approved` (actor `cli`, the
+owner's words as reason), #547 `github.repo_created` {private: true}, #548 `github.commit`,
+#549 `project.created` with `manifest_sha256` `625f5930…e992b6` (equal to the approved hash),
+#550 `approval.executed`, error none. Audit chain OK, 551 entries.
+
 ## G. Final completion decision
 
 **IMPLEMENTATION COMPLETE, OPERATIONAL VERIFICATION BLOCKED.**
 
-Every mandatory requirement is implemented and tested, and 45 of 49 are verified in real
+Every mandatory requirement is implemented and tested, and 46 of 49 are verified in real
 operation. It is not VERIFIED COMPLETE:
-- 15 and 30 need the owner (a decision, credentials);
+- 30 needs the owner's credentials;
 - 24 failed one check on a real restart and needs another;
 - 23 needs the 2026-12-08 02:00 run to happen.
 

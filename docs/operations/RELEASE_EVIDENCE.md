@@ -13,7 +13,8 @@ results is checked the same way; its own result is given in the session report.
 | `eab8af9` | `nexus notify check` | (pushed together with `63c7a2d`; CI ran on the tip) | | |
 | `63c7a2d` | closure pass: fleet rescan results, restart drill, notification check | 47789207885 | ✅ | ✅ |
 | `9915363` | afternoon fixes: log isolation, approval content pin, scanner prerequisite, notification classification and receipts, wrapper trace | 47797485024 | ✅ | ✅ |
-| next | fleet freshness (D-09), evidence for `9915363` and scan #132 | checked after the push, reported in the session | | |
+| `cc82148` | fleet freshness (D-09), evidence for `9915363` and scan #132 | 47799071718 | ✅ | ✅ |
+| next | approval #3 executed: criterion 15 evidence | checked after the push, reported in the session | | |
 
 ## Local gates on the working tree before the afternoon commit (2026-12-07)
 

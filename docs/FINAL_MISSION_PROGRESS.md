@@ -106,11 +106,23 @@ Not defects (checked):
   npm install 44.8 s (was 409.6 s).
 - D-09 found and fixed (next commit).
 
+## 2026-12-07 16:18: criterion 15 closed
+
+- `cc82148` pushed; CI run 47799071718: backend ✅, dashboard ✅ (10:21 UTC).
+- Owner in chat: "Yes, approve #3". Before approving, everything was checked again: status
+  pending, expiry 2026-12-14 03:07 UTC, the rendered content's manifest still
+  `625f5930…e992b6`, and the name still free (GitHub 404).
+- `nexus approvals approve 3` (reason quotes the owner) → job #125 → `nexus worker`:
+  1 succeeded. GitHub, read-only: private, `main`, commits `692a856` (auto-init) and `4b7db3c`;
+  exactly the 9 approved files, each SHA-256 equal to the manifest. Audit #546–#550; chain OK
+  (551). Idea #1 → `created`.
+- Acceptance: **46/49**.
+
 ## Still open after this pass
 
 | What | Why blocked | Exact operation | Risk | Expected result | How to authorize |
 |---|---|---|---|---|---|
-| Criterion 15 | owner decision | create private `sivakumarelango10-art/mindvault-cli`; one commit of the 9 files (manifest hash above) | creates a repo in the owner's account (private; deletable) | private repo with 9 files; audit `project.created` with the same hash | approve approval #3 (`uv run nexus approvals approve 3 --reason "<why>"`, or the dashboard); the next worker run carries it out |
+| ~~Criterion 15~~ | done 2026-12-07 10:48 UTC | | | | |
 | Criterion 23 | real-world event | Task Scheduler starts the cycle at 02:00 on 2026-12-08 | none | `cycle_runs` row with trigger `scheduled`, slot 2026-12-08, on time, succeeded | keep the laptop plugged in and signed in at 02:00 |
 | Criterion 24 | needs a restart | restart Windows once more and check SCHEDULER_OPERATIONS §6a step 3 plus the wrapper lines | unsaved work in open apps | health check `start`/`end` with `"exit":0`, doctor OK | restart whenever convenient |
 | Criterion 30 | credentials | store the SMTP password / bot token with `nexus keys`, set the `.env` names, then `nexus notify check` and `nexus notify test --severity ERROR` | a real email and Telegram message are sent | receipts recorded and messages seen | the owner configures and runs the test (NOTIFICATIONS §3–4) |

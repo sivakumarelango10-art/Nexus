@@ -74,9 +74,11 @@ had been created from that template, so nothing on GitHub was affected.
 Unit tests (`tests/unit/test_creator.py`) cover scoring, name rules, hostile idea text, private
 creation against a fake GitHub, and existing-name rejection.
 
-**Not verified live:** creating a real repository on GitHub. The first request, approval #3
-(`mindvault-cli`, `python-cli`), is waiting for the owner. Creating it is an outward-facing
-action that only the owner may approve.
+**Verified live (2026-12-07 10:48 UTC):** the owner approved #3 (`mindvault-cli`,
+`python-cli`). The worker created the private repository and committed exactly the 9 rendered
+files. Each file's SHA-256 on GitHub equals the manifest reviewed before approval, and the
+`project.created` audit entry records the same `manifest_sha256`. Approvals requested from now on
+also store that manifest, and execution refuses content that changed after approval.
 
 ## 4. Limits
 
