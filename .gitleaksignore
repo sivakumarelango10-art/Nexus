@@ -1,0 +1,6 @@
+# Reviewed false positives (docs/SECURITY_AUDIT.md, 2026-12-07). Add a line only after review.
+# synthetic AWS-style key in the test that proves the memory store refuses secrets
+9ccbb2ddffcad616650591c5db74b57a33ff01e4:tests/unit/test_memory.py:aws-access-token:114
+# empty GROQ_API_KEY_0n= lines: the rule's match runs on into the next line's variable name
+36456f90e71d602f025c5e9665e9d9ae03c53733:.env.example:generic-api-key:19
+36456f90e71d602f025c5e9665e9d9ae03c53733:.env.example:generic-api-key:21

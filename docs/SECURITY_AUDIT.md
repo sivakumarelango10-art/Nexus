@@ -1,0 +1,103 @@
+# Security audit — 2026-12-07
+
+Scope: the NEXUS AI repository (backend, dashboard, CI workflows, git history) and its runtime
+data on the owner's machine (`data/logs`, `data/database`, `data/reports`, `data/evidence`).
+The threat model and the invariants being checked are in [SECURITY_MODEL.md](SECURITY_MODEL.md);
+approval rules are in [APPROVAL_AND_SECURITY.md](APPROVAL_AND_SECURITY.md).
+
+Every result below comes from a command run on 2026-12-07 against commit `4d052de` plus the
+fixes listed under "Changed by this audit". Re-run the commands in the last section to refresh it.
+
+## Summary
+
+| Area | Tool / method | Result |
+|---|---|---|
+| Python dependencies | `pip-audit` on `uv export --no-dev` | **0 known vulnerabilities** |
+| Dashboard dependencies | `npm audit` (prod and all) | **0 vulnerabilities** |
+| Python static analysis | `bandit -r backend/nexus` (13,240 LoC) | 0 High, 4 Medium (all false positives, below), 16 Low |
+| CI workflows | `zizmor` 1.33.1 (offline) | **0 findings** after the fixes below (before: actions on mutable tags, persisted checkout token) |
+| Secrets in git history | `gitleaks git .` (8.30.1, full history) | 3 hits, **all false positives** (below) |
+| Secrets in runtime data | `gitleaks dir` on logs, reports, evidence, database | logs/reports/evidence clean; 1 database hit is a finding fingerprint, not a credential |
+| Tracked secret files | `git ls-files` for `.env`, keys, credentials | only `.env.example` (all values empty, checked across history) |
+| API write surface | AST check of `backend/nexus/api/app.py` | **19 / 19** state-changing endpoints call `require_token` (constant-time compare, fails closed when no token is configured) |
+| GitHub client | code review of `github/client.py` | every request passes `READ_METHODS`; anything else raises `ReadOnlyViolation` |
+| Sandbox isolation | code review of `execution/sandbox.py` | uid 10001, `--cap-drop ALL`, `no-new-privileges`, read-only root FS, pids/CPU/memory limits, `--network none` for every step that runs repository code |
+
+No open High or Critical issue in NEXUS itself.
+
+## Changed by this audit
+
+1. **CI actions pinned to commit SHAs** (`.github/workflows/ci.yml`, `public-snapshot.yml`).
+   The SHAs are the ones the previous tags resolved to on 2026-12-07, so the code that runs is
+   unchanged:
+   - `actions/checkout` 11d5960… (v4.4.0)
+   - `astral-sh/setup-uv` d4b2f3b… (v5.4.2)
+   - `actions/setup-node` 49933ea… (v4.4.0)
+   - `actions/upload-artifact` ea165f8… (v4.6.2)
+
+   A moved or compromised tag can no longer change what CI executes.
+2. **`persist-credentials: false`** on every checkout. No job pushes, so the job token is no
+   longer left in `.git/config` for later steps (`uv sync`, `npm ci`, the test suite) to read.
+3. **`.gitleaksignore`** records the three reviewed false positives by fingerprint, so a future
+   scan shows only new hits.
+
+Earlier in this release (CHANGELOG "Unreleased: unattended cycle"):
+- A repository-shipped `.nexus/` folder is discarded before the sandbox copy runs.
+- The Python tool venv is created from `/tmp` with `python -I`, so a repository cannot
+  shadow the standard library during tool installation.
+- The dependency cache is mounted only for install steps, keyed by lockfile hash, and wiped on
+  an integrity error.
+
+## Findings reviewed and accepted
+
+| Finding | Where | Assessment |
+|---|---|---|
+| bandit B108 `/tmp` ×3 | `execution/sandbox.py:117,157` | The paths are inside the container: a private, size-limited, `nosuid` tmpfs. They are never host paths. |
+| bandit B104 bind-all | `intelligence/secrets_scan.py:65` | `0.0.0.0` is a member of a set of host names to **match** in scanned config text; nothing binds to it. Already marked `noqa: S104`. |
+| bandit Low ×16 | `subprocess` use (B404/B603), the env-var name `NEXUS_TELEGRAM_BOT_TOKEN` (B105) | Commands are argument lists with no shell and no user-controlled executable. B105 matched a variable *name*. |
+| gitleaks aws-access-token | `tests/unit/test_memory.py:114` | The synthetic `AKIAABCDEFGHIJKLMNOP` fixture proves the memory store refuses secrets. |
+| gitleaks generic-api-key ×2 | `.env.example:19,21` (initial commit) | The rule's match runs from an empty `GROQ_API_KEY_0n=` into the next line's variable name. No key line in the file's history has ever had a value. |
+| gitleaks generic-api-key | `data/database` (WAL page) | A bandit finding row's dedup fingerprint `backend/tests/test_api.py=<hash>` from a scanned repository. Not a credential. |
+
+## Residual risks and owner decisions
+
+- **Unattended autonomy level.** `nexus doctor` reports global mode 5 (full) with 0 repositories
+  in the write scope. Nothing can be written today, but adding a repository to the write scope
+  makes it eligible immediately. The owner should confirm that is intended
+  ([AUTONOMY.md](AUTONOMY.md)).
+- **Local API.** It binds to `127.0.0.1` by default (`NEXUS_API_HOST`). CORS allows only the
+  local dashboard origins. Reads are not token-gated: anything running as the same user on this
+  machine can read findings. Exposing the API on a LAN needs a reverse proxy with TLS and auth
+  ([DEPLOYMENT.md](DEPLOYMENT.md)).
+- **Dashboard headers.** `nosniff`, `no-referrer` and `X-Frame-Options: DENY` are set. A strict
+  Content-Security-Policy is not set yet, because the 3D scene and Next.js inline runtime need a
+  nonce-based policy. Tracked as a follow-up.
+- **Secret scanning in CI.** gitleaks is run locally, not in CI. Adding it means a new
+  third-party action, so it waits for the owner's approval.
+- **Docker Desktop.** The sandbox trusts the local Docker daemon. A compromised daemon or image
+  registry is out of scope. Images are the official `node`/`python` images, pulled by tag.
+- **Findings in other repositories.** The fleet scan reports critical issues (for example leaked
+  credentials) in several of the owner's repositories. These are **their** findings, recorded
+  in [FLEET_FINDINGS.md](FLEET_FINDINGS.md). They are not NEXUS vulnerabilities, and NEXUS does
+  not modify those repositories without approval.
+
+## Re-running the audit
+
+```powershell
+uv export --no-hashes --no-dev --format requirements-txt > $env:TEMP\req.txt; uvx pip-audit -r $env:TEMP\req.txt
+```
+```powershell
+uvx bandit -q -r backend/nexus -ll
+```
+```powershell
+cd apps/dashboard; npm audit; cd ../..
+```
+```powershell
+uvx zizmor .github/workflows/
+```
+```powershell
+gitleaks git . --redact
+```
+```powershell
+gitleaks dir data/logs --redact
+```
