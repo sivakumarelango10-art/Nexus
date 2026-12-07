@@ -372,3 +372,32 @@ not touched): "prisma" appears only in `package.json`, the lockfile, `prisma/sch
 imports `@prisma/client` or `PrismaClient`. 38 source files use Supabase. **Recommendation
 unchanged: Proposal A**, remove both Prisma packages and the empty schema. Proposal B only if
 Prisma is planned. #1607 stays an open proposal: changing that repository needs your approval.
+
+## Final pass, 2026-12-07 evening
+
+### Typing-Agent (#119, 75 %): measured, not assumed
+
+The mission asked whether a repository-specific, isolated `pip` cache would let the test step
+run. A per-repository volume would be safe: only that repository's own installs would read
+it, so it could poison only itself. Before writing that code it was measured in a throwaway
+container with the scan's hardening (non-root, all capabilities dropped, 2 CPUs, 4 GB) and the
+repository's own `answer_agent/requirements.txt`:
+
+| Run | Result | Time |
+|---|---|---|
+| cold, empty cache | **failed**: `Failed building wheel for evdev` | 824 s (the scan's limit is 900 s) |
+| warm, 373 MB cache | **failed**: the same `evdev` build error | 21 s |
+| wheels only (`--only-binary=:all:`) | no wheel for `pyautogui` | 6 s |
+
+Root cause: `pynput` requires `evdev` on Linux. `evdev` ships only as source and needs a C
+compiler and kernel headers, which the slim sandbox image does not have. The repository is a
+Windows desktop app (PySide6, `pyautogui`, `pynput`, `start_agent.bat`), and its tests import
+the capture and typing modules that load these packages. A cache only turns a 15-minute timeout
+into a 21-second failure; the tests still cannot run. So **no cache was added**: it would add
+code and disk use without changing coverage. The step stays reported as it is, and coverage
+stays 75 %.
+
+What would give real coverage is a change in Typing-Agent itself, which is the owner's call
+and is not needed for any defect. Two options: platform markers (`pynput; sys_platform ==
+"win32"`) together with tests that don't import the desktop modules, or a Windows CI job.
+The scratch measurement volume was removed.
