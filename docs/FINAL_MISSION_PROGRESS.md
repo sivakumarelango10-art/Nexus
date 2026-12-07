@@ -155,6 +155,31 @@ Not defects (checked):
   `scheduler.log` grew by 0 bytes during the full test run.
 - Acceptance unchanged: **46/49** (23, 24 and 30 still need real events or the owner).
 
+## 2026-12-07 18:25–19:30: final completion pass
+
+- Baseline 18:25 IST: `main` = `origin/main` = `6a34b97`, CI green, doctor WARN only for the old
+  task result and the 2 partial repositories, queue empty, audit chain OK.
+- **D-14 fixed** (`1c0c513`; CI fix `ca2d170`, green): per-value secret fingerprints, migration
+  that keeps history but never an old blanket dismissal. NEXUS scan #134, 8 fixture findings
+  triaged one by one (1 row each), live check that a new secret in a triaged file stays open.
+- **`nexus notify setup`** added (`1c0c513`): terminal-only, secrets typed hidden into Credential
+  Manager, TEST message, arrival confirmation recorded in the audit log. Launched for the owner
+  at 18:58; not completed (no secret stored, no `.env` setting): criterion 30 still blocked.
+- **Restart evidence collector** (`ac610a8`): installed, tested in all four modes. Not armed:
+  it is armed just before the controlled restart, which waits for the 02:00 verification.
+- **Typing-Agent**: measured. `evdev` (via `pynput`) cannot build in the sandbox image; a cache
+  would only shorten the failure (824 s cold, 21 s warm). No cache added; coverage stays 75 %
+  (`37a0ef0`, FLEET_FINDINGS "Final pass").
+- **Theervu AI #1607**: Prisma re-verified unused on `2d2b833`; branch
+  `nexus/fix/remove-unused-prisma` prepared; lockfile regenerated (strict subset: 350 packages
+  removed, none added, no integrity change). Sandbox, `main` vs branch: install OK, `tsc` OK,
+  vitest 181/181 on both; offline `next build` fails identically on both (Google Fonts
+  download). Build with network: in progress.
+- Security: `gitleaks` full history (71 commits), `data/logs`, `data/evidence`: no leaks.
+  Restore drill on `nexus-20261207-130228.db`: integrity ok, audit chain ok, 4,436 rows.
+- Performance: 12 API endpoints, best of 3, 3–66 ms. `-m live` 1 passed. Dashboard lint,
+  typecheck, 18 unit tests pass.
+
 ## Still open after this pass
 
 | What | Why blocked | Exact operation | Risk | Expected result | How to authorize |
