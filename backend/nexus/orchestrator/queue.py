@@ -177,6 +177,17 @@ class JobQueue:
                 job.status, job.lease_owner, job.lease_expires_at = "queued", None, None
                 job.attempts = max(0, job.attempts - 1)
 
+    def defer(self, job_id: int, reason: str, minutes: int = 30) -> None:
+        """Put a claimed job back for later without spending an attempt: the environment it
+        needs (e.g. Docker) is down, which says nothing about the job itself."""
+        with self.db.session() as s:
+            job = s.get(Job, job_id)
+            if job is not None and job.status == "running":
+                job.status, job.lease_owner, job.lease_expires_at = "queued", None, None
+                job.attempts = max(0, job.attempts - 1)
+                job.error = f"deferred: {reason}"[:2000]
+                job.run_after = datetime.now(UTC) + timedelta(minutes=minutes)
+
     def cancel_queued(self) -> int:
         with self.db.session() as s:
             result = s.execute(update(Job).where(Job.status == "queued").values(

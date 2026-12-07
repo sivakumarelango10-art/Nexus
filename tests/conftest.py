@@ -37,6 +37,15 @@ def _no_real_alerts(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, str]]:
     # tests never call a real Ollama for embeddings; memory tests inject a fake embedder
     monkeypatch.setattr("nexus.memory.embeddings.OllamaEmbedder.embed",
                         lambda self, texts, *, query: None)
+    # tests never start Docker Desktop; the cycle's Docker check reports "up" unless a test
+    # overrides it (docker_host tests inject their own sandbox and launcher)
+    def refuse_launch(_exe: Any) -> None:
+        raise OSError("starting Docker Desktop is disabled in tests")
+
+    monkeypatch.setattr("nexus.execution.docker_host._launch", refuse_launch)
+    monkeypatch.setattr("nexus.orchestrator.cycle._docker_preflight",
+                        lambda _s, _db: {"available": True, "started": False,
+                                         "detail": "stubbed in tests"})
     monkeypatch.setattr("nexus.notify.channels.run", fake_toast)
     monkeypatch.setattr("smtplib.SMTP", refuse_smtp)
     monkeypatch.setattr("smtplib.SMTP_SSL", refuse_smtp)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
@@ -53,8 +54,16 @@ def _clamp(value: Any, lo: int = 1, hi: int = 5) -> int:
         return lo
 
 
+def normalise_name(value: Any) -> str:
+    """Models often write kebab-case names with typographic dashes (U+2011, U+2013). Fold only
+    those to the ASCII hyphen; spaces, underscores and anything else outside [a-z0-9-] still
+    fail validation."""
+    text = unicodedata.normalize("NFKC", str(value or "")).strip().lower()
+    return "".join("-" if unicodedata.category(ch) == "Pd" else ch for ch in text)
+
+
 def score_idea(raw: dict[str, Any], portfolio: list[str]) -> ScoredIdea:
-    name = str(raw.get("name", "")).strip().lower()
+    name = normalise_name(raw.get("name", ""))
     if not NAME_RE.match(name) or "--" in name:
         raise CreatorError(f"invalid repository name {name!r}")
     template = str(raw.get("template", "python-cli"))

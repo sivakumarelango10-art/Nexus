@@ -35,6 +35,11 @@ class SandboxError(RuntimeError):
     pass
 
 
+class SandboxUnavailable(SandboxError):
+    """Docker itself is not reachable: an environment problem, not a property of the
+    repository. Work that needs the sandbox waits for it instead of being recorded as failed."""
+
+
 @dataclass(frozen=True)
 class SandboxLimits:
     cpus: float = 2.0

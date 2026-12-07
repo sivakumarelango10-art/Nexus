@@ -52,6 +52,8 @@ class Settings:
     sandbox_memory: str = "4g"
     sandbox_timeout_s: int = 900
     max_repo_size_mb: int = 500
+    docker_autostart: bool = True
+    docker_start_wait_s: int = 240
     # --- autonomy policy ---
     write_allowlist: tuple[str, ...] = ()
     fixture_repo: str = "nexus-sandbox-fixture"
@@ -134,6 +136,8 @@ class Settings:
             sandbox_memory=merged.get("NEXUS_SANDBOX_MEMORY") or "4g",
             sandbox_timeout_s=int(merged.get("NEXUS_SANDBOX_TIMEOUT_S") or 900),
             max_repo_size_mb=int(merged.get("NEXUS_MAX_REPO_SIZE_MB") or 500),
+            docker_autostart=_bool(merged.get("NEXUS_DOCKER_AUTOSTART"), True),
+            docker_start_wait_s=int(merged.get("NEXUS_DOCKER_START_WAIT_S") or 240),
             write_allowlist=_csv(merged.get("NEXUS_WRITE_ALLOWLIST")),
             fixture_repo=merged.get("NEXUS_FIXTURE_REPO") or "nexus-sandbox-fixture",
             auto_merge=_bool(merged.get("NEXUS_AUTO_MERGE"), True),

@@ -48,6 +48,7 @@ class Category(StrEnum):
     GITHUB_AUTH = "github_auth"
     AI_PROVIDER = "ai_provider"
     SCAN_FAILED = "scan_failed"
+    SANDBOX_UNAVAILABLE = "sandbox_unavailable"
     BACKUP_FAILED = "backup_failed"
     DB_INTEGRITY = "db_integrity"
     WORKER_CRASH = "worker_crash"

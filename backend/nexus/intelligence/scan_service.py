@@ -16,7 +16,12 @@ from nexus import audit
 from nexus.config import Settings
 from nexus.db.models import Repository, RepositoryScan, ScanFinding
 from nexus.db.session import Database
-from nexus.execution.sandbox import DockerSandbox, SandboxError, SandboxLimits
+from nexus.execution.sandbox import (
+    DockerSandbox,
+    SandboxError,
+    SandboxLimits,
+    SandboxUnavailable,
+)
 from nexus.intelligence.coverage import capped_health, coverage_of, coverage_report
 from nexus.intelligence.findings import SEVERITIES, Finding, health_score
 from nexus.intelligence.profile import NodeProject, PythonProject, build_profile
@@ -77,6 +82,7 @@ def dedupe(findings: list[Finding]) -> list[Finding]:
     return list(unique.values())
 
 
+DOCKER_DOWN = "Docker is not available; untrusted code is never run on host"
 PhaseHook = Callable[[str], None]
 CancelCheck = Callable[[], bool]
 
@@ -97,7 +103,7 @@ def analyze_tree(settings: Settings, root: Path, deep: bool,
             cpus=settings.sandbox_cpus, memory=settings.sandbox_memory,
             timeout_s=settings.sandbox_timeout_s))
         if not box.available():
-            raise SandboxError("Docker is not available; untrusted code is never run on host")
+            raise SandboxUnavailable(DOCKER_DOWN)
         images = sorted({st.image for st in steps})
         with box.session(root, images[0]) as session:
             failed_groups: set[str] = set()

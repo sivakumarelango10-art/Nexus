@@ -2,6 +2,33 @@
 
 All notable changes to NEXUS AI. Dates are commit dates (UTC).
 
+## Unreleased: unattended cycle (2026-12-07)
+
+Found by the first real scheduled run (2026-12-07 08:34 local, a catch-up of the 02:00 slot
+once the PC was on mains power): Docker Desktop was not running, 26 of the 34 fleet rescans were
+stored as failed scans inside succeeded jobs, and the cycle reported "39 succeeded, 0 failed".
+
+### Added
+- The cycle checks the Docker engine before the worker starts and, unless
+  `NEXUS_DOCKER_AUTOSTART=false`, starts the owner's Docker Desktop and waits for it
+  (`NEXUS_DOCKER_START_WAIT_S`, 240 s). If Docker stays down it sends one
+  "Docker is not running: scans postponed" alert (`sandbox_unavailable`).
+- `scripts/windows/run_nexus_task.ps1`: the scheduled tasks run NEXUS through it, so the log
+  stays UTF-8 and the task's Last Run Result is the NEXUS exit code.
+  `scripts/windows/update_task_action.ps1` changes only the tasks' command, never their
+  triggers or power conditions.
+
+### Fixed
+- A scan that cannot run because Docker is down is postponed (`JobQueue.defer`: no attempt
+  spent, no scan record written) instead of being stored as a failed scan.
+- The cycle summary and its notification count scan outcomes (`scans_failed`, …) and postponed
+  jobs separately from job outcomes; exit code 2 means "finished with work postponed".
+- The scheduled task reported Last Run Result 1 for a successful cycle: Windows PowerShell 5.1
+  turned the program's stderr into `NativeCommandError` records, and `*>>` wrote the log as
+  UTF-16.
+- Project ideas named with typographic dashes (`api‑watchdog`, U+2011) were rejected; such
+  dashes are now folded to `-` before the name rules apply.
+
 ## Unreleased: approval pipeline under failure (2026-12-07)
 
 ### Added

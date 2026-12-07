@@ -22,6 +22,7 @@ from nexus.config import Settings
 from nexus.core.policy import PolicyViolation, WritePolicy
 from nexus.db.models import Approval, AuditLog, RepairJob, Repository
 from nexus.db.session import Database
+from nexus.execution.sandbox import SandboxUnavailable
 from nexus.github.auth import resolve_credential
 from nexus.github.client import GitHubClient, RateLimitExhausted
 from nexus.github.writer import GitHubWriter
@@ -41,6 +42,7 @@ class Services:
         self._reader: GitHubClient | None = None
         self._writer: GitHubWriter | None = None
         self._router: Any = None
+        self._docker_checked: tuple[float, bool] | None = None
 
     async def reader(self) -> GitHubClient:
         if self._reader is None:
@@ -66,6 +68,18 @@ class Services:
             self._router = AIRouter(self.settings, self.db)
         return self._router
 
+    def docker_ok(self, *, refresh: bool = False) -> bool:
+        """Is the Docker engine reachable? Cached for a minute so a queue of scans does not
+        ask Docker once per job while it is down."""
+        import time
+
+        from nexus.execution.sandbox import DockerSandbox
+
+        now = time.monotonic()
+        if refresh or self._docker_checked is None or now - self._docker_checked[0] > 60:
+            self._docker_checked = (now, DockerSandbox().available())
+        return self._docker_checked[1]
+
     async def aclose(self) -> None:
         await self._stack.aclose()
 
@@ -86,12 +100,18 @@ async def h_scan(sv: Services, job: ClaimedJob) -> dict[str, Any]:
 
     if not job.target:
         raise ValueError("scan job needs a target")
+    from nexus.intelligence.scan_service import DOCKER_DOWN
+
+    if not sv.docker_ok():  # wait for the sandbox; do not record a scan that never ran
+        raise SandboxUnavailable(DOCKER_DOWN)
     queue = JobQueue(sv.db)
     report = await asyncio.to_thread(scan_repository, sv.settings, sv.db, job.target,
                                      should_cancel=lambda: queue.cancel_requested(job.id))
     if report.status == "cancelled":
         raise JobCancelled({"status": "cancelled", "scan_id": report.scan_id,
                             "error": report.error})
+    if report.status == "failed" and not sv.docker_ok(refresh=True):
+        raise SandboxUnavailable(DOCKER_DOWN)  # Docker went away mid-scan: try again later
     if report.status == "failed":
         notify(sv.db, sv.settings, Event(
             Category.SCAN_FAILED, Severity.WARNING, f"Scan failed: {job.target}",
@@ -266,6 +286,7 @@ async def run_worker(settings: Settings, db: Database, *, max_jobs: int | None =
     handlers = handlers or HANDLERS
     sv = services or Services(settings, db)
     stats = {"succeeded": 0, "failed": 0, "retried": 0, "stopped": 0}
+    processed = 0
     recovered = queue.recover_expired()
     if recovered:
         notify(db, settings, Event(
@@ -284,7 +305,7 @@ async def run_worker(settings: Settings, db: Database, *, max_jobs: int | None =
     if cut_off:
         log.warning("%s repair(s) were cut off by a stopped process; findings reopened", cut_off)
     try:
-        while max_jobs is None or sum(stats.values()) < max_jobs:
+        while max_jobs is None or processed < max_jobs:
             if settings.stop_file.exists():
                 stats["stopped"] = 1
                 log.warning("emergency stop present; worker exits before the next job")
@@ -293,12 +314,20 @@ async def run_worker(settings: Settings, db: Database, *, max_jobs: int | None =
             if job is None:
                 break
             handler = handlers.get(job.kind)
+            processed += 1
             try:
                 if handler is None:
                     raise ValueError(f"unknown job kind {job.kind}")
                 result = await _with_heartbeat(queue, job.id, handler(sv, job))
                 queue.complete(job.id, result)
                 stats["succeeded"] += 1
+                if job.kind == "scan":  # a scan job can succeed with a failed scan inside
+                    key = f"scans_{result.get('status', 'unknown')}"
+                    stats[key] = stats.get(key, 0) + 1
+            except SandboxUnavailable as exc:
+                queue.defer(job.id, str(exc))
+                stats["deferred"] = stats.get("deferred", 0) + 1
+                log.warning("job %s (%s %s) deferred: %s", job.id, job.kind, job.target, exc)
             except JobCancelled as cancelled:
                 queue.mark_cancelled(job.id, cancelled.result)
                 stats["cancelled"] = stats.get("cancelled", 0) + 1

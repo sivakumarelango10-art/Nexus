@@ -421,7 +421,8 @@ def _infer_scheduled_slot(settings: Settings, now: datetime) -> str:
 
 async def run_cycle(settings: Settings, db: Database, *, trigger: str = "manual",
                     max_jobs: int | None = None, scheduled_slot: str | None = None) -> int:
-    """Run one tracked daily cycle. Exit code: 0 ok, 1 failed or jobs failed, 3 skipped."""
+    """Run one tracked daily cycle. Exit code: 0 ok, 1 failed or jobs failed, 2 finished with
+    work deferred (the Docker sandbox was unavailable), 3 skipped."""
     from nexus.db import backup as backup_mod
     from nexus.orchestrator import worker as worker_mod
 
@@ -475,9 +476,11 @@ async def run_cycle(settings: Settings, db: Database, *, trigger: str = "manual"
         except Exception as exc:  # noqa: BLE001 - housekeeping never blocks the cycle
             summary["logs"] = {"error": exc.__class__.__name__}
         summary["planned"] = len(worker_mod.plan_daily_cycle(settings, db))
+        summary["docker"] = await asyncio.to_thread(_docker_preflight, settings, db)
         stats = await worker_mod.run_worker(settings, db, max_jobs=max_jobs)
         summary["jobs"] = stats
-        status, code = "succeeded", (1 if stats.get("failed") else 0)
+        status = "succeeded"
+        code = 1 if stats.get("failed") else (2 if stats.get("deferred") else 0)
     except (asyncio.CancelledError, KeyboardInterrupt, SystemExit) as exc:
         status, error = "interrupted", f"stopped by {exc.__class__.__name__}"
         raise
@@ -494,6 +497,26 @@ async def run_cycle(settings: Settings, db: Database, *, trigger: str = "manual"
         release_lock(db, run_id)
         _report(db, settings, run_id, status, summary, error)
     return code
+
+
+def _docker_preflight(settings: Settings, db: Database) -> dict[str, Any]:
+    """Scans need the Docker sandbox. Start Docker Desktop if allowed; if it stays down, say
+    so once. The scans are then deferred by the worker (never recorded as failed scans)."""
+    from nexus.execution.docker_host import ensure_docker
+
+    try:
+        state = ensure_docker(settings).to_dict()
+    except Exception as exc:  # noqa: BLE001 - the worker still defers scans on its own
+        state = {"available": False, "started": False, "detail": f"check failed: {exc}"}
+    if not state["available"]:
+        notify(db, settings, Event(
+            Category.SANDBOX_UNAVAILABLE, Severity.WARNING,
+            "Docker is not running: scans postponed",
+            f"{state['detail']}. Repository scans and repair verification need the Docker "
+            "sandbox (untrusted code never runs on this PC directly), so they stay queued and "
+            "run once Docker is up. Start Docker Desktop, then `uv run nexus worker`.",
+            source="scheduler", dedupe_key="sandbox-unavailable", dedupe_minutes=12 * 60))
+    return state
 
 
 def _finish(db: Database, run_id: int, status: str, summary: dict[str, Any],
@@ -515,14 +538,27 @@ def _report(db: Database, settings: Settings, run_id: int, status: str,
     note = f" The PC slept during the run ({sum(paused)} min paused)." if paused else ""
     if status == "succeeded":
         failed, stopped = jobs.get("failed", 0), jobs.get("stopped", 0)
+        deferred, bad_scans = jobs.get("deferred", 0), jobs.get("scans_failed", 0)
         detail = (f"{jobs.get('succeeded', 0)} jobs succeeded, {failed} failed, "
-                  f"{jobs.get('retried', 0)} retried.{note}")
+                  f"{jobs.get('retried', 0)} retried, {deferred} deferred.")
+        scans = {k[6:]: v for k, v in jobs.items() if k.startswith("scans_")}
+        if scans:
+            detail += " Scans: " + ", ".join(f"{v} {k}" for k, v in sorted(scans.items())) + "."
+        detail += note
         if stopped:
             event = Event(Category.CYCLE_COMPLETED, Severity.WARNING,
                           "Cycle ended early: emergency stop is on", detail, source="scheduler")
         elif failed:
             event = Event(Category.CYCLE_COMPLETED, Severity.WARNING,
                           f"Nightly cycle finished with {failed} failed job(s)", detail,
+                          source="scheduler")
+        elif deferred:
+            event = Event(Category.CYCLE_COMPLETED, Severity.WARNING,
+                          f"Nightly cycle finished with {deferred} job(s) postponed", detail,
+                          source="scheduler")
+        elif bad_scans:
+            event = Event(Category.CYCLE_COMPLETED, Severity.WARNING,
+                          f"Nightly cycle finished: {bad_scans} scan(s) failed", detail,
                           source="scheduler")
         else:
             event = Event(Category.CYCLE_COMPLETED, Severity.SUCCESS,
