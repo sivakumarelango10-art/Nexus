@@ -3,3 +3,4 @@
 *.png binary
 *.glb binary
 *.ico binary
+*.vbs text eol=crlf

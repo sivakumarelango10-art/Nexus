@@ -39,6 +39,25 @@ def test_wrapper_leaves_a_trace_when_windows_stops_the_run() -> None:
     assert "CreateNoWindow = $true" in source
 
 
+def test_sign_in_check_starts_without_a_closable_window() -> None:
+    # 2026-12-08 restart: the sign-in check got CTRL_CLOSE_EVENT 19 s after it started and ended
+    # 0xC000013A. Its plain powershell.exe had been handed to Windows Terminal (default terminal
+    # "Let Windows decide"), which opens a visible, closable window. Both registration paths
+    # start the check through run_hidden.vbs (hidden, exit code passed through); the nightly
+    # cycle's action is unchanged. Launcher behaviour: tests/unit/test_run_hidden.py.
+    scripts = WRAPPER.parent
+    for name in ("register_daily_task.ps1", "update_task_action.ps1"):
+        text = (scripts / name).read_text(encoding="utf-8")
+        assert 'Join-Path $Root "scripts\\windows\\run_hidden.vbs"' in text, name
+        assert '-Execute "$env:SystemRoot\\System32\\wscript.exe"' in text, name
+        assert "//B //Nologo `\"$hidden`\" powershell.exe" in text, name
+        assert "conhost.exe" not in text, name  # --headless always returns 0
+    daily = (scripts / "register_daily_task.ps1").read_text(encoding="utf-8")
+    cycle = daily[: daily.index("if ($HealthCheckAtLogon)")]
+    assert 'New-ScheduledTaskAction -Execute "powershell.exe"' in cycle
+    assert "wscript" not in cycle
+
+
 def test_restart_evidence_collector_is_read_only_and_one_shot() -> None:
     path = WRAPPER.parent / "collect_restart_evidence.ps1"
     text = path.read_bytes().decode("ascii")  # PowerShell 5.1 reads BOM-less files as ANSI

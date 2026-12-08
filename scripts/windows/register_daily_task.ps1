@@ -43,10 +43,14 @@ Register-ScheduledTask -TaskName "NEXUS AI daily cycle" -Action $action -Trigger
 Write-Output "Registered 'NEXUS AI daily cycle' at $At (wake to run: $([bool]$WakeToRun); log: $log)"
 
 if ($HealthCheckAtLogon) {
-    $checkArgs = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass " +
+    # Started through run_hidden.vbs so the console has no window: at sign-in Windows would hand
+    # a plain powershell.exe to Windows Terminal, whose window can be closed (0xC000013A).
+    $hidden = Join-Path $Root "scripts\windows\run_hidden.vbs"
+    $checkArgs = "//B //Nologo `"$hidden`" powershell.exe -NoProfile -NonInteractive " +
+        "-WindowStyle Hidden -ExecutionPolicy Bypass " +
         "-File `"$runner`" -Command health-check -Root `"$Root`" -Uv `"$uv`" -DelaySeconds 60"
-    $checkAction = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $checkArgs `
-        -WorkingDirectory $Root
+    $checkAction = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\wscript.exe" `
+        -Argument $checkArgs -WorkingDirectory $Root
     $logon = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
     $checkSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries `
         -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 10) `

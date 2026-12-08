@@ -12,7 +12,7 @@ criterion. Closed during the mission: 23. Open: 24.
 | # | Criterion | Status | What closes it |
 |---|---|---|---|
 | 23 | An on-time 02:00 run | ✅ real | task fired 2026-12-08 02:00:01 IST, result 0; cycle #2 scheduled, slot 2026-12-08, one row, succeeded 02:07:54; 8/8 jobs; audit OK (`docs/operations/CYCLE_2026-12-08_REPORT.md`) |
-| 24 | Reboot / sign-out survival | ❌ failed (1 check) | controlled restart 2026-12-08 02:18 done; recovery checks all pass; sign-in health check 0xC000013A after a console `close` event. Needs the `conhost.exe --headless` fix (owner approval) and one more restart (`docs/operations/REAL_REBOOT_VERIFICATION.md`, restart 2) |
+| 24 | Reboot / sign-out survival | ❌ failed (1 check), fix applied | controlled restart 2026-12-08 02:18 done; recovery checks all pass; sign-in health check 0xC000013A after a console `close` event. Cause confirmed (Windows Terminal window); hidden launcher `run_hidden.vbs` applied to the health-check task and verified on demand (result 0). Needs one real sign-in (or restart) with result 0 (`docs/operations/REAL_REBOOT_VERIFICATION.md`, restart 2) |
 
 Criterion 30 (email and Telegram) stays ✅ real, with one security caveat: the Gmail app
 password must be rotated by the owner and the channel re-tested (`SECURITY_REPORT.md`).

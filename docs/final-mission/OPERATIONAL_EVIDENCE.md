@@ -48,8 +48,12 @@ and wake unchanged, API and dashboard answering.
 - **Failed:** the sign-in health check. The 07:56 run was cut off by the owner's Start-menu
   shutdown. The 09:03 run got a console `close` event at 09:04:07 and ended 0xC000013A with no
   end line.
-- **Cause and next step:** analysis and the proposed `conhost.exe --headless` fix are in
-  `docs/operations/REAL_REBOOT_VERIFICATION.md`, restart 2.
+- **Cause:** confirmed at 09:22. The task's console is handed to Windows Terminal, whose
+  window can be closed.
+- **Fix:** applied at 09:25 with the owner's approval. The health-check task starts through
+  `scripts/windows/run_hidden.vbs`. An on-demand run at 09:26 gave result 0 and opened no Terminal
+  window. Criterion 24 stays open until a real sign-in shows result 0
+  (`docs/operations/REAL_REBOOT_VERIFICATION.md`, restart 2).
 
 ## Live integration checks
 

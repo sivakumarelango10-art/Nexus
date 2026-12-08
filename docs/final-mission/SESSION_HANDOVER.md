@@ -9,7 +9,7 @@ background observation is claimed after that point.
 
 | Item | State |
 |---|---|
-| Operational acceptance | 48 / 49. Criterion 23 **passed**. Criterion 24: controlled restart done 2026-12-08 02:18, **failed one check** (sign-in health check 0xC000013A after a console `close` event); see REAL_REBOOT_VERIFICATION, restart 2 |
+| Operational acceptance | 48 / 49. Criterion 23 **passed**. Criterion 24: controlled restart done 2026-12-08 02:18, **failed one check** (sign-in health check 0xC000013A after a console `close` event). Fix applied 09:25 (hidden launcher), verified on demand; **needs one real sign-out/sign-in or restart**, then check `scheduler.log` for a health-check `end` line with `"exit":0` and task result 0. See REAL_REBOOT_VERIFICATION, restart 2 |
 | UI acceptance | 22 / 23 pass, 1 partial (UI-04), scored separately (`ACCEPTANCE_MATRIX.md`) |
 | Code | 3D command centre `044af43`; Integrations, tier fix, leak gate, docs `971db53`; pushed, CI green |
 | Tests | pytest 474 passed; vitest 26; Playwright 52 gates + perf + soak (`FUNCTIONAL_TEST_REPORT.md`) |

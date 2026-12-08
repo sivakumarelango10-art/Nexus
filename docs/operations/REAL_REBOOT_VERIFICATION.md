@@ -267,27 +267,54 @@ handler named the event: **CTRL_CLOSE_EVENT**, meaning the console window that t
 `powershell.exe` runs in was closed. It was not Ctrl+C, not a sign-out or shutdown (09:04), and
 not Task Scheduler (that gives 0x41306).
 
-### Likely cause (supported, not proven)
+### Cause (confirmed 2026-12-08 09:22 IST, without a restart)
 
 - The default terminal is "Let Windows decide" (`HKCU\Console\%%Startup` present with no
   values), which on this build (Windows 11 26H2) hands new console programs in the signed-in
   session to **Windows Terminal**.
-- So the task's `powershell.exe -WindowStyle Hidden` gets a Windows Terminal window instead of
-  a plain hidden console. Closing that window, or Terminal closing it, sends CTRL_CLOSE_EVENT.
-  `-WindowStyle Hidden` hides the window only after PowerShell starts.
-- No Windows Terminal process was running at 09:07, so that window was gone by then.
-- On-demand runs in an established session (16:30 and 16:56 on 2026-12-07) finished with 0.
-- The records do not show what closed the window. Someone closing a window that appeared at
-  sign-in is possible.
+- **Measured:** starting the unchanged task on demand at 09:22:49 created `OpenConsole` and
+  `WindowsTerminal` processes. Windows Terminal had a window titled
+  `C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe`, despite `-WindowStyle Hidden`.
+  That run was left alone and ended 0x0. Its end line reported the 09:03 run as
+  `previous_run_unfinished` with `"event": "close"`.
+- So at sign-in the check has a visible, closable window. Closing it sends CTRL_CLOSE_EVENT, and
+  the task ends 0xC000013A. Both restarts match this. On-demand runs where nobody closes the
+  window end 0x0.
+- What closed the window at 09:04:07 is not recorded. A person closing an unexplained window at
+  sign-in is the simplest explanation.
 
-### Proposed fix (needs the owner's approval; not applied)
+### Fix applied (2026-12-08 09:25 IST, owner approved)
 
-Give the health-check task a console that has no window: action `conhost.exe --headless
-powershell.exe …` (same arguments). There is then no window to close and no hand-off to Windows
-Terminal. It changes only the task's action line, not its trigger, power, wake or limits. The
-same change would suit the daily cycle task. Verifying it needs **another restart** (or a
-sign-out and sign-in) and the owner's go-ahead, because the authorisation covered one controlled
-restart.
+- **Launcher:** the task now starts the same wrapper through `scripts/windows/run_hidden.vbs`
+  (`wscript.exe //B //Nologo run_hidden.vbs powershell.exe …`, same arguments).
+  - The launcher starts the program hidden (SW_HIDE), waits for it, and returns its exit code;
+    it returns 126 if the program cannot start.
+  - A console started hidden gets no window and is not handed to Windows Terminal (measured: no
+    new `WindowsTerminal` or `OpenConsole` process).
+- **Why not `conhost.exe --headless`:** it was tried first and rejected. It always returns 0 (a
+  child exiting 7 gave 0), so the task's Last Run Result would no longer mean anything.
+- **Done:**
+  - Both task definitions were exported first to `data/backups/tasks/*-20261208-092543.xml`.
+  - The action was then changed with `scripts/windows/update_task_action.ps1 -Only 'NEXUS AI
+    health check'`. Before and after were printed: same logon trigger, PT10M, battery settings
+    and wake. Only the action line changed.
+  - The **daily cycle task was not changed** (same action, AC-only, stop on battery, wake,
+    IgnoreNew, PT6H, 02:00).
+- **Verified on demand through Task Scheduler (09:26:01):**
+  - result **0x0**; wrapper start and end lines, `"exit": 0`, 61.5 s, console handler installed;
+  - output `"status": "ok"`;
+  - no new Windows Terminal or OpenConsole process.
+- **Tests:**
+  - `tests/unit/test_run_hidden.py` runs the real launcher: arguments with spaces and a trailing
+    backslash passed exactly, exit codes 7 and 0 passed through, 126 when the program is missing.
+  - `test_sign_in_check_starts_without_a_closable_window` checks both registration scripts.
+- **Caveat:** VBScript is deprecated by Microsoft and planned to be off by default in a later
+  Windows release. If `wscript.exe` disappears, the task ends with an error code (not silently
+  0), and the fallback is a small compiled launcher with the same behaviour.
+
+**Criterion 24 is still open.** The fix is verified on demand, but the pass rule is a sign-in
+health check after a real restart (or at least a real sign-in) with result 0. That needs the
+owner to restart, or sign out and in, and then check the evidence.
 
 ### Earlier note (superseded by the test plan above)
 

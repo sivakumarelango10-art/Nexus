@@ -6,6 +6,12 @@ release is in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 ## Unreleased: completion audit (2026-12-07)
 
 ### Fixed (final pass)
+- The sign-in health-check task now starts through `scripts/windows/run_hidden.vbs`. On Windows
+  11 the task's `powershell.exe` was handed to Windows Terminal, which showed a window that could
+  be closed, ending the check with 0xC000013A (real restarts of 2026-12-07 and 2026-12-08). The
+  launcher starts it hidden and passes its exit code through (`conhost --headless` was rejected:
+  it always returns 0). `update_task_action.ps1 -Only <task>` changes one task's action. The
+  nightly cycle task is unchanged.
 - D-14: a false-positive decision on a secret finding no longer hides a different secret added
   later to the same file under the same rule. Secret findings now carry a keyed digest of the
   matched value in their fingerprint (HMAC-SHA256 with a local key in `data/`; the value is

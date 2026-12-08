@@ -9,7 +9,8 @@ one owner action are still outstanding:
    2026-12-08 and succeeded (`docs/operations/CYCLE_2026-12-08_REPORT.md`).
 2. **Criterion 24**: the controlled restart ran at 02:18 IST on 2026-12-08. NEXUS recovered
    intact, but the sign-in health check again ended 0xC000013A, this time with a recorded console
-   `close` event. It needs a fix (owner approval) and one more restart.
+   `close` event. Cause confirmed and fixed (hidden launcher, verified on demand); it needs one
+   real sign-in (or restart) with result 0.
 3. **Security**: the exposed Gmail app password must be rotated by the owner.
 
 The steps for each are in `SESSION_HANDOVER.md`. No `v0.1.0` tag was created.
