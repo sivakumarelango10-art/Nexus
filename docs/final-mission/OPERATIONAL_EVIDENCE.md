@@ -36,9 +36,20 @@ and wake unchanged, API and dashboard answering.
 
 ## Criterion 24: controlled restart
 
-**Not done yet.** Authorised by the owner only after criterion 23 passes, with warnings on
-every channel, a 5-minute cancellable countdown and no forced closing (`SESSION_HANDOVER.md`,
-step 2).
+**❌ Done, one check failed.** Controlled restart at 02:18:05 IST on 2026-12-08, after criterion 23 passed:
+- **Restart:** warning #48 was delivered to desktop, email and Telegram, then a 5-minute
+  cancellable countdown ran. The restart used `shutdown /r /t 0` without `/f`, and Windows
+  recorded a clean shutdown.
+- **Collector:** completed at 09:17:47. The evidence is in
+  `data/evidence/restart-20261208-091747/evidence.json`, which is local and not in Git.
+- **Passed:** the API and dashboard returned 200. The audit chain was OK and unchanged at 592
+  entries. No job, scan, PR, merge or publish happened after the restart. The queue was idle,
+  and both tasks' settings were unchanged.
+- **Failed:** the sign-in health check. The 07:56 run was cut off by the owner's Start-menu
+  shutdown. The 09:03 run got a console `close` event at 09:04:07 and ended 0xC000013A with no
+  end line.
+- **Cause and next step:** analysis and the proposed `conhost.exe --headless` fix are in
+  `docs/operations/REAL_REBOOT_VERIFICATION.md`, restart 2.
 
 ## Live integration checks
 

@@ -207,6 +207,88 @@ Tested without a restart:
    then disarmed itself (shortcut gone, `.done` written). That output was renamed
    `restart-simulated-branch-test-*` so it can never be read as real restart evidence.
 
+## Restart 2: 2026-12-08 02:18 IST, controlled (criterion 24 retest)
+
+**Who restarted:** the Claude Code session, under the owner's written authorisation ("after
+criterion 23 passes"), once criterion 23 had passed. Graceful: `shutdown /r /t 0 /d p:4:1`,
+**no `/f`**, after a 5-minute cancellable countdown. NEXUS was idle (queue 0/0, checked again
+by the countdown right before the command). The countdown's log is
+`data/evidence/restart-countdown.log`; the collector's output is
+`data/evidence/restart-20261208-091747/evidence.json` (both local, not in Git: `data/` is
+ignored).
+
+### Timeline (records only)
+
+| Time (IST) | Event | Source |
+|---|---|---|
+| 02:12:40 | collector armed (`boot_before` 2026-12-07 13:14:33) | `restart-armed.json(.done)` |
+| 02:12:54 | countdown starts; warning #48 sent: desktop `sent`, email `sent`, Telegram `sent` | `restart-countdown.log`, `notification_deliveries` |
+| 02:18:05 | final check OK (queue idle); `shutdown /r /t 0` (no `/f`), exit 0 | `restart-countdown.log`; User32 1074 (shutdown.exe) |
+| 02:18:11 | user sign-out | Winlogon 7002 |
+| 02:18:22 | Power Action Reboot | Kernel-Power 109 |
+| 02:18:45 | Windows starts; "last shutdown's success status was true" | Kernel-Boot 20, Kernel-General 12 |
+| 02:18–07:55 | **nobody signed in** (the sign-in tasks need a signed-in user) | Winlogon |
+| 07:55:53 | sign-in (session 1) | Winlogon 7001 |
+| 07:56:02 | health-check wrapper starts (pid 3164), sleeping its 60 s delay | `scheduler.log` start line |
+| 07:56:47 | **the owner shuts the PC down from the Start menu** (Explorer, power off) | User32 1074 |
+| 07:56:54 | sign-out; the health check, still in its delay, is cut off (no end line) | Winlogon 7002 |
+| 09:03:35 | sign-in (session 2, after a Fast Startup boot: `HiberbootEnabled` 1, so the boot time stays 02:18:44) | Winlogon 7001 |
+| 09:03:48 | health-check wrapper starts (pid 20056), sleeping its 60 s delay | `scheduler.log` start line; PowerShell 400 (no 403) |
+| 09:04:07 | **console `close` event** to the wrapper (`"ignored": false`), 19 s after start; no end line | `scheduler.log` signal line |
+| 09:03:36 / later | task result **0xC000013A** | `Get-ScheduledTaskInfo` |
+| 09:07:04 | Startup apps run (3.5 min after sign-in): API, dashboard, collector | process start times |
+| 09:17:39 | collector waited its full 10 min for an end line, collected, disarmed itself | `evidence.json`, `.done` |
+
+### Checks
+
+| # | Check | Result | Evidence |
+|---|---|---|---|
+| 1 | Restart was graceful, with warning and cancel path | ✅ | countdown log; warning #48 delivered on 3 channels; no `/f`; clean shutdown (Kernel-Boot 20) |
+| 2 | Windows restart and sign-in times | ✅ recorded | boot 02:18:45; sign-ins 07:55:53 and 09:03:35 |
+| 3 | Evidence collector completed | ✅ | `evidence.json` written 09:17:47; arm file → `.done`; shortcut removed |
+| 4 | API recovered | ✅ | `/api/health` 200 (collector and a manual check) |
+| 5 | Dashboard recovered (rebuilt before the restart) | ✅ | `:3000` 200 |
+| 6 | Audit chain valid | ✅ | `audit-verify` OK, **592 entries, the same as before the restart**: nothing was audited after it |
+| 7 | No duplicate jobs, scans, PRs, merges or publishing | ✅ | jobs 133, all `succeeded`, none created after the restart; one `cycle_runs` row per slot (2026-12-07, 2026-12-08); no audit entry after the restart, so no `github.*` action |
+| 8 | No stuck or unexpectedly running jobs | ✅ | 0 queued, 0 running; `agent_locks` untouched |
+| 9 | Scheduled task settings unchanged | ✅ | daily cycle: Ready, AC-only, stop on battery, wake, IgnoreNew, PT6H, 02:00 daily, same action; health check: same logon trigger, PT10M, same action |
+| 10 | Database | ✅ | quick_check ok |
+| 11 | Docker | ⚠️ not running | Docker Desktop's own autostart is off (owner setting, as in restart 1); the cycle starts it itself |
+| — | **Sign-in health check ran with result 0** (the pass rule written before the restart) | ❌ **failed** | 2 starts, **0 ends**; run 1 cut off by the owner's shutdown; run 2 got a console `close` event at 09:04:07, result 0xC000013A |
+
+`nexus doctor` at collection: FAIL only for Docker, WARN for "on battery now" and fleet
+freshness. The PC was on battery at 09:17; the daily task needs mains power at 02:00.
+
+### Verdict
+
+**Criterion 24 is still not verified.** NEXUS itself came back intact, with no duplicate side
+effect, but the documented sign-in health check again did not finish. This time the wrapper's
+handler named the event: **CTRL_CLOSE_EVENT**, meaning the console window that the task's
+`powershell.exe` runs in was closed. It was not Ctrl+C, not a sign-out or shutdown (09:04), and
+not Task Scheduler (that gives 0x41306).
+
+### Likely cause (supported, not proven)
+
+- The default terminal is "Let Windows decide" (`HKCU\Console\%%Startup` present with no
+  values), which on this build (Windows 11 26H2) hands new console programs in the signed-in
+  session to **Windows Terminal**.
+- So the task's `powershell.exe -WindowStyle Hidden` gets a Windows Terminal window instead of
+  a plain hidden console. Closing that window, or Terminal closing it, sends CTRL_CLOSE_EVENT.
+  `-WindowStyle Hidden` hides the window only after PowerShell starts.
+- No Windows Terminal process was running at 09:07, so that window was gone by then.
+- On-demand runs in an established session (16:30 and 16:56 on 2026-12-07) finished with 0.
+- The records do not show what closed the window. Someone closing a window that appeared at
+  sign-in is possible.
+
+### Proposed fix (needs the owner's approval; not applied)
+
+Give the health-check task a console that has no window: action `conhost.exe --headless
+powershell.exe …` (same arguments). There is then no window to close and no hand-off to Windows
+Terminal. It changes only the task's action line, not its trigger, power, wake or limits. The
+same change would suit the daily cycle task. Verifying it needs **another restart** (or a
+sign-out and sign-in) and the owner's go-ahead, because the authorisation covered one controlled
+restart.
+
 ### Earlier note (superseded by the test plan above)
 
 The next restart (any restart, whenever the owner chooses) should be checked with

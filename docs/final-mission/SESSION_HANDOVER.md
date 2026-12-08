@@ -9,7 +9,7 @@ background observation is claimed after that point.
 
 | Item | State |
 |---|---|
-| Operational acceptance | 48 / 49. Criterion 23 **passed** (2026-12-08 02:00 cycle, checked ~02:10 IST). Open: **24** (restart recovery) |
+| Operational acceptance | 48 / 49. Criterion 23 **passed**. Criterion 24: controlled restart done 2026-12-08 02:18, **failed one check** (sign-in health check 0xC000013A after a console `close` event); see REAL_REBOOT_VERIFICATION, restart 2 |
 | UI acceptance | 22 / 23 pass, 1 partial (UI-04), scored separately (`ACCEPTANCE_MATRIX.md`) |
 | Code | 3D command centre `044af43`; Integrations, tier fix, leak gate, docs `971db53`; pushed, CI green |
 | Tests | pytest 474 passed; vitest 26; Playwright 52 gates + perf + soak (`FUNCTIONAL_TEST_REPORT.md`) |

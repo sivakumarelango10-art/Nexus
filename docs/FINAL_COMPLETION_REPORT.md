@@ -37,7 +37,7 @@ Still open, and why:
 
 | # | Criterion | Why it is not verified |
 |---|---|---|
-| 24 | Reboot survival | real restart 2026-12-07 13:14: NEXUS came back intact, but the sign-in health check ended 0xC000013A with no output. Needs one more restart with the new wrapper trace |
+| 24 | Reboot survival | two real restarts (2026-12-07 13:14; controlled 2026-12-08 02:18): NEXUS came back intact both times, but the sign-in health check ended 0xC000013A. The second time the wrapper recorded a console `close` event. Fix proposed (`conhost.exe --headless`), needs the owner's approval and one more restart |
 | 23 | On-time 02:00 run | the next slot is 2026-12-08 02:00; it has not happened yet |
 
 ## B. Acceptance matrix
@@ -73,7 +73,7 @@ and links: [ACCEPTANCE_MATRIX](ACCEPTANCE_MATRIX.md).
 | 22 | Unattended daily cycle | yes | `test_unattended_cycle.py` | cycle #1 (scheduled catch-up) | — | ✅ |
 | 22a | Scheduled tasks start while the API runs | yes | `test_windows_scripts.py` | wrapper run with `nexus.exe` held: exit 0 | — | ✅ |
 | 23 | On-time 02:00 run | yes | — | task fired 2026-12-08 02:00:01 IST, result 0; cycle #2 scheduled, succeeded ([CYCLE_2026-12-08_REPORT](operations/CYCLE_2026-12-08_REPORT.md)) | — | ✅ |
-| 24 | Reboot / sign-out survival | yes | restart drill (simulated), wrapper trace test | **real restart 2026-12-07 13:14**: 22 of 23 checks passed; sign-in health check 0xC000013A ([operations/REAL_REBOOT_VERIFICATION](operations/REAL_REBOOT_VERIFICATION.md)) | **one more restart** | ❌ |
+| 24 | Reboot / sign-out survival | yes | restart drill (simulated), wrapper trace test | **real restarts 2026-12-07 13:14 and 2026-12-08 02:18**: every recovery check passed; sign-in health check 0xC000013A both times (console `close` event the second time) ([operations/REAL_REBOOT_VERIFICATION](operations/REAL_REBOOT_VERIFICATION.md)) | **fix + one more restart** | ❌ |
 | 25 | Missed / interrupted cycles never shown as success | yes | `test_unattended_cycle.py` | Workflow Q drill; restart drill | — | ✅ |
 | 26 | Docker down → postponed, one alert | yes | queue tests | found live by cycle #1 | — | ✅ |
 | 27 | Backups and verified restore | yes | `test_backup.py` | restore drill + NEXUS on a restored copy | — | ✅ |
