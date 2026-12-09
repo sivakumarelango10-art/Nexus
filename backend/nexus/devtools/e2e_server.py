@@ -343,7 +343,13 @@ def main() -> None:
     args = parser.parse_args()
     data_dir = Path(args.data_dir or tempfile.mkdtemp(prefix="nexus-e2e-"))
     # A scheduled slot 8 h ago that never ran: past the 6 h grace, inside the 18 h catch-up.
-    slot_local = datetime.now().astimezone() - timedelta(hours=8)
+    from nexus.orchestrator import conditions as conditions_mod
+    from nexus.timeutil import now_ist
+
+    slot_local = now_ist() - timedelta(hours=8)
+    # Deterministic catch-up conditions: never the CI machine's battery or network.
+    conditions_mod.recovery_conditions = lambda s: conditions_mod.evaluate(  # type: ignore[assignment]
+        s, conditions_mod.Power(True, 100), True)
     settings = Settings.load(env={"NEXUS_DATA_DIR": str(data_dir), "NEXUS_GITHUB_OWNER": OWNER,
                                   "OLLAMA_BASE_URL": "http://127.0.0.1:9",
                                   "NEXUS_MEMORY_EMBEDDINGS": "off",

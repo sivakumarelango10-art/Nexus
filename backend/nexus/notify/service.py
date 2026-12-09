@@ -45,6 +45,7 @@ class Category(StrEnum):
     CYCLE_INTERRUPTED = "cycle_interrupted"
     CYCLE_UNRESPONSIVE = "cycle_unresponsive"
     CYCLE_SKIPPED = "cycle_skipped"
+    CYCLE_RECOVERY = "cycle_recovery"
     GITHUB_AUTH = "github_auth"
     AI_PROVIDER = "ai_provider"
     SCAN_FAILED = "scan_failed"

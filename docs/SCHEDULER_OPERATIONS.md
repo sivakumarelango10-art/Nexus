@@ -113,38 +113,60 @@ On the dashboard, Notifications → *Nightly cycle runs* lists each run with its
 
 ## 5. Missed and interrupted runs
 
-`uv run nexus health-check` runs at sign-in, at API start and every 5 minutes, and at the start of
-each cycle. It separates three cases:
+All times are Indian Standard Time (UTC+05:30, no daylight saving), whatever the PC's own
+time-zone setting, and the dashboard and alerts show them on a 12-hour clock ("2:00 AM").
+
+The health check runs at sign-in, every hour and when Windows wakes from sleep or hibernation
+(the `NEXUS AI health check` task), every 5 minutes while the API runs, and at the start of each
+cycle. It separates these cases:
 - **Interrupted:** the process ended mid-run (restart, shutdown, crash). The row becomes
   `interrupted`, never `succeeded`. The lock is released, a `cycle_interrupted` alert is raised,
   and the run's leftover jobs are re-queued when their lease expires.
 - **Unresponsive:** the process exists but its heartbeat is older than `NEXUS_CYCLE_STALE_MINUTES`.
+- **Failed:** the cycle ended with an error (`cycle_failed` alert).
 - **Missed:** no cycle started in `[slot − 5 min, slot + NEXUS_CYCLE_GRACE_HOURS]`. Reported once
   per day, for at most the last 7 days and only after monitoring began. A gap between heartbeats
   (sleep) is recorded in the run summary.
 
+What Windows cannot do: a PC that is shut down or hibernated at 2:00 AM cannot run anything (wake
+timers only wake from sleep), and the tasks run only while you are signed in. In those cases the
+day is caught up as soon as the PC is on and you are signed in.
+
 ### Catching up
 
-`NEXUS_CYCLE_AUTO_RECOVER` is **false**. Health checks diagnose and alert but never rerun a cycle
-by themselves. To catch up, run a cycle yourself:
-```powershell
-uv run nexus cycle
-```
-or use the guarded catch-up, from the CLI or the dashboard:
-```powershell
-uv run nexus health-check --recover
-```
-The guarded catch-up refuses to run when any of the following is true:
-- The emergency stop (`data/STOP`) is on.
-- A cycle is running or holds the lock.
-- That slot's catch-up was already claimed. The claim is an atomic per-slot `system_state` row,
-  so two processes cannot both catch up.
-- A cycle already succeeded for that slot.
-- It is outside `(slot + NEXUS_CYCLE_GRACE_HOURS, slot + NEXUS_CYCLE_CATCHUP_HOURS]`.
+`NEXUS_CYCLE_AUTO_RECOVER` is **true** (since 2026-12-09, at the owner's request): a day whose
+2:00 AM cycle was missed, failed or was cut off is repeated automatically. The health check (task
+or API) starts the catch-up in its own process (`nexus health-check --recover`), so it is not cut
+off by the health-check task's 10-minute limit. A catch-up runs only when all of these hold:
+- The emergency stop (`data/STOP`) is off, and no cycle is running or holds the lock.
+- No cycle for that day has succeeded.
+- It is inside the catch-up window: after the grace period (missed) or at least
+  `NEXUS_CYCLE_RETRY_MINUTES` after the day's last run ended (failed, interrupted), and no later
+  than `NEXUS_CYCLE_CATCHUP_HOURS` after 2:00 AM.
+- The day has used fewer than `NEXUS_CYCLE_RECOVERY_ATTEMPTS` catch-ups. Each attempt is claimed
+  with an atomic `system_state` row (`cycle_recovery:<date>#<n>`) before it starts, so two
+  processes can never run the same attempt.
+- The PC is on mains power or has at least `NEXUS_CYCLE_RECOVER_MIN_BATTERY` % charge, and (with
+  `NEXUS_CYCLE_RECOVER_NEEDS_INTERNET`) can reach the GitHub API host. Otherwise it waits, says so
+  once (`Catch-up cycle is waiting`) and the next check tries again.
 
-On the dashboard, the button is Notifications → *Missed-run recovery* → *Run missed cycle*. It
-asks for a second click to confirm, needs the API token (added by the dashboard server), is
-audited, and is rate-limited to one request per 2 minutes.
+If Windows starts the 2:00 AM task late (after sleep) for a day a catch-up already completed, the
+cycle is recorded as `skipped` and does nothing: a day's work never runs twice. A day that used
+every attempt raises `Catch-up cycle gave up`; a day that could not be caught up before the window
+closed raises `Missed cycle could not be caught up`. Every catch-up is audited
+(`cycle.recovery.auto_requested`, `cycle.recovery.started`).
+
+To catch up by hand, run a cycle yourself (`uv run nexus cycle`) or the guarded catch-up
+(`uv run nexus health-check --recover`). On the dashboard: Notifications → *Missed-run recovery*
+→ *Run missed cycle*; it asks for a second click, needs the API token (added by the dashboard
+server), is audited and is limited to one request per 2 minutes. The Overview's *Nightly cycle*
+dial shows the next run, the last run and the catch-up state.
+
+To turn automatic catch-up off, set `NEXUS_CYCLE_AUTO_RECOVER=false` in `.env`. To change the
+health-check task's triggers (backup first, `-WhatIf` to preview):
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\windows\update_health_check_triggers.ps1 -Root F:\Nexus
+```
 
 ## 6. Recover interrupted jobs
 
@@ -238,11 +260,15 @@ Plan for the next restart, with nothing running that matters
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `NEXUS_CYCLE_TIME` | `02:00` | Scheduled slot, local time, for missed-run detection |
-| `NEXUS_CYCLE_GRACE_HOURS` | `6` | How late a start still counts as on time |
-| `NEXUS_CYCLE_CATCHUP_HOURS` | `18` | Last moment a guarded catch-up may run |
+| `NEXUS_CYCLE_TIME` | `02:00` | Scheduled slot in IST (keep in step with the task's `-At`) |
+| `NEXUS_CYCLE_GRACE_HOURS` | `1` | How late a start still counts as on time |
+| `NEXUS_CYCLE_CATCHUP_HOURS` | `18` | Last moment a catch-up may run (8:00 PM for 2:00 AM) |
 | `NEXUS_CYCLE_STALE_MINUTES` | `20` | Heartbeat age that counts as unresponsive |
-| `NEXUS_CYCLE_AUTO_RECOVER` | `false` | Keep false unless you want automatic catch-up |
+| `NEXUS_CYCLE_AUTO_RECOVER` | `true` | Repeat a missed, failed or interrupted day automatically |
+| `NEXUS_CYCLE_RECOVERY_ATTEMPTS` | `3` | Catch-ups per day at most |
+| `NEXUS_CYCLE_RETRY_MINUTES` | `30` | Pause after a failed or interrupted run |
+| `NEXUS_CYCLE_RECOVER_MIN_BATTERY` | `50` | Battery % needed off mains (`101` = mains only) |
+| `NEXUS_CYCLE_RECOVER_NEEDS_INTERNET` | `true` | Wait for a connection before catching up |
 | `NEXUS_DAILY_SCAN_LIMIT` | `5` | Scans planned per cycle |
 | `NEXUS_DOCKER_AUTOSTART` / `NEXUS_DOCKER_START_WAIT_S` | `true` / `240` | Docker preflight |
 

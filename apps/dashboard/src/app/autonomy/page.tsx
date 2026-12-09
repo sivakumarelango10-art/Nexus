@@ -4,7 +4,7 @@ import { useDeferredValue, useState } from "react";
 import { Empty, Skeleton } from "@/components/Lists";
 import { Panel } from "@/components/Panel";
 import { StatusPill } from "@/components/StatusPill";
-import { autonomyAction, relativeTime } from "@/lib/api";
+import { autonomyAction, istStamp } from "@/lib/api";
 import { useNow } from "@/lib/client-stores";
 import { useLive } from "@/lib/live";
 import type {
@@ -175,7 +175,7 @@ function ApprovalCard({ row, onDone }: { row: ApprovalRow; onDone: (msg: string)
     <li className="card approval" data-approval-status={row.status} data-approval-kind={row.kind}>
       <div className="card-head">
         <strong className="approval-title">{row.title}</strong>
-        <span className="ts">{now ? relativeTime(row.created_at, now) : ""}</span>
+        <span className="ts">{now ? istStamp(row.created_at, now) : ""}</span>
       </div>
       <div className="card-meta">
         <StatusPill value={row.status} />
@@ -447,7 +447,7 @@ export default function Autonomy() {
                   <li key={h.id} className="row history-row">
                     <span className="row-main">{h.action.replace(/[._]/g, " ")}</span>
                     <span className="row-sub">{h.target ?? h.actor}</span>
-                    <span className="ts">{now ? relativeTime(h.at, now) : ""}</span>
+                    <span className="ts">{now ? istStamp(h.at, now) : ""}</span>
                     {typeof h.details.reason === "string" ? <span className="row-msg">{h.details.reason}</span> : null}
                   </li>
                 ))}

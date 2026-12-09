@@ -58,6 +58,27 @@ def test_sign_in_check_starts_without_a_closable_window() -> None:
     assert "wscript" not in cycle
 
 
+def test_health_check_runs_at_sign_in_hourly_and_on_wake() -> None:
+    # 2026-12-09: the PC was shut down (hibernated) before 02:00 and opened at 09:33; the only
+    # check was at sign-in. The check now also runs hourly and when Windows wakes, and both the
+    # setup script and the live-update script take the triggers from one definition.
+    scripts = WRAPPER.parent
+    triggers = (scripts / "health_check_triggers.ps1").read_bytes().decode("ascii")
+    assert "New-ScheduledTaskTrigger -AtLogOn" in triggers
+    assert "-RepetitionInterval (New-TimeSpan -Hours 1)" in triggers
+    assert "Microsoft-Windows-Power-Troubleshooter'] and EventID=1" in triggers
+    register = (scripts / "register_daily_task.ps1").read_text(encoding="utf-8")
+    assert "-Trigger $checkTriggers" in register
+    assert "New-ScheduledTaskTrigger -Daily -At $At" in register  # the 02:00 cycle: unchanged
+    update = (scripts / "update_health_check_triggers.ps1").read_bytes().decode("ascii")
+    assert 'Get-ScheduledTask -TaskName $name' in update and '"NEXUS AI health check"' in update
+    assert "Export-ScheduledTask" in update  # backup before the change
+    assert update.index("Export-ScheduledTask") < update.index("Set-ScheduledTask")
+    assert "SupportsShouldProcess" in update  # -WhatIf
+    for forbidden in ("NEXUS AI daily cycle\"", "-Settings", "-Action", "Unregister"):
+        assert forbidden not in update, forbidden  # triggers only, never the cycle task
+
+
 def test_restart_evidence_collector_is_read_only_and_one_shot() -> None:
     path = WRAPPER.parent / "collect_restart_evidence.ps1"
     text = path.read_bytes().decode("ascii")  # PowerShell 5.1 reads BOM-less files as ANSI

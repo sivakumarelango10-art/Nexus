@@ -86,11 +86,15 @@ of them explicitly to the same values. Check the effective result with `uv run n
 
 | Setting | Default |
 |---|---|
-| `NEXUS_CYCLE_TIME` | `02:00` (local) |
-| `NEXUS_CYCLE_GRACE_HOURS` | `6` |
+| `NEXUS_CYCLE_TIME` | `02:00` in IST (UTC+05:30, whatever the PC's time zone); `2:00 AM` also accepted |
+| `NEXUS_CYCLE_GRACE_HOURS` | `1` |
 | `NEXUS_CYCLE_STALE_MINUTES` | `20` |
 | `NEXUS_CYCLE_CATCHUP_HOURS` | `18` |
-| `NEXUS_CYCLE_AUTO_RECOVER` | `false` |
+| `NEXUS_CYCLE_AUTO_RECOVER` | `true` (see [SCHEDULER_OPERATIONS](SCHEDULER_OPERATIONS.md#catching-up)) |
+| `NEXUS_CYCLE_RECOVERY_ATTEMPTS` | `3` |
+| `NEXUS_CYCLE_RETRY_MINUTES` | `30` (minimum 5) |
+| `NEXUS_CYCLE_RECOVER_MIN_BATTERY` | `50` (`101` = mains power only) |
+| `NEXUS_CYCLE_RECOVER_NEEDS_INTERNET` | `true` |
 | `NEXUS_DAILY_SCAN_LIMIT` | `5` |
 | `NEXUS_BACKUP_KEEP` | `14` |
 | `TZ` | your time zone (`Asia/Kolkata` in `.env.example`) |

@@ -1,3 +1,4 @@
+import { clock12, istParts, parseApiTime } from "./time";
 import type { NotificationRow, Severity } from "./types";
 
 export const SEVERITY_RANK: Record<Severity, number> = {
@@ -35,6 +36,10 @@ const BLOCKED: Record<string, string> = {
   cycle_already_running: "a cycle is running",
   already_completed: "already completed",
   already_attempted: "catch-up already tried",
+  attempts_exhausted: "gave up after every attempt",
+  retry_wait: "waiting before the next try",
+  on_battery: "waiting for mains power",
+  offline: "waiting for the internet",
   catchup_window_disabled: "catch-up window disabled",
   outside_catchup_window: "too late to catch up",
 };
@@ -45,9 +50,14 @@ export function blockedLabel(reason: string | null): string {
   return BLOCKED[reason] ?? reason.replace(/_/g, " ");
 }
 
-/** "2026-12-06 02:00" from a local ISO time the API computed (no browser timezone involved). */
+/** "9 Dec 2:00 AM" (IST, 12-hour) from an ISO time the API computed. */
 export function slotTime(iso: string): string {
-  return `${iso.slice(0, 10)} ${iso.slice(11, 16)}`;
+  const ms = parseApiTime(iso);
+  if (Number.isNaN(ms)) return iso;
+  const p = istParts(ms);
+  const month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov",
+    "Dec"][p.month];
+  return `${p.day} ${month} ${clock12(p)}`;
 }
 
 /** True while a recovery request is younger than the API's two-minute cooldown. */

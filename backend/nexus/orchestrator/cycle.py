@@ -31,6 +31,7 @@ from nexus.db.models import CycleRun, Job, Notification, SystemState
 from nexus.db.session import Database
 from nexus.notify.service import Category, Event, Severity, deliver_pending, notify
 from nexus.redaction import redact
+from nexus.timeutil import IST, fmt_ist, parse_clock
 
 log = logging.getLogger(__name__)
 LOCK_KEY = "cycle_lock"
@@ -70,12 +71,12 @@ def pid_alive(pid: int) -> bool:
 
 
 def _scheduled_time(settings: Settings) -> time:
-    hour, _, minute = settings.cycle_time.partition(":")
-    return time(int(hour), int(minute or 0))
+    return parse_clock(settings.cycle_time)
 
 
 def _local_tz() -> Any:
-    return datetime.now().astimezone().tzinfo
+    """The schedule's time zone: always IST, whatever the PC's own time-zone setting."""
+    return IST
 
 
 def acquire_lock(db: Database, run_id: int) -> bool:
@@ -162,9 +163,10 @@ def _check_running(db: Database, settings: Settings, now: datetime, alive: Any,
                 events.append(Event(
                     Category.CYCLE_INTERRUPTED, Severity.ERROR,
                     "Nightly cycle was interrupted",
-                    f"Cycle #{run.id} started {run.started_at:%Y-%m-%d %H:%M} UTC and stopped "
-                    f"without finishing (last heartbeat {run.heartbeat_at:%H:%M} UTC). It was "
-                    "not counted as successful; queued work resumes at the next cycle.",
+                    f"Cycle #{run.id} started {fmt_ist(run.started_at)} and stopped without "
+                    f"finishing (last heartbeat {fmt_ist(run.heartbeat_at, date=False)}). It "
+                    "was not counted as successful. NEXUS retries it automatically when the "
+                    "PC is on, on mains power or charged, and online.",
                     source="scheduler", dedupe_key=f"cycle-interrupted:{run.id}",
                     dedupe_minutes=60 * 24 * 30))
             elif now - run.heartbeat_at > stale:
@@ -219,41 +221,13 @@ def _active_running_run(s: Any, alive: Any) -> CycleRun | None:
     return None
 
 
-def _slot_completed(s: Any, slot_date: str, slot: datetime, next_slot: datetime) -> bool:
-    return s.scalars(select(CycleRun.id).where(
-        CycleRun.status == "succeeded",
-        or_(
-            CycleRun.scheduled_slot == slot_date,
-            and_(CycleRun.started_at >= slot - timedelta(minutes=5),
-                 CycleRun.started_at < next_slot),
-        ),
-    )).first() is not None
-
-
-def _slot_recovery_claimed(s: Any, slot_date: str) -> bool:
-    if s.get(SystemState, f"{RECOVERY_CLAIM_PREFIX}{slot_date}") is not None:
-        return True
-    return s.scalars(select(CycleRun.id).where(
-        CycleRun.trigger == "recovery",
-        CycleRun.scheduled_slot == slot_date,
-        CycleRun.status != "skipped",
-    )).first() is not None
-
-
-def _claim_recovery_slot(db: Database, slot_date: str, now: datetime) -> bool:
-    try:
-        with db.session() as s:
-            s.add(SystemState(key=f"{RECOVERY_CLAIM_PREFIX}{slot_date}", value=now.isoformat()))
-        return True
-    except IntegrityError:
-        return False
-
-
-def _release_recovery_claim(db: Database, slot_date: str) -> None:
-    with db.session() as s:
-        s.execute(delete(SystemState).where(
-            SystemState.key == f"{RECOVERY_CLAIM_PREFIX}{slot_date}",
-        ))
+def _slot_succeeded(s: Any, slot_date: str, settings: Settings) -> bool:
+    """True if a cycle for this IST slot date already succeeded."""
+    day = datetime.strptime(slot_date, "%Y-%m-%d").date()
+    at = _scheduled_time(settings)
+    slot = datetime.combine(day, at, tzinfo=_local_tz()).astimezone(UTC)
+    next_slot = slot + timedelta(days=1)
+    return any(r.status == "succeeded" for r in _slot_runs(s, slot_date, slot, next_slot))
 
 
 def _check_missed(db: Database, settings: Settings, now: datetime,
@@ -287,22 +261,92 @@ def _check_missed(db: Database, settings: Settings, now: datetime,
         found["missed"] += 1
         notify(db, settings, Event(
             Category.CYCLE_MISSED, Severity.ERROR, "Scheduled cycle did not run",
-            f"No cycle started between {local:%Y-%m-%d %H:%M} and "
-            f"{(local + grace):%H:%M} local time. Usual causes: the PC was off or asleep, "
-            "you were signed out, or it was on battery. Run `uv run nexus cycle` to catch up.",
+            f"No cycle started between {fmt_ist(local)} and {fmt_ist(local + grace, date=False)}"
+            ". Usual causes: the PC was off or asleep, you were signed out, or it was on "
+            + ("battery. NEXUS runs a catch-up automatically as soon as the PC is on, on mains "
+               "power or charged, and online." if settings.cycle_auto_recover else
+               "battery. Automatic catch-up is off: run `uv run nexus cycle` to catch up."),
             source="scheduler", dedupe_key=key,
             dedupe_minutes=60 * 24 * 30, quiet_if_acknowledged=True))
 
 
+def _recovery_attempts(s: Any, slot_date: str) -> int:
+    """Catch-up attempts already made for a slot: one claim row per attempt (the claim is
+    written before the run starts, so a crash between the two still counts)."""
+    prefix = f"{RECOVERY_CLAIM_PREFIX}{slot_date}"
+    claims = s.scalars(select(SystemState.key).where(
+        or_(SystemState.key == prefix, SystemState.key.like(f"{prefix}#%")))).all()
+    runs = s.scalars(select(CycleRun.id).where(
+        CycleRun.trigger == "recovery", CycleRun.scheduled_slot == slot_date,
+        CycleRun.status != "skipped")).all()
+    return max(len(claims), len(runs))
+
+
+def _claim_recovery_slot(db: Database, slot_date: str, now: datetime,
+                         attempt: int = 1) -> bool:
+    """Claim attempt number ``attempt`` for a slot. A primary-key insert, so two processes
+    that see the same state cannot both start the same attempt."""
+    try:
+        with db.session() as s:
+            s.add(SystemState(key=f"{RECOVERY_CLAIM_PREFIX}{slot_date}#{attempt}",
+                              value=now.isoformat()))
+        return True
+    except IntegrityError:
+        return False
+
+
+def _release_recovery_claim(db: Database, slot_date: str, attempt: int = 1) -> None:
+    with db.session() as s:
+        s.execute(delete(SystemState).where(
+            SystemState.key == f"{RECOVERY_CLAIM_PREFIX}{slot_date}#{attempt}",
+        ))
+
+
+def _slot_runs(s: Any, slot_date: str, slot: datetime, next_slot: datetime) -> list[CycleRun]:
+    """Non-skipped runs that belong to a slot: targeted it, or started in its day."""
+    return list(s.scalars(select(CycleRun).where(
+        CycleRun.status != "skipped",
+        or_(CycleRun.scheduled_slot == slot_date,
+            and_(CycleRun.started_at >= slot - timedelta(minutes=5),
+                 CycleRun.started_at < next_slot)),
+    ).order_by(CycleRun.id)))
+
+
+def _utc(value: datetime) -> datetime:
+    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+
+
+# Reasons a slot cannot be recovered right now that clear on their own: the next check retries.
+WAITING_REASONS = frozenset({"cycle_already_running", "retry_wait", "on_battery", "offline"})
+
+
 def assess_recovery(db: Database, settings: Settings, now: datetime | None = None,
-                    alive: Any = pid_alive) -> dict[str, Any]:
-    """Inspect interrupted vs missed cycles and evaluate catch-up recovery safeguards."""
+                    alive: Any = pid_alive,
+                    conditions: Callable[[Settings], Any] | None = None) -> dict[str, Any]:
+    """Find every recent slot that has no successful cycle and say whether a catch-up may run.
+
+    A slot needs recovery when no cycle started for it within the grace period ("missed"), or
+    every cycle for it failed or was interrupted ("failed", "interrupted"). A slot is retried
+    at most ``cycle_recovery_attempts`` times, at least ``cycle_retry_minutes`` after its last
+    run ended, only inside the catch-up window, never during an emergency stop or while another
+    cycle runs, and only with mains power (or enough battery) and an internet connection.
+    """
+    from nexus.orchestrator.conditions import recovery_conditions
+
     now = now or datetime.now(UTC)
     tz = _local_tz()
     grace = timedelta(hours=settings.cycle_grace_hours)
     catchup = timedelta(hours=settings.cycle_catchup_hours)
+    retry = timedelta(minutes=settings.cycle_retry_minutes)
     at = _scheduled_time(settings)
     local_now = now.astimezone(tz)
+    probe = conditions or recovery_conditions
+    probed: list[Any] = []
+
+    def condition_reason() -> str | None:
+        if not probed:
+            probed.append(probe(settings))
+        return probed[0].blocked_reason
 
     with db.session() as s:
         marker = s.get(SystemState, MONITOR_KEY)
@@ -326,45 +370,114 @@ def assess_recovery(db: Database, settings: Settings, now: datetime | None = Non
                 slot = datetime.combine(day, at, tzinfo=tz).astimezone(UTC)
                 next_slot = datetime.combine(day + timedelta(days=1), at, tzinfo=tz).astimezone(UTC)
                 day += timedelta(days=1)
-                if slot < since or slot + grace > now:
+                if slot < since or slot > now:
                     continue
                 local = slot.astimezone(tz)
                 slot_date = f"{local:%Y-%m-%d}"
-                if _slot_covered(s, slot, grace, slot_date):
-                    continue  # covered on time or interrupted (not a missed slot)
+                runs = _slot_runs(s, slot_date, slot, next_slot)
+                if any(r.status == "succeeded" for r in runs):
+                    continue  # done: nothing to recover
+                live = [r for r in runs if r.status == "running"]
+                if live:
+                    continue  # in progress (an unresponsive one is reported elsewhere)
+                if runs:
+                    kind = "interrupted" if runs[-1].status == "interrupted" else "failed"
+                    # An interrupted run ended at its last heartbeat, not when it was noticed.
+                    last_end = max(_utc(r.heartbeat_at if r.status == "interrupted"
+                                        else (r.finished_at or r.heartbeat_at)) for r in runs)
+                    ready_at = last_end + retry
+                elif slot + grace > now:
+                    continue  # still inside the grace period: the scheduled run may start late
+                else:
+                    kind, last_end, ready_at = "missed", None, slot + grace
+                attempts = _recovery_attempts(s, slot_date)
                 catchup_end = slot + catchup
                 reason: str | None = None
                 if settings.stop_file.exists():
                     reason = "emergency_stop"
                 elif cycle_running:
                     reason = "cycle_already_running"
-                elif _slot_completed(s, slot_date, slot, next_slot):
-                    reason = "already_completed"
-                elif _slot_recovery_claimed(s, slot_date):
-                    reason = "already_attempted"
+                elif attempts >= settings.cycle_recovery_attempts:
+                    reason = "attempts_exhausted"
                 elif settings.cycle_catchup_hours <= settings.cycle_grace_hours:
                     reason = "catchup_window_disabled"
                 elif now > catchup_end:
                     reason = "outside_catchup_window"
+                elif now < ready_at:
+                    reason = "retry_wait"
+                else:
+                    reason = condition_reason()
                 missed_slots.append({
                     "slot_date": slot_date,
+                    "kind": kind,
                     "scheduled_at": local.isoformat(),
                     "grace_ended_at": (slot + grace).astimezone(tz).isoformat(),
                     "catchup_until": catchup_end.astimezone(tz).isoformat(),
+                    "last_run_ended_at": last_end.astimezone(tz).isoformat() if last_end else None,
+                    "next_attempt_at": ready_at.astimezone(tz).isoformat(),
+                    "attempts": attempts,
+                    "max_attempts": settings.cycle_recovery_attempts,
                     "eligible": reason is None,
+                    "waiting": reason in WAITING_REASONS,
                     "blocked_reason": reason,
                 })
     eligible = [m["slot_date"] for m in missed_slots if m["eligible"]]
     return {
         "auto_recover_enabled": settings.cycle_auto_recover,
         "monitoring_active": since is not None,
+        "timezone": "IST (UTC+05:30)",
+        "scheduled_time": settings.cycle_time,
         "grace_hours": settings.cycle_grace_hours,
         "catchup_hours": settings.cycle_catchup_hours,
+        "retry_minutes": settings.cycle_retry_minutes,
+        "max_attempts": settings.cycle_recovery_attempts,
+        "min_battery_percent": settings.cycle_recover_min_battery,
+        "conditions": probed[0].to_dict() if probed else None,
         "cycle_running": cycle_running,
         "interrupted_runs": interrupted_runs,
         "missed_slots": missed_slots,
         "recommended_slot": eligible[-1] if eligible else None,
     }
+
+
+_WAIT_TEXT = {
+    "on_battery": "the PC is on battery below {battery}%: plug it in and it starts by itself",
+    "offline": "there is no internet connection: it starts by itself once the PC is online",
+}
+
+
+def _notify_recovery_state(db: Database, settings: Settings, plan: dict[str, Any]) -> None:
+    """Say once per slot when a catch-up is held back by power or internet, and once when a
+    slot has used every attempt. Never raises (notify contains its own errors)."""
+    for m in plan["missed_slots"]:
+        when = fmt_ist(datetime.fromisoformat(m["scheduled_at"]))
+        reason = m["blocked_reason"]
+        if reason in _WAIT_TEXT:
+            notify(db, settings, Event(
+                Category.CYCLE_RECOVERY, Severity.WARNING, "Catch-up cycle is waiting",
+                f"The {when} cycle ({m['kind']}) will be caught up, but "
+                + _WAIT_TEXT[reason].format(battery=settings.cycle_recover_min_battery)
+                + f". Catch-up is possible until "
+                f"{fmt_ist(datetime.fromisoformat(m['catchup_until']))}.",
+                source="scheduler", dedupe_key=f"cycle-recovery-wait:{m['slot_date']}:{reason}",
+                dedupe_minutes=60 * 24))
+        elif reason == "attempts_exhausted":
+            notify(db, settings, Event(
+                Category.CYCLE_RECOVERY, Severity.ERROR, "Catch-up cycle gave up",
+                f"The {when} cycle did not succeed after {m['attempts']} automatic attempt(s). "
+                "NEXUS will not retry it again on its own. Check the last cycle's error on the "
+                "dashboard, then run `uv run nexus cycle`.",
+                source="scheduler", dedupe_key=f"cycle-recovery-exhausted:{m['slot_date']}",
+                dedupe_minutes=60 * 24 * 30))
+        elif reason == "outside_catchup_window" and m["attempts"] == 0:
+            notify(db, settings, Event(
+                Category.CYCLE_RECOVERY, Severity.ERROR, "Missed cycle could not be caught up",
+                f"The {when} cycle could not be caught up before "
+                f"{fmt_ist(datetime.fromisoformat(m['catchup_until']))} (the PC was off, "
+                "asleep, on low battery or offline the whole time). The next scheduled cycle "
+                "covers the queued work.",
+                source="scheduler", dedupe_key=f"cycle-recovery-expired:{m['slot_date']}",
+                dedupe_minutes=60 * 24 * 30))
 
 
 async def recover_missed_cycles(
@@ -376,29 +489,37 @@ async def recover_missed_cycles(
     max_jobs: int | None = None,
     alive: Any = pid_alive,
     runner: Callable[..., Awaitable[int]] | None = None,
+    conditions: Callable[[Settings], Any] | None = None,
 ) -> dict[str, Any]:
-    """Evaluate missed-cycle safeguards and run at most one catch-up cycle if permitted."""
+    """Check every safeguard and run at most one catch-up cycle if permitted."""
     now = now or datetime.now(UTC)
     health = check_cycle_health(db, settings, now=now, alive=alive)
-    plan = assess_recovery(db, settings, now=now, alive=alive)
+    plan = assess_recovery(db, settings, now=now, alive=alive, conditions=conditions)
     if not settings.cycle_auto_recover and not allow_disabled:
         return {"action": "disabled", "recovered_slot": None, "exit_code": None,
                 "health": health, "plan": plan}
+    _notify_recovery_state(db, settings, plan)
     slot_date = plan["recommended_slot"]
     if slot_date is None:
-        return {"action": "none", "recovered_slot": None, "exit_code": None,
-                "health": health, "plan": plan}
-    if not _claim_recovery_slot(db, slot_date, now):
+        waiting = any(m["waiting"] for m in plan["missed_slots"])
+        return {"action": "waiting" if waiting else "none", "recovered_slot": None,
+                "exit_code": None, "health": health, "plan": plan}
+    entry = next(m for m in plan["missed_slots"] if m["slot_date"] == slot_date)
+    attempt = entry["attempts"] + 1
+    if not _claim_recovery_slot(db, slot_date, now, attempt):
         return {"action": "duplicate_blocked", "recovered_slot": None, "exit_code": None,
                 "health": health, "plan": plan}
+    with db.session() as s:
+        audit.append(s, "scheduler", "cycle.recovery.started", None,
+                     {"slot": slot_date, "attempt": attempt, "kind": entry["kind"]})
     exec_cycle = runner or run_cycle
     code = await exec_cycle(settings, db, trigger="recovery", max_jobs=max_jobs,
                             scheduled_slot=slot_date)
     if code == 3:
-        _release_recovery_claim(db, slot_date)
+        _release_recovery_claim(db, slot_date, attempt)
         return {"action": "duplicate_blocked", "recovered_slot": None, "exit_code": code,
                 "health": health, "plan": plan}
-    return {"action": "ran", "recovered_slot": slot_date, "exit_code": code,
+    return {"action": "ran", "recovered_slot": slot_date, "attempt": attempt, "exit_code": code,
             "health": health, "plan": plan}
 
 
@@ -470,10 +591,18 @@ async def run_cycle(settings: Settings, db: Database, *, trigger: str = "manual"
     slot = scheduled_slot or (_infer_scheduled_slot(settings, datetime.now(UTC))
                               if trigger == "scheduled" else None)
     with db.session() as s:
+        done = slot is not None and trigger in ("scheduled", "recovery") and _slot_succeeded(
+            s, slot, settings)
         run = CycleRun(trigger=trigger, scheduled_slot=slot, pid=os.getpid())
         s.add(run)
         s.flush()
         run_id = run.id
+    if done:
+        # A late Windows start (after sleep or power-off) of a day a catch-up already
+        # completed: never run the same day's work twice.
+        _finish(db, run_id, "skipped", {"trigger": trigger, "scheduled_slot": slot},
+                f"the {slot} cycle already completed")
+        return 0
     if not acquire_lock(db, run_id):
         _finish(db, run_id, "skipped", {}, "another cycle is already running")
         notify(db, settings, Event(

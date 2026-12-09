@@ -5,8 +5,9 @@
   Runs `uv run nexus cycle --scheduled` from the NEXUS folder every day at the given time. The task
   only runs while you are logged on, so it uses your existing `gh` login and Docker Desktop.
   With -HealthCheckAtLogon it also registers 'NEXUS AI health check', which runs
-  `uv run nexus health-check` when you sign in: after a restart, shutdown or sleep it reports a
-  cycle that was cut off (interrupted) or a scheduled run that never started (missed).
+  `uv run nexus health-check` at sign-in, every hour and on wake from sleep or hibernation
+  (health_check_triggers.ps1): it reports a cycle that was cut off (interrupted), failed or never
+  started (missed), and starts the automatic catch-up in its own process.
   With -WakeToRun the task may wake the PC from sleep (not from shutdown or hibernate on most
   PCs). Windows only honours that when the power plan allows wake timers:
   Settings > System > Power > "Allow wake timers" (or powercfg ... RTCWAKE).
@@ -51,12 +52,14 @@ if ($HealthCheckAtLogon) {
         "-File `"$runner`" -Command health-check -Root `"$Root`" -Uv `"$uv`" -DelaySeconds 60"
     $checkAction = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\wscript.exe" `
         -Argument $checkArgs -WorkingDirectory $Root
-    $logon = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
+    . (Join-Path $PSScriptRoot "health_check_triggers.ps1")
+    $checkTriggers = New-NexusHealthCheckTriggers
     $checkSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries `
         -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 10) `
         -MultipleInstances IgnoreNew
     Register-ScheduledTask -TaskName "NEXUS AI health check" -Action $checkAction `
-        -Trigger $logon -Settings $checkSettings -Force `
-        -Description "NEXUS AI: report interrupted or missed nightly cycles after sign-in" | Out-Null
-    Write-Output "Registered 'NEXUS AI health check' at logon"
+        -Trigger $checkTriggers -Settings $checkSettings -Force `
+        -Description ("NEXUS AI: detect missed, failed or interrupted 02:00 IST cycles and " +
+            "start the catch-up (sign-in, hourly, wake)") | Out-Null
+    Write-Output "Registered 'NEXUS AI health check' at sign-in, hourly and on wake"
 }

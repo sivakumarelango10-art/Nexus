@@ -3,8 +3,9 @@
 import { useState } from "react";
 import { Empty, Skeleton } from "@/components/Lists";
 import { Panel } from "@/components/Panel";
+import { Stamp } from "@/components/Stamp";
 import { StatusPill } from "@/components/StatusPill";
-import { notificationAction, relativeTime, type NotificationAction } from "@/lib/api";
+import { notificationAction, type NotificationAction } from "@/lib/api";
 import { useNow } from "@/lib/client-stores";
 import { useLive } from "@/lib/live";
 import {
@@ -24,8 +25,8 @@ function SeverityPill({ value }: { value: Severity }) {
   return <span className={`sev sev-${value}`}>{value}</span>;
 }
 
-function NotificationItem({ row, now, busy, onAck }: {
-  row: NotificationRow; now: number | null; busy: boolean; onAck: (id: number) => void;
+function NotificationItem({ row, busy, onAck }: {
+  row: NotificationRow; busy: boolean; onAck: (id: number) => void;
 }) {
   const read = row.acknowledged_at !== null;
   return (
@@ -53,8 +54,7 @@ function NotificationItem({ row, now, busy, onAck }: {
         ))}
       </span>
       <div className="notif-side">
-        <time className="ts" dateTime={row.last_seen_at}>
-          {now ? relativeTime(row.last_seen_at, now) : ""}</time>
+        <Stamp at={row.last_seen_at} />
         {read ? <StatusPill value="acknowledged" /> : (
           <button type="button" className="btn btn-sm" disabled={busy}
             onClick={() => onAck(row.id)} aria-label={`Acknowledge: ${clip(row.title, 80)}`}>
@@ -115,22 +115,31 @@ function RecoveryPanel({ refreshKey }: { refreshKey: string }) {
         ? <Empty>{`Could not load the recovery plan (${plan.error}).`}</Empty> : (
           <>
             <p className="note muted recovery-summary">
-              {`Automatic catch-up ${data?.auto_recover_enabled ? "on" : "off"} · a missed run `
-                + `can be caught up within ${data?.catchup_hours ?? "—"} h of its scheduled time`
-                + (data?.emergency_stop ? " · emergency stop is on" : "")
-                + (data?.cycle_running ? " · a cycle is running now" : "")
-                + (cooling ? " · catch-up requested" : "")}
+              {data?.auto_recover_enabled
+                ? `Automatic catch-up is on. A missed, failed or cut-off run is repeated up to `
+                  + `${data.max_attempts ?? 3} times, ${data.retry_minutes ?? 30} minutes apart, `
+                  + `within ${data.catchup_hours} hours of its scheduled time, when the PC is on `
+                  + `mains power or above ${data.min_battery_percent ?? 50}% battery and online.`
+                : "Automatic catch-up is off: a missed run is reported, and you start the catch-up here."}
+              {data?.emergency_stop ? " Emergency stop is on." : ""}
+              {data?.cycle_running ? " A cycle is running now." : ""}
+              {cooling ? " Catch-up requested." : ""}
             </p>
             {data && data.missed_slots.length === 0 && data.interrupted_runs.length === 0
               ? <Empty>No missed or interrupted runs in the last 7 days.</Empty> : (
                 <ul className="rows">
                   {data?.missed_slots.map((m) => (
                     <li key={m.slot_date} className="row recovery-row" data-slot={m.slot_date}>
-                      <StatusPill value={m.eligible ? "missed" : m.blocked_reason === "already_completed"
-                        ? "completed_late" : "blocked"} />
+                      <StatusPill value={m.blocked_reason === "attempts_exhausted"
+                        || m.blocked_reason === "outside_catchup_window" ? "blocked"
+                        : m.kind ?? "missed"} />
                       <span className="row-main" data-mask="">
-                        {`Scheduled ${slotTime(m.scheduled_at)} did not run`}</span>
-                      <span className="row-sub">{blockedLabel(m.blocked_reason)}</span>
+                        {`${slotTime(m.scheduled_at)} run ${m.kind === "failed" ? "failed"
+                          : m.kind === "interrupted" ? "was cut off" : "did not start"}`}</span>
+                      <span className="row-sub" title={m.attempts !== undefined
+                        ? `${m.attempts} of ${m.max_attempts ?? 3} catch-up tries used` : undefined}>
+                        {blockedLabel(m.blocked_reason)}
+                        {m.attempts ? `, try ${m.attempts} of ${m.max_attempts ?? 3} done` : ""}</span>
                       <span className="row-sub" data-mask="">
                         {`catch up until ${slotTime(m.catchup_until)}`}</span>
                     </li>
@@ -140,7 +149,7 @@ function RecoveryPanel({ refreshKey }: { refreshKey: string }) {
                       <StatusPill value="interrupted" />
                       <span className="row-main">{`Cycle #${r.run_id} (${r.trigger}) was cut off`}</span>
                       <span className="row-sub">not counted as successful</span>
-                      <span className="ts">{now ? relativeTime(r.started_at, now) : ""}</span>
+                      <Stamp at={r.started_at} />
                     </li>
                   ))}
                 </ul>
@@ -153,7 +162,6 @@ function RecoveryPanel({ refreshKey }: { refreshKey: string }) {
 
 export default function Notifications() {
   const { state } = useLive();
-  const now = useNow();
   const [filter, setFilter] = useState<Filter>("unread");
   const [revision, setRevision] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -225,7 +233,7 @@ export default function Notifications() {
               : (
                 <ul className="rows">
                   {rows.map((row) => (
-                    <NotificationItem key={row.id} row={row} now={now} busy={busy}
+                    <NotificationItem key={row.id} row={row} busy={busy}
                       onAck={(id) => run({ action: "ack", id }, "Notification acknowledged.")} />
                   ))}
                 </ul>
@@ -242,13 +250,14 @@ export default function Notifications() {
                 {cycles.data.map((c) => (
                   <li key={c.id} className="row cycle-row" data-cycle={c.id}>
                     <StatusPill value={c.status} />
-                    <span className="row-main">{`${c.trigger} · #${c.id}`}</span>
+                    <span className="row-main">{`${c.trigger === "recovery" ? "Catch-up"
+                      : c.trigger === "scheduled" ? "Scheduled" : "Manual"} run #${c.id}`}</span>
                     <span className="row-sub" title={c.error || undefined}>
                       {c.error ? clip(c.error, 90) : c.summary.jobs
                         ? Object.entries(c.summary.jobs).map(([k, v]) => `${k} ${v}`).join(" · ")
                         : c.finished_at ? "no jobs" : "in progress"}
                     </span>
-                    <span className="ts">{now ? relativeTime(c.started_at, now) : ""}</span>
+                    <Stamp at={c.started_at} />
                   </li>
                 ))}
               </ul>

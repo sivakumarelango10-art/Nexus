@@ -35,6 +35,7 @@ from nexus.notify.service import (
 from nexus.orchestrator import cycle as cycle_mod
 from nexus.orchestrator.queue import JobQueue
 from nexus.orchestrator.worker import Services, run_worker
+from nexus.timeutil import IST, now_ist
 from tests.conftest import FAKE_TOKEN
 from tests.unit.test_repair import settings_for
 
@@ -495,7 +496,7 @@ def _categories(db: Database) -> list[str]:
 
 def test_missed_scheduled_run_is_detected_once(tmp_path: Path) -> None:
     settings, db = make(tmp_path, NEXUS_CYCLE_TIME="02:00", NEXUS_CYCLE_GRACE_HOURS="6")
-    tz = datetime.now().astimezone().tzinfo
+    tz = IST
     slot = datetime(2026, 12, 6, 2, 0, tzinfo=tz).astimezone(UTC)
     with db.session() as s:
         s.add(SystemState(key=cycle_mod.MONITOR_KEY,
@@ -550,12 +551,12 @@ def test_pid_alive_detects_this_process_and_a_dead_one() -> None:
     assert cycle_mod.pid_alive(0) is False
 
 
-def test_recovery_disabled_by_default_even_when_missed(
+def test_recovery_switched_off_only_reports_the_missed_cycle(
         tmp_path: Path, _no_real_alerts: list[dict[str, str]]) -> None:
     settings, db = make(tmp_path, NEXUS_CYCLE_TIME="02:00", NEXUS_CYCLE_GRACE_HOURS="6",
-                       NEXUS_CYCLE_CATCHUP_HOURS="18")
+                       NEXUS_CYCLE_CATCHUP_HOURS="18", NEXUS_CYCLE_AUTO_RECOVER="false")
     assert settings.cycle_auto_recover is False
-    tz = datetime.now().astimezone().tzinfo
+    tz = IST
     local_slot = datetime(2026, 12, 6, 2, 0, tzinfo=tz)
     slot = local_slot.astimezone(UTC)
     with db.session() as s:
@@ -582,7 +583,7 @@ def test_recovery_respects_catchup_window_stop_and_prevents_duplicates(tmp_path:
         tmp_path, NEXUS_CYCLE_TIME="02:00", NEXUS_CYCLE_GRACE_HOURS="6",
         NEXUS_CYCLE_CATCHUP_HOURS="12", NEXUS_CYCLE_AUTO_RECOVER="true",
     )
-    tz = datetime.now().astimezone().tzinfo
+    tz = IST
     local_slot = datetime(2026, 12, 6, 2, 0, tzinfo=tz)
     slot = local_slot.astimezone(UTC)
     slot_date = f"{local_slot:%Y-%m-%d}"
@@ -593,7 +594,7 @@ def test_recovery_respects_catchup_window_stop_and_prevents_duplicates(tmp_path:
     async def spy(_s: Settings, _db: Database, *, trigger: str = "manual",
                   scheduled_slot: str | None = None, **_k: object) -> int:
         calls.append((trigger, scheduled_slot))
-        return 1  # even if the recovery run fails, it must not auto-loop duplicates
+        return 1  # the recovery run fails: retried later, never in a tight loop
 
     too_late = asyncio.run(cycle_mod.recover_missed_cycles(
         db, settings, now=slot + timedelta(hours=13), runner=spy))
@@ -620,12 +621,10 @@ def test_recovery_respects_catchup_window_stop_and_prevents_duplicates(tmp_path:
     ran = asyncio.run(cycle_mod.recover_missed_cycles(
         db, settings, now=slot + timedelta(hours=8), runner=spy))
     assert ran["action"] == "ran" and ran["recovered_slot"] == slot_date
-    assert calls == [("recovery", slot_date)]
+    assert ran["attempt"] == 1 and calls == [("recovery", slot_date)]
 
-    duplicate = asyncio.run(cycle_mod.recover_missed_cycles(
-        db, settings, now=slot + timedelta(hours=9), runner=spy))
-    assert duplicate["action"] == "none" and calls == [("recovery", slot_date)]
-    assert duplicate["plan"]["missed_slots"][0]["blocked_reason"] == "already_attempted"
+    # The same moment again (a second checker racing the first): the claim blocks it.
+    assert not cycle_mod._claim_recovery_slot(db, slot_date, slot, 1)
 
 
 def test_recovery_never_reruns_completed_or_running_cycle(tmp_path: Path) -> None:
@@ -633,7 +632,7 @@ def test_recovery_never_reruns_completed_or_running_cycle(tmp_path: Path) -> Non
         tmp_path, NEXUS_CYCLE_TIME="02:00", NEXUS_CYCLE_GRACE_HOURS="6",
         NEXUS_CYCLE_CATCHUP_HOURS="18", NEXUS_CYCLE_AUTO_RECOVER="true",
     )
-    tz = datetime.now().astimezone().tzinfo
+    tz = IST
     local_slot = datetime(2026, 12, 6, 2, 0, tzinfo=tz)
     slot = local_slot.astimezone(UTC)
     with db.session() as s:
@@ -650,7 +649,8 @@ def test_recovery_never_reruns_completed_or_running_cycle(tmp_path: Path) -> Non
     while_running = asyncio.run(cycle_mod.recover_missed_cycles(
         db, settings, now=slot + timedelta(hours=8), runner=spy))
     assert while_running["action"] == "none" and calls == []
-    assert while_running["plan"]["missed_slots"][0]["blocked_reason"] == "cycle_already_running"
+    assert while_running["plan"]["missed_slots"] == []  # the day's run is in progress
+    assert while_running["plan"]["cycle_running"] is True
 
     with db.session() as s:
         row = s.get(CycleRun, running_id)
@@ -661,14 +661,14 @@ def test_recovery_never_reruns_completed_or_running_cycle(tmp_path: Path) -> Non
     after_done = asyncio.run(cycle_mod.recover_missed_cycles(
         db, settings, now=slot + timedelta(hours=9), runner=spy))
     assert after_done["action"] == "none" and calls == []
-    assert after_done["plan"]["missed_slots"][0]["blocked_reason"] == "already_completed"
+    assert after_done["plan"]["missed_slots"] == []  # completed: nothing to recover
 
 
 def test_interrupted_and_missed_cycles_are_distinguishable_and_notify(
         tmp_path: Path, _no_real_alerts: list[dict[str, str]]) -> None:
     settings, db = make(tmp_path, NEXUS_CYCLE_TIME="02:00", NEXUS_CYCLE_GRACE_HOURS="6",
                        NEXUS_CYCLE_CATCHUP_HOURS="18")
-    tz = datetime.now().astimezone().tzinfo
+    tz = IST
     day1 = datetime(2026, 12, 5, 2, 0, tzinfo=tz)
     day2 = datetime(2026, 12, 6, 2, 0, tzinfo=tz)
     slot1 = day1.astimezone(UTC)
@@ -685,7 +685,8 @@ def test_interrupted_and_missed_cycles_are_distinguishable_and_notify(
     assert health == {"interrupted": 1, "unresponsive": 0, "missed": 1, "stalled_jobs": 0}
     plan = cycle_mod.assess_recovery(db, settings, now=now, alive=lambda _pid: False)
     assert [r["run_id"] for r in plan["interrupted_runs"]] == [interrupted_id]
-    assert [m["slot_date"] for m in plan["missed_slots"]] == [f"{day1:%Y-%m-%d}"]
+    assert [(m["slot_date"], m["kind"]) for m in plan["missed_slots"]] == [
+        (f"{day1:%Y-%m-%d}", "missed"), (f"{day2:%Y-%m-%d}", "interrupted")]
     assert _categories(db) == ["cycle_interrupted", "cycle_missed"]
     if sys.platform == "win32":
         titles = [t["NEXUS_TOAST_TITLE"] for t in _no_real_alerts]
@@ -699,7 +700,7 @@ def test_cli_health_check_reports_recovery_without_rerunning(
     from nexus import cli
 
     data_dir = tmp_path / "data"
-    local_now = datetime.now().astimezone()
+    local_now = now_ist()
     slot_local = (local_now - timedelta(hours=2)).replace(second=0, microsecond=0)
     monkeypatch.setenv("NEXUS_DATA_DIR", str(data_dir))
     monkeypatch.setenv("NEXUS_CYCLE_TIME", slot_local.strftime("%H:%M"))

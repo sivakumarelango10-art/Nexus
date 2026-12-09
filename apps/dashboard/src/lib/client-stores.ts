@@ -75,3 +75,32 @@ export function usePrefersReducedMotion(): boolean {
   return useSyncExternalStore(subscribeReduced,
     () => window.matchMedia(REDUCED_QUERY).matches, () => false);
 }
+
+/** Wall clock that ticks every second, aligned to the second boundary, for the live IST clock.
+ *  null during SSR/hydration (the clock box is reserved, so nothing shifts when it appears). */
+let second = 0;
+const secondListeners = new Set<() => void>();
+let secondTimer: ReturnType<typeof setTimeout> | null = null;
+function tickSecond() {
+  second = Date.now();
+  secondListeners.forEach((l) => l());
+  secondTimer = setTimeout(tickSecond, 1000 - (Date.now() % 1000) + 5);
+}
+function subscribeSecond(listener: () => void) {
+  secondListeners.add(listener);
+  if (!secondTimer) secondTimer = setTimeout(tickSecond, 1000 - (Date.now() % 1000) + 5);
+  return () => {
+    secondListeners.delete(listener);
+    if (secondListeners.size === 0 && secondTimer) {
+      clearTimeout(secondTimer);
+      secondTimer = null;
+    }
+  };
+}
+function getSecond(): number {
+  if (!second) second = Date.now();
+  return second;
+}
+export function useSecond(): number | null {
+  return useSyncExternalStore(subscribeSecond, getSecond, () => null);
+}

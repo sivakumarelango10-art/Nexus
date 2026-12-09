@@ -4,7 +4,7 @@ import { useState } from "react";
 import { Empty, Skeleton } from "@/components/Lists";
 import { Panel } from "@/components/Panel";
 import { StatusPill } from "@/components/StatusPill";
-import { integrationTest, notificationAction, relativeTime } from "@/lib/api";
+import { integrationTest, notificationAction, istStamp } from "@/lib/api";
 import { useNow } from "@/lib/client-stores";
 import type { IntegrationHistoryRow, IntegrationsOverview, IntegrationTarget,
   IntegrationTestResult, ProviderStatus } from "@/lib/types";
@@ -51,7 +51,7 @@ function TestedLine({ test, result, now }: {
   return (
     <p className="tested" data-tested={ok === undefined ? "never" : ok ? "ok" : "failed"}>
       {ok === undefined ? "Never tested from NEXUS."
-        : `Last test ${ok ? "passed" : "failed"} ${now && at ? relativeTime(at, now) : ""}.`}
+        : `Last test ${ok ? "passed" : "failed"}${now && at ? ` at ${istStamp(at, now)}` : ""}.`}
     </p>
   );
 }
@@ -144,7 +144,7 @@ export default function Integrations() {
           <dt>Last discovery</dt><dd>{d.github.last_discovery
             ? `#${d.github.last_discovery.id} ${d.github.last_discovery.status} · ${
               d.github.last_discovery.repos_seen} repositories · ${now && d.github.last_discovery
-              .started_at ? relativeTime(d.github.last_discovery.started_at, now) : ""}` : "never"}</dd>
+              .started_at ? istStamp(d.github.last_discovery.started_at, now) : ""}` : "never"}</dd>
           <dt>Access</dt><dd>{d.github.write_access}</dd>
         </dl>
         <Configure command={d.github.configure} />
@@ -183,9 +183,9 @@ export default function Integrations() {
                   <td><StatusPill value={n.channels[c] ? "configured" : "not_configured"} /></td>
                   <td>{r ? <StatusPill value={r.status} /> : "—"}</td>
                   <td className="muted">{r ? `${r.title} · ${r.attempts} attempt${r.attempts === 1
-                    ? "" : "s"}${r.delivered_at && now ? ` · ${relativeTime(r.delivered_at, now)}`
+                    ? "" : "s"}${r.delivered_at && now ? ` · ${istStamp(r.delivered_at, now)}`
                     : ""}${r.error ? ` · ${r.error}` : ""}` : "no delivery yet"}</td>
-                  <td>{arrived && now ? relativeTime(arrived, now) : "—"}</td>
+                  <td>{arrived && now ? istStamp(arrived, now) : "—"}</td>
                 </tr>
               );
             })}
@@ -231,7 +231,7 @@ export default function Integrations() {
                   : h.details?.ok ? "ok" : "failed"} />
                 <span className="row-main">{`${h.target ?? ""} · ${h.action}`}</span>
                 <span className="row-sub num">audit #{h.id}</span>
-                <span className="ts">{now && h.at ? relativeTime(h.at, now) : ""}</span>
+                <span className="ts">{now && h.at ? istStamp(h.at, now) : ""}</span>
               </li>
             ))}
           </ul>

@@ -4,7 +4,7 @@ import { useState } from "react";
 import { Empty, Skeleton } from "@/components/Lists";
 import { Panel } from "@/components/Panel";
 import { StatusPill } from "@/components/StatusPill";
-import { agentAction, relativeTime } from "@/lib/api";
+import { agentAction, istStamp } from "@/lib/api";
 import { useNow } from "@/lib/client-stores";
 import { useLive } from "@/lib/live";
 import type { AgentGoalDetail, AgentRoleRow, AgentsOverview } from "@/lib/types";
@@ -23,7 +23,7 @@ function RoleCard({ role, now }: { role: AgentRoleRow; now: number | null }) {
       <p className="row-sub num" data-mask={role.task ? "" : undefined}>
         {role.task
           ? `${role.task.step} · goal #${role.task.goal_id} · ${role.task.target ?? "—"} · ` +
-            `${now ? relativeTime(role.task.since, now) : ""}`
+            `${now ? istStamp(role.task.since, now) : ""}`
           : `${role.completed} task(s) completed`}
       </p>
     </li>

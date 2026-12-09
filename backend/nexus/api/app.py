@@ -265,7 +265,7 @@ def default_client_factory(settings: Settings) -> GitHubClient:
     return GitHubClient(credential, settings.github_api_url, settings.http_timeout_s)
 
 
-RECOVERY_REQUEST_KEY = "cycle_recovery_requested_at"
+RECOVERY_REQUEST_KEY = "cycle_recovery_requested_at"  # same key as launch.REQUEST_KEY
 RECOVERY_COOLDOWN = timedelta(minutes=2)
 
 
@@ -287,6 +287,13 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
 
         def once() -> None:
             check_cycle_health(database, settings)
+            if settings.cycle_auto_recover:
+                from nexus.orchestrator.cycle import assess_recovery
+                from nexus.orchestrator.launch import request_automatic_recovery
+
+                plan = assess_recovery(database, settings)
+                request_automatic_recovery(database, settings, plan, actor="api",
+                                           launcher=recovery_launcher)
             deliver_pending(database, settings)
             cleanup(database, settings)
 

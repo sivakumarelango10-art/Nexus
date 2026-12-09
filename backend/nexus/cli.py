@@ -330,10 +330,23 @@ def _notify_cmd(settings: Settings, db: Database, args: argparse.Namespace) -> i
     if args.command == "health-check":
         allow_recover = bool(getattr(args, "recover", False))
         errors: list[str] = []
-        if settings.cycle_auto_recover or allow_recover:
-            rec = asyncio.run(recover_missed_cycles(db, settings, allow_disabled=allow_recover))
+        if allow_recover:
+            # The detached catch-up process (or the owner's own command): run it here.
+            rec = asyncio.run(recover_missed_cycles(db, settings, allow_disabled=True))
             health = rec["health"]
             recovery = {k: v for k, v in rec.items() if k not in ("health",)}
+        elif settings.cycle_auto_recover:
+            # Scheduled check (sign-in, hourly, wake): start any catch-up in its own process,
+            # so it is not cut off by this task's 10-minute limit.
+            from nexus.orchestrator.launch import request_automatic_recovery
+
+            health = check_cycle_health(db, settings, errors=errors)
+            plan = assess_recovery(db, settings)
+            started = request_automatic_recovery(db, settings, plan, actor="scheduler")
+            action = "started" if started["started"] else (
+                "waiting" if any(m["waiting"] for m in plan["missed_slots"]) else "none")
+            recovery = {"action": action, "recovered_slot": None, "exit_code": None,
+                        "pid": started.get("pid"), "plan": plan}
         else:
             health = check_cycle_health(db, settings, errors=errors)
             recovery = {"action": "disabled", "recovered_slot": None, "exit_code": None,

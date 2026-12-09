@@ -191,10 +191,25 @@ export interface CycleRow {
 
 export interface MissedSlot {
   slot_date: string;
+  /** missed: never started; failed / interrupted: every run for the day ended badly */
+  kind?: "missed" | "failed" | "interrupted";
   scheduled_at: string;
   grace_ended_at: string;
   catchup_until: string;
+  last_run_ended_at?: string | null;
+  next_attempt_at?: string;
+  attempts?: number;
+  max_attempts?: number;
   eligible: boolean;
+  /** true when the reason clears on its own (power, internet, retry pause, a cycle running) */
+  waiting?: boolean;
+  blocked_reason: string | null;
+}
+
+export interface RecoveryConditions {
+  on_mains: boolean | null;
+  battery_percent: number | null;
+  online: boolean;
   blocked_reason: string | null;
 }
 
@@ -203,6 +218,13 @@ export interface RecoveryPlan {
   monitoring_active: boolean;
   grace_hours: number;
   catchup_hours: number;
+  timezone?: string;
+  /** 24-hour "HH:MM" in IST */
+  scheduled_time?: string;
+  retry_minutes?: number;
+  max_attempts?: number;
+  min_battery_percent?: number;
+  conditions?: RecoveryConditions | null;
   cycle_running: boolean;
   interrupted_runs: { run_id: number; trigger: string; scheduled_slot: string | null;
     started_at: string; finished_at: string | null }[];

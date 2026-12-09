@@ -84,11 +84,15 @@ class Settings:
     notify_muted: tuple[str, ...] = ()
     notify_dedupe_minutes: int = 360
     notify_retention_days: int = 90
-    cycle_time: str = "02:00"
-    cycle_grace_hours: float = 6.0
+    cycle_time: str = "02:00"  # IST, 24-hour "HH:MM" (NEXUS_CYCLE_TIME also accepts "2:00 AM")
+    cycle_grace_hours: float = 1.0
     cycle_stale_minutes: int = 20
-    cycle_auto_recover: bool = False
+    cycle_auto_recover: bool = True
     cycle_catchup_hours: float = 18.0
+    cycle_recovery_attempts: int = 3
+    cycle_retry_minutes: int = 30
+    cycle_recover_min_battery: int = 50
+    cycle_recover_needs_internet: bool = True
     api_token: str | None = field(default=None, repr=False)
     # Raw merged environment (may contain API keys): never printed.
     env: Mapping[str, str] = field(default_factory=dict, repr=False, compare=False)
@@ -167,14 +171,27 @@ class Settings:
             notify_muted=tuple(c.lower() for c in _csv(merged.get("NEXUS_NOTIFY_MUTE"))),
             notify_dedupe_minutes=int(merged.get("NEXUS_NOTIFY_DEDUPE_MINUTES") or 360),
             notify_retention_days=int(merged.get("NEXUS_NOTIFY_RETENTION_DAYS") or 90),
-            cycle_time=(merged.get("NEXUS_CYCLE_TIME") or "02:00").strip(),
-            cycle_grace_hours=float(merged.get("NEXUS_CYCLE_GRACE_HOURS") or 6),
+            cycle_time=_clock(merged.get("NEXUS_CYCLE_TIME") or "02:00"),
+            cycle_grace_hours=float(merged.get("NEXUS_CYCLE_GRACE_HOURS") or 1),
             cycle_stale_minutes=int(merged.get("NEXUS_CYCLE_STALE_MINUTES") or 20),
-            cycle_auto_recover=_bool(merged.get("NEXUS_CYCLE_AUTO_RECOVER"), False),
+            cycle_auto_recover=_bool(merged.get("NEXUS_CYCLE_AUTO_RECOVER"), True),
             cycle_catchup_hours=float(merged.get("NEXUS_CYCLE_CATCHUP_HOURS") or 18),
+            cycle_recovery_attempts=max(1, int(merged.get("NEXUS_CYCLE_RECOVERY_ATTEMPTS") or 3)),
+            cycle_retry_minutes=max(5, int(merged.get("NEXUS_CYCLE_RETRY_MINUTES") or 30)),
+            cycle_recover_min_battery=int(merged.get("NEXUS_CYCLE_RECOVER_MIN_BATTERY") or 50),
+            cycle_recover_needs_internet=_bool(merged.get("NEXUS_CYCLE_RECOVER_NEEDS_INTERNET"),
+                                               True),
             api_token=(merged.get("NEXUS_API_TOKEN") or "").strip() or None,
             env=dict(merged),
         )
+
+
+def _clock(value: str) -> str:
+    """Normalise the cycle time ("2:00 AM", "02:00") to 24-hour "HH:MM" (IST)."""
+    from nexus.timeutil import parse_clock
+
+    t = parse_clock(value)
+    return f"{t.hour:02d}:{t.minute:02d}"
 
 
 def _csv(value: str | None) -> tuple[str, ...]:

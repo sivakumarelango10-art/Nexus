@@ -5,6 +5,24 @@ release is in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
 ## Unreleased: completion audit (2026-12-07)
 
+### Added (2026-12-09): the 2:00 AM IST cycle is never silently skipped
+- A missed, failed or interrupted day is caught up automatically (`NEXUS_CYCLE_AUTO_RECOVER` now
+  defaults to `true`): up to 3 attempts, 30 minutes apart, within 18 hours of 2:00 AM, never
+  during an emergency stop or while a cycle runs, and only on mains power or 50 % battery and
+  online. Each attempt is claimed atomically; a late Windows start of a completed day is skipped.
+  Waiting, giving up and expiry each raise one alert. Real run: the PC was shut down over the
+  2:00 AM slot of 2026-12-09; the 10:00 AM check started the catch-up, which succeeded (8/8 jobs).
+- The health-check task now also runs hourly and on wake from sleep or hibernation
+  (`health_check_triggers.ps1`, applied with `update_health_check_triggers.ps1` after a backup);
+  the catch-up starts in its own process, outside the task's 10-minute limit. The daily cycle task
+  is unchanged.
+- All scheduling uses IST (UTC+05:30) whatever the PC's time zone; alerts and the dashboard show
+  12-hour times (`nexus.timeutil`, `apps/dashboard/src/lib/time.ts`).
+- Dashboard redesign: a live IST clock, a one-line system status, grouped navigation, and on the
+  Overview a 24-hour day dial with the next run, the last run, the catch-up state and power and
+  internet conditions, plus a *Needs attention* list. Every time shown is IST, 12-hour. All UI
+  release gates pass (CLS 0, no overflow from 390 to 1920 px, WebGL loss, reduced motion, axe).
+
 ### Fixed (final pass)
 - The sign-in health-check task now starts through `scripts/windows/run_hidden.vbs`. On Windows
   11 the task's `powershell.exe` was handed to Windows Terminal, which showed a window that could

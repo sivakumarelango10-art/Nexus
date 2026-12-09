@@ -70,11 +70,22 @@ def test_invalid_auth_mode_rejected(tmp_path) -> None:  # type: ignore[no-untype
 
 def test_recovery_settings_defaults_and_overrides(tmp_path) -> None:  # type: ignore[no-untyped-def]
     default = Settings.load(env={}, root=tmp_path)
-    assert default.cycle_auto_recover is False
+    assert default.cycle_auto_recover is True  # a missed or failed 02:00 cycle is caught up
     assert default.cycle_catchup_hours == 18.0
+    assert default.cycle_grace_hours == 1.0
+    assert default.cycle_recovery_attempts == 3
+    assert default.cycle_retry_minutes == 30
+    assert default.cycle_recover_min_battery == 50
+    assert default.cycle_recover_needs_internet is True
+    assert default.cycle_time == "02:00"
     custom = Settings.load(
-        env={"NEXUS_CYCLE_AUTO_RECOVER": "true", "NEXUS_CYCLE_CATCHUP_HOURS": "12"},
+        env={"NEXUS_CYCLE_AUTO_RECOVER": "false", "NEXUS_CYCLE_CATCHUP_HOURS": "12",
+             "NEXUS_CYCLE_TIME": "2:30 AM", "NEXUS_CYCLE_RECOVERY_ATTEMPTS": "0",
+             "NEXUS_CYCLE_RETRY_MINUTES": "1"},
         root=tmp_path,
     )
-    assert custom.cycle_auto_recover is True
+    assert custom.cycle_auto_recover is False
     assert custom.cycle_catchup_hours == 12.0
+    assert custom.cycle_time == "02:30"  # 12-hour input, stored as 24-hour IST
+    assert custom.cycle_recovery_attempts == 1 and custom.cycle_retry_minutes == 5  # floors
+    assert Settings.load(env={"NEXUS_CYCLE_TIME": "2:15 PM"}, root=tmp_path).cycle_time == "14:15"

@@ -92,5 +92,7 @@ and no forced closing. Procedure:
 
 - Never change the scheduled tasks' power, wake or schedule settings.
 - Never commit secrets, never print the credential store, never force-push or rewrite history.
-- `NEXUS_AI_QUOTA_SCOPE=provider` and `NEXUS_CYCLE_AUTO_RECOVER=false` stay as they are.
+- `NEXUS_AI_QUOTA_SCOPE=provider` stays as it is. `NEXUS_CYCLE_AUTO_RECOVER` is `true` since
+  2026-12-09 at the owner's request (missed, failed or interrupted days are caught up
+  automatically, with the safeguards in docs/SCHEDULER_OPERATIONS.md section 5).
 - This repository is public: never name the owner's private repositories in docs or commits.

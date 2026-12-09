@@ -50,6 +50,13 @@ def _no_real_alerts(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, str]]:
                                          "detail": "stubbed in tests"})
     monkeypatch.setattr("nexus.orchestrator.cycle._cache_housekeeping",
                         lambda _s, _db: {"stubbed": True})
+    # catch-up conditions: tests never probe the real battery or network; a test that checks
+    # them passes its own `conditions`
+    from nexus.orchestrator import conditions as conditions_mod
+
+    monkeypatch.setattr(
+        "nexus.orchestrator.conditions.recovery_conditions",
+        lambda s: conditions_mod.evaluate(s, conditions_mod.Power(True, 100), True))
     monkeypatch.setattr("nexus.notify.channels.run", fake_toast)
     # channel secrets come from the test's environment only, never the owner's Credential Manager
     monkeypatch.setattr("nexus.notify.channels._keyring_get", lambda _name: None)

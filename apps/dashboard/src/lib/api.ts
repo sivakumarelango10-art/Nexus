@@ -1,3 +1,4 @@
+import { parseApiTime, stamp } from "./time";
 import type { IntegrationTarget, IntegrationTestResult } from "./types";
 
 /** Same-origin: the dashboard server proxies /api/* to the local NEXUS API at runtime. */
@@ -123,4 +124,9 @@ export function relativeTime(iso: string | null, now = Date.now()): string {
   if (s < 3600) return `${Math.round(s / 60)}m ago`;
   if (s < 86400) return `${Math.round(s / 3600)}h ago`;
   return `${Math.round(s / 86400)}d ago`;
+}
+
+/** An API time as a compact IST 12-hour stamp ("9:41 AM", "Yesterday 2:07 AM"). */
+export function istStamp(iso: string | null | undefined, now = Date.now()): string {
+  return stamp(parseApiTime(iso), now);
 }

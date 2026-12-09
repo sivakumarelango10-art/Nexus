@@ -233,7 +233,9 @@ test("missed-run recovery: plan, confirm step, one request only", async ({ page,
   await ready(page);
   const panel = page.locator("[data-panel='recovery']");
   await expect(panel.getByText("can catch up")).toBeVisible();
-  await expect(panel.getByText("already completed")).toBeVisible(); // the late run 10 h ago
+  // a day with a successful run (the late run 10 h ago) is done: it is no longer listed
+  await expect(panel.getByText("already completed")).toHaveCount(0);
+  await expect(panel.getByText(/run did not start$/)).toBeVisible();
   await expect(panel.getByText("Cycle #2 (scheduled) was cut off")).toBeVisible();
 
   await panel.getByRole("button", { name: "Run missed cycle" }).click();

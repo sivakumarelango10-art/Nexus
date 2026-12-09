@@ -47,7 +47,9 @@ describe("notification helpers", () => {
     expect(blockedLabel(null)).toBe("can catch up");
     expect(blockedLabel("outside_catchup_window")).toBe("too late to catch up");
     expect(blockedLabel("new_reason_code")).toBe("new reason code");
-    expect(slotTime("2026-12-06T02:00:00+05:30")).toBe("2026-12-06 02:00");
+    expect(slotTime("2026-12-06T02:00:00+05:30")).toBe("6 Dec 2:00 AM");
+    expect(slotTime("2026-12-06T20:00:00+05:30")).toBe("6 Dec 8:00 PM");
+    expect(slotTime("2026-12-05T20:30:00Z")).toBe("6 Dec 2:00 AM"); // UTC in, IST out
   });
 
   it("holds the recovery button only during the two-minute cooldown", () => {
