@@ -137,7 +137,10 @@ day is caught up as soon as the PC is on and you are signed in.
 `NEXUS_CYCLE_AUTO_RECOVER` is **true** (since 2026-12-09, at the owner's request): a day whose
 2:00 AM cycle was missed, failed or was cut off is repeated automatically. The health check (task
 or API) starts the catch-up in its own process (`nexus health-check --recover`), so it is not cut
-off by the health-check task's 10-minute limit. A catch-up runs only when all of these hold:
+off by the health-check task's 10-minute limit. Its output goes to
+`data/logs/scheduler-recovery.log` (opened in system-level append mode, so the API and the task
+can both start catch-ups without overwriting each other); `scheduler.log` keeps only the task
+wrapper's `start`/`end` lines. A catch-up runs only when all of these hold:
 - The emergency stop (`data/STOP`) is off, and no cycle is running or holds the lock.
 - No cycle for that day has succeeded.
 - It is inside the catch-up window: after the grace period (missed) or at least

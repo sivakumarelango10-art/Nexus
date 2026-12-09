@@ -8,20 +8,60 @@ runs at most one catch-up cycle. The command line is fixed: nothing from the req
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from nexus.config import Settings
 from nexus.db.session import Database
 
+RECOVERY_LOG = "scheduler-recovery.log"
+
+
+def append_only_fd(path: Path) -> int:
+    """Open ``path`` so that every write lands at the end of the file, also from a child
+    process that inherits the handle.
+
+    Python's ``open(path, "ab")`` only emulates append inside this process: the handle a child
+    inherits writes at the position the file had when it was opened. On 2026-12-09 the
+    detached catch-up's output overwrote the health-check wrapper's ``end`` line that was
+    appended a moment after the handle was opened (D-15). On Windows the handle is opened with
+    FILE_APPEND_DATA only, so the system itself puts each write at the end; elsewhere O_APPEND
+    does the same.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if sys.platform != "win32":
+        return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel32.CreateFileW
+    create.restype = wintypes.HANDLE
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    file_append_data, synchronize = 0x0004, 0x00100000
+    share_all = 0x1 | 0x2 | 0x4  # read, write, delete (log rotation may rename it)
+    open_always, attribute_normal = 4, 0x80
+    handle = create(str(path), file_append_data | synchronize, share_all, None, open_always,
+                    attribute_normal, None)
+    if handle is None or handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_APPEND)
+
 
 def spawn_recovery(settings: Settings) -> int:
-    """Start the recovery detached from the API process; returns its pid."""
-    log_path = settings.log_dir / "scheduler.log"
-    log_path.parent.mkdir(parents=True, exist_ok=True)
+    """Start the recovery detached from the API process; returns its pid.
+
+    Its output goes to its own log, never to scheduler.log, which the task wrapper appends its
+    ``start``/``end`` lines to while the catch-up runs.
+    """
+    log_path = settings.log_dir / RECOVERY_LOG
     flag_sets = [0]
     if sys.platform == "win32":
         base = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
@@ -29,7 +69,8 @@ def spawn_recovery(settings: Settings) -> int:
         # health-check task ends; without permission to break away, start it normally.
         flag_sets = [base | subprocess.CREATE_BREAKAWAY_FROM_JOB, base]
     last_error: OSError | None = None
-    with log_path.open("ab") as out:
+    out = append_only_fd(log_path)
+    try:
         for flags in flag_sets:
             try:
                 process = subprocess.Popen(  # noqa: S603 - fixed argv, no shell
@@ -40,6 +81,8 @@ def spawn_recovery(settings: Settings) -> int:
                 return process.pid
             except OSError as exc:  # access denied: the job does not allow breakaway
                 last_error = exc
+    finally:
+        os.close(out)  # the child has its own copy of the handle
     raise last_error or OSError("could not start the recovery process")
 
 

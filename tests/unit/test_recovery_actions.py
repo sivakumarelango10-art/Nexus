@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
@@ -134,7 +135,37 @@ def test_spawn_recovery_uses_a_fixed_command_and_logs(tmp_path: Path,
     assert launch.spawn_recovery(settings) == 99
     assert seen["args"] == [sys.executable, "-m", "nexus.cli", "health-check", "--recover"]
     assert "shell" not in seen["kwargs"] and seen["kwargs"]["cwd"] == settings.project_root
-    assert (settings.log_dir / "scheduler.log").exists()
+    assert (settings.log_dir / launch.RECOVERY_LOG).exists()
+    assert not (settings.log_dir / "scheduler.log").exists()  # the wrapper's file stays its own
+
+
+CHILD = r"""
+import sys, time
+time.sleep(float(sys.argv[1]))
+sys.stdout.write("child line written after the marker\n")
+sys.stdout.flush()
+"""
+
+
+def test_a_childs_output_never_overwrites_lines_appended_after_it_started(
+        tmp_path: Path) -> None:
+    """D-15: a detached child's inherited log handle must append, not write at a fixed
+    position. Real processes: the child writes after another writer appended a line."""
+    log = tmp_path / "shared.log"
+    log.write_text("existing line\n", encoding="utf-8")
+    script = tmp_path / "child.py"
+    script.write_text(CHILD, encoding="utf-8")
+    fd = launch.append_only_fd(log)
+    try:
+        child = subprocess.Popen([sys.executable, str(script), "1.5"],  # noqa: S603
+                                 stdin=subprocess.DEVNULL, stdout=fd, stderr=subprocess.STDOUT)
+    finally:
+        os.close(fd)
+    with log.open("ab") as other:  # e.g. the task wrapper's end line
+        other.write(b'{"wrapper":"end","exit":0}\n')
+    assert child.wait(timeout=30) == 0
+    assert log.read_text(encoding="utf-8").splitlines() == [
+        "existing line", '{"wrapper":"end","exit":0}', "child line written after the marker"]
 
 
 # ---------------------------------------------------------------- telegram chat finder

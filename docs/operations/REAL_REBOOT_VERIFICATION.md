@@ -349,8 +349,10 @@ already covered on 2026-12-08 02:18, where every check except this one passed.
 
 Seen later the same morning, not part of criterion 24: the 10:00 hourly health check (new
 trigger, see SCHEDULER_OPERATIONS §5) started the catch-up cycle, which succeeded, but its wrapper
-wrote no `end` line; the 11:00 run reported it as `previous_run_unfinished`. Most likely it ran
-into the task's 10-minute limit. Open as D-15 in FINAL_MISSION_PROGRESS.
+had no `end` line; the 11:00 run reported it as `previous_run_unfinished`. Investigated the same
+day (D-15 in FINAL_MISSION_PROGRESS): the wrapper had finished normally at 10:01:04 (Windows
+PowerShell event 403), but the catch-up's output, written through an inherited handle that did
+not append, overwrote its `end` line. Fixed: the catch-up now has its own, append-only log.
 
 ### Earlier note (superseded by the test plan above)
 
