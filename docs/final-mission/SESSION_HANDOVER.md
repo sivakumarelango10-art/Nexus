@@ -9,12 +9,12 @@ background observation is claimed after that point.
 
 | Item | State |
 |---|---|
-| Operational acceptance | 48 / 49. Criterion 23 **passed**. Criterion 24: controlled restart done 2026-12-08 02:18, **failed one check** (sign-in health check 0xC000013A after a console `close` event). Fix applied 09:25 (hidden launcher), verified on demand; **needs one real sign-out/sign-in or restart**, then check `scheduler.log` for a health-check `end` line with `"exit":0` and task result 0. See REAL_REBOOT_VERIFICATION, restart 2 |
+| Operational acceptance | **49 / 49.** Criterion 23 passed 2026-12-08. Criterion 24 **passed 2026-12-09**: real sign-in at 09:33 IST after the owner's shutdown, health check `end` with `"exit":0` (REAL_REBOOT_VERIFICATION, retest) |
 | UI acceptance | 22 / 23 pass, 1 partial (UI-04), scored separately (`ACCEPTANCE_MATRIX.md`) |
 | Code | 3D command centre `044af43`; Integrations, tier fix, leak gate, docs `971db53`; pushed, CI green |
 | Tests | pytest 474 passed; vitest 26; Playwright 52 gates + perf + soak (`FUNCTIONAL_TEST_REPORT.md`) |
 | Owner's running services | API on :8765 and dashboard on :3000 (started from the Startup shortcut). Do not stop them for tests: the e2e suite uses :8799 and :3100 |
-| Release | **No `v0.1.0` tag.** It needs 49 / 49 and the owner's explicit approval |
+| Release | **No `v0.1.0` tag.** 49 / 49 is reached; the tag still needs the owner's explicit approval |
 
 ## Step 1 (done): criterion 23 (after the 02:00 IST run on 2026-12-08)
 
@@ -45,7 +45,7 @@ Then fill in `docs/operations/CYCLE_2026-12-08_REPORT.md` ("Result") and row 23 
 `docs/ACCEPTANCE_MATRIX.md` with what the records say. If any check fails, record ❌ with the
 reason. If the slot was skipped (battery, signed out), record that: criterion 23 stays open.
 
-## Next step 2: criterion 24, the controlled restart (only after 23 passes)
+## Step 2 (done 2026-12-09): criterion 24, the controlled restart
 
 **Started 2026-12-08 about 02:15 IST** by the Claude Code session, after criterion 23 passed:
 checks done (queue idle, backup from the 02:00 cycle, audit chain OK 592, docs pushed with CI

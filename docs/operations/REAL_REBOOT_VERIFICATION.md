@@ -316,6 +316,42 @@ not Task Scheduler (that gives 0x41306).
 health check after a real restart (or at least a real sign-in) with result 0. That needs the
 owner to restart, or sign out and in, and then check the evidence.
 
+## Retest: 2026-12-09, real sign-in after a shutdown (criterion 24 passed)
+
+Not arranged by NEXUS: the owner shut the PC down at night. Records only.
+
+| Time (IST) | Event | Source |
+|---|---|---|
+| 00:19:23 | the owner powers the PC off from the Start menu (Explorer, "Other (Unplanned)") | User32 1074 |
+| 00:19:31 | Fast Startup: the user session ends and the kernel hibernates (`HiberbootEnabled` 1, so the boot time stays 2026-12-08 02:18:44) | Kernel-Power 42; `powercfg /a` |
+| 02:00 | the PC is off: the daily cycle cannot run (reported at 09:34, caught up at 10:01) | `cycle_runs`, notification #49 |
+| 09:33:05 | power on | Kernel-General 1, Power-Troubleshooter 1 |
+| 09:33:13 | **interactive sign-in, new session 3** | `Win32_LogonSession` (type 2); `query user` |
+| 09:33:27 | health-check wrapper starts through `run_hidden.vbs` (`"session":3`, `"interactive":true`) | `scheduler.log` start line |
+| 09:34:42 | **wrapper `end`, `"exit":0`, 74.9 s, console handler installed, no `signal` line** | `scheduler.log` end line |
+
+### Checks
+
+| Check | Result | Evidence |
+|---|---|---|
+| **Sign-in health check ran with result 0** (the pass rule) | ✅ | start and end lines above; output `"status": "ok"`, `"missed": 1` (the 02:00 slot, correct); task result 0 when read after the run |
+| No Windows Terminal or closable window | ✅ | no `signal` line; the run finished |
+| Doctor | ✅ no FAIL | database, backups, queue, Docker, AI, agents, memory, notifications, safety, disk OK; WARN for "on battery now" and fleet freshness (as in restart 2) |
+| Audit chain | ✅ | `audit-verify` OK, 615 entries |
+| API and dashboard | ✅ | `/api/health` 200, `:3000` 200 |
+| No duplicates | ✅ | one `cycle_runs` row per slot (2026-12-07, 2026-12-08 scheduled; 2026-12-09 recovery); 141 jobs, all succeeded |
+
+### Verdict
+
+**Criterion 24 passed.** This was a real sign-out and sign-in across a power-off (Fast Startup),
+the case the pass rule names ("a real restart, or at least a real sign-in"). A full restart was
+already covered on 2026-12-08 02:18, where every check except this one passed.
+
+Seen later the same morning, not part of criterion 24: the 10:00 hourly health check (new
+trigger, see SCHEDULER_OPERATIONS §5) started the catch-up cycle, which succeeded, but its wrapper
+wrote no `end` line; the 11:00 run reported it as `previous_run_unfinished`. Most likely it ran
+into the task's 10-minute limit. Open as D-15 in FINAL_MISSION_PROGRESS.
+
 ### Earlier note (superseded by the test plan above)
 
 The next restart (any restart, whenever the owner chooses) should be checked with

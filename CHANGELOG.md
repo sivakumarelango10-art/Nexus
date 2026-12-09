@@ -5,6 +5,11 @@ release is in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
 ## Unreleased: completion audit (2026-12-07)
 
+### Verified (2026-12-09)
+- Criterion 24 passed: after the owner's shutdown, the real sign-in at 09:33 IST ran the hidden
+  health check to the end with exit 0. Operational acceptance is 49 / 49. No tag was created.
+- Open (D-15): the hourly health check that started the catch-up left no `end` line.
+
 ### Added (2026-12-09): the 2:00 AM IST cycle is never silently skipped
 - A missed, failed or interrupted day is caught up automatically (`NEXUS_CYCLE_AUTO_RECOVER` now
   defaults to `true`): up to 3 attempts, 30 minutes apart, within 18 hours of 2:00 AM, never

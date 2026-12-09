@@ -36,7 +36,7 @@ and wake unchanged, API and dashboard answering.
 
 ## Criterion 24: controlled restart
 
-**❌ Done, one check failed.** Controlled restart at 02:18:05 IST on 2026-12-08, after criterion 23 passed:
+**✅ Passed 2026-12-09** (retest below). First, the controlled restart at 02:18:05 IST on 2026-12-08, after criterion 23 passed, failed one check:
 - **Restart:** warning #48 was delivered to desktop, email and Telegram, then a 5-minute
   cancellable countdown ran. The restart used `shutdown /r /t 0` without `/f`, and Windows
   recorded a clean shutdown.
@@ -52,8 +52,13 @@ and wake unchanged, API and dashboard answering.
   window can be closed.
 - **Fix:** applied at 09:25 with the owner's approval. The health-check task starts through
   `scripts/windows/run_hidden.vbs`. An on-demand run at 09:26 gave result 0 and opened no Terminal
-  window. Criterion 24 stays open until a real sign-in shows result 0
-  (`docs/operations/REAL_REBOOT_VERIFICATION.md`, restart 2).
+  window.
+- **Retest (2026-12-09), passed:** the owner shut the PC down from the Start menu at 00:19 IST
+  (Fast Startup) and signed in at 09:33:13 (new session 3). The health check started at
+  09:33:27, hidden, and ended at 09:34:42 with `"exit":0` after 74.9 s, with no console event and
+  output `"status": "ok"`. Doctor had no FAIL, the audit chain was OK (615 entries), the API and
+  dashboard returned 200, and there was no duplicate job or cycle row
+  (`docs/operations/REAL_REBOOT_VERIFICATION.md`, retest).
 
 ## Live integration checks
 

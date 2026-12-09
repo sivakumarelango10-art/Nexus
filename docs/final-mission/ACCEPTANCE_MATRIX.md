@@ -3,16 +3,16 @@
 Two separate scores, as the mission requires. The UI checks are **not** merged into the
 operational denominator.
 
-## Operational acceptance: 48 / 49
+## Operational acceptance: 49 / 49
 
 The full table with evidence for all 49 criteria is the canonical
 [`docs/ACCEPTANCE_MATRIX.md`](../ACCEPTANCE_MATRIX.md). This mission changed no verified
-criterion. Closed during the mission: 23. Open: 24.
+criterion. Closed during the mission: 23 and 24 (2026-12-09). Open: none.
 
 | # | Criterion | Status | What closes it |
 |---|---|---|---|
 | 23 | An on-time 02:00 run | ✅ real | task fired 2026-12-08 02:00:01 IST, result 0; cycle #2 scheduled, slot 2026-12-08, one row, succeeded 02:07:54; 8/8 jobs; audit OK (`docs/operations/CYCLE_2026-12-08_REPORT.md`) |
-| 24 | Reboot / sign-out survival | ❌ failed (1 check), fix applied | controlled restart 2026-12-08 02:18 done; recovery checks all pass; sign-in health check 0xC000013A after a console `close` event. Cause confirmed (Windows Terminal window); hidden launcher `run_hidden.vbs` applied to the health-check task and verified on demand (result 0). Needs one real sign-in (or restart) with result 0 (`docs/operations/REAL_REBOOT_VERIFICATION.md`, restart 2) |
+| 24 | Reboot / sign-out survival | ✅ real | restart 2026-12-08 02:18: every recovery check passed, the sign-in health check failed (0xC000013A, Windows Terminal window); fixed with the hidden launcher. Retest 2026-12-09: sign-in 09:33:13 after the owner's 00:19 shutdown, health check `end` `"exit":0` at 09:34:42, `"status": "ok"`, no console event (`docs/operations/REAL_REBOOT_VERIFICATION.md`, retest) |
 
 Criterion 30 (email and Telegram) stays ✅ real, with one security caveat: the Gmail app
 password must be rotated by the owner and the channel re-tested (`SECURITY_REPORT.md`).

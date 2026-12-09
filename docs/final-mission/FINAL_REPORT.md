@@ -2,24 +2,24 @@
 
 **Decision: CONDITIONALLY READY.**
 
-NEXUS is not called production ready, and no score here is 100 %, because one real event and
-one owner action are still outstanding:
+Operational acceptance is now 49 / 49. NEXUS is still not called production ready, because an
+owner action is outstanding (item 3), and the release tag needs the owner's explicit approval:
 
 1. ~~Criterion 23~~: **passed**. The scheduled cycle started by itself at 02:00:01 IST on
    2026-12-08 and succeeded (`docs/operations/CYCLE_2026-12-08_REPORT.md`).
-2. **Criterion 24**: the controlled restart ran at 02:18 IST on 2026-12-08. NEXUS recovered
-   intact, but the sign-in health check again ended 0xC000013A, this time with a recorded console
-   `close` event. Cause confirmed and fixed (hidden launcher, verified on demand); it needs one
-   real sign-in (or restart) with result 0.
+2. ~~Criterion 24~~: **passed 2026-12-09**. The controlled restart of 2026-12-08 02:18 IST
+   recovered intact but the sign-in health check ended 0xC000013A (a closable Windows Terminal
+   window). After the fix (hidden launcher), the real sign-in at 09:33 IST on 2026-12-09 ran the
+   health check to the end with exit 0 (`docs/operations/REAL_REBOOT_VERIFICATION.md`).
 3. **Security**: the exposed Gmail app password must be rotated by the owner.
 
-The steps for each are in `SESSION_HANDOVER.md`. No `v0.1.0` tag was created.
+The steps are in `SESSION_HANDOVER.md`. No `v0.1.0` tag was created.
 
 ## Scores
 
 | Score | Value | Source |
 |---|---|---|
-| Operational acceptance | **48 / 49** (24 pending) | `ACCEPTANCE_MATRIX.md`, canonical `docs/ACCEPTANCE_MATRIX.md` |
+| Operational acceptance | **49 / 49** | `ACCEPTANCE_MATRIX.md`, canonical `docs/ACCEPTANCE_MATRIX.md` |
 | UI acceptance (separate) | **22 / 23** pass, 1 partial (UI-04: configuration in the terminal by design) | same |
 
 ## What this mission delivered
