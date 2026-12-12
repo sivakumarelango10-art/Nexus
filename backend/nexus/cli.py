@@ -961,8 +961,11 @@ def main(argv: list[str] | None = None) -> int:
     sn.add_argument("action", choices=["export", "publish"])
     sn.add_argument("--detail", choices=["summary", "full"], default=None,
                     help="export only: override NEXUS_SNAPSHOT_DETAIL")
-    sub.add_parser("daily-commit", help="check now for today's GitHub commit; after "
-                                         "NEXUS_DAILY_COMMIT_AFTER (IST) make one if missing")
+    dcm = sub.add_parser("daily-commit", help="check now for today's GitHub commit; after "
+                                               "NEXUS_DAILY_COMMIT_AFTER (IST) make one if missing")
+    dcm.add_argument("--test", action="store_true",
+                     help="commit today's log even if there are commits (once per day), "
+                          "to prove the path works; the report says it was a test")
     dr = sub.add_parser("doctor", help="read-only health report of the whole platform")
     dr.add_argument("--json", action="store_true")
     dr.add_argument("--no-probe", action="store_true",
@@ -1071,7 +1074,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "daily-commit":
             from nexus.ops import daily_commit
 
-            result = asyncio.run(daily_commit.check_daily_commit(db, settings, force=True))
+            result = asyncio.run(daily_commit.check_daily_commit(
+                db, settings, force=True, test=bool(args.test)))
             print(json.dumps(result, default=str))
             return 1 if result.get("action") in ("failed", "error") else 0
         if args.command == "doctor":

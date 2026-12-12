@@ -6,6 +6,9 @@ release is in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 ## Unreleased: completion audit (2026-12-07)
 
 ### Added and fixed (2026-12-12)
+- `nexus daily-commit --test`: proves the commit path on a day with commits; the report says it
+  was a test. Real run 21:10 IST: `nexus-daily-log` created (private), log committed, email and
+  Telegram delivered, counted as the owner's contribution.
 - Fixed: the dashboard could stay down until the next sign-in (the owner saw Tailscale answer
   502 after the process that had started it ended). The hourly health check now restarts a
   stopped API or dashboard in its own process (`nexus.ops.services`).

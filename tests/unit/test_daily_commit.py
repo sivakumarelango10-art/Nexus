@@ -257,3 +257,21 @@ def test_always_to_reaches_channels_below_their_minimum(tmp_path: Path) -> None:
                 NotificationDelivery.notification_id == nid))}
         assert "email" not in channels(plain) and "telegram" not in channels(plain)
         assert {"email", "telegram"} <= channels(forced)
+
+
+@pytest.mark.anyio
+async def test_test_mode_commits_despite_commits_and_says_it_was_a_test(tmp_path: Path) -> None:
+    gh = FakeGitHub(contributions={"2026-12-12": 5})
+    settings, db, kw = setup(tmp_path, gh)
+    afternoon = EVENING.replace(hour=15)  # before the 9 PM window too
+    out = await daily_commit.check_daily_commit(db, settings, now=afternoon, test=True, **kw)
+    assert out["action"] == "committed" and out["created"] is True
+    with db.session() as s:
+        row = s.scalars(select(Notification).where(
+            Notification.category == Category.DAILY_COMMIT)).one()
+    assert row.title.startswith("Daily commit test succeeded")
+    assert "TEST run you asked for" in row.message and "already had 5 commit(s)" in row.message
+    assert "showed no commit" not in row.message  # never claims there were none
+    # still one commit per day, test or not
+    again = await daily_commit.check_daily_commit(db, settings, now=afternoon, test=True, **kw)
+    assert again["action"] == "already_committed"

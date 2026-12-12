@@ -282,7 +282,8 @@ All settings: [CONFIGURATION](CONFIGURATION.md).
 Owner request (2026-12-12): if a day would end with no GitHub commit, NEXUS makes one.
 - **When:** from `NEXUS_DAILY_COMMIT_AFTER` (9:00 PM IST) until midnight, at every health check
   while the PC is on: the hourly task and the API's 5-minute loop (at most one GitHub query per 15
-  minutes). `uv run nexus daily-commit` checks at once.
+  minutes). `uv run nexus daily-commit` checks at once; `--test` commits today's log even
+  if there are commits (still once per day) and the report says it was a test.
 - **Check:** one read-only GraphQL query for your commit contributions since midnight IST. A day
   with any commit is left alone and not checked again.
 - **Commit:** otherwise NEXUS writes that day's report (cycle runs, jobs, scans, new findings,
@@ -296,6 +297,8 @@ Owner request (2026-12-12): if a day would end with no GitHub commit, NEXUS make
   says. A failure is reported the same way and retried at the next check before midnight.
 - **Never backdated:** if no check runs between 9:00 PM and midnight (PC off, asleep or offline),
   the next check reports the day as missed instead of faking a commit.
+- **First real run:** 2026-12-12 21:10 IST (`--test`, owner request): private repository created,
+  `logs/2026-12-12.md` committed (940ce28), email and Telegram delivered, counted on GitHub.
 - **Off switch:** `NEXUS_DAILY_COMMIT=false`. The emergency stop also blocks it. Audit entries:
   `daily_commit.made`, `daily_commit.failed`, `daily_commit.missed`, plus the writer's own
   `github.daily_log_created` and `github.commit`.

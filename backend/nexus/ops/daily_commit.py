@@ -246,11 +246,14 @@ async def check_daily_commit(db: Database, settings: Settings, *,
                              credential: GitHubCredential | None = None,
                              transport: httpx.AsyncBaseTransport | None = None,
                              writer_factory: Callable[..., Any] | None = None,
-                             force: bool = False) -> dict[str, Any]:
-    """One pass of the guard. Never raises; returns what it did."""
+                             force: bool = False, test: bool = False) -> dict[str, Any]:
+    """One pass of the guard. Never raises; returns what it did.
+
+    ``test`` (the owner's `nexus daily-commit --test`) commits today even if there are commits
+    or it is before the window, and says so in the report; still one commit per day."""
     try:
         return await _check(db, settings, now=now, credential=credential, transport=transport,
-                            writer_factory=writer_factory, force=force)
+                            writer_factory=writer_factory, force=force or test, test=test)
     except Exception as exc:  # noqa: BLE001 - a health check must never fail because of this
         log.exception("daily commit check failed")
         return {"action": "error", "error": str(exc)[:300]}
@@ -259,7 +262,8 @@ async def check_daily_commit(db: Database, settings: Settings, *,
 async def _check(db: Database, settings: Settings, *, now: datetime | None,
                  credential: GitHubCredential | None,
                  transport: httpx.AsyncBaseTransport | None,
-                 writer_factory: Callable[..., Any] | None, force: bool) -> dict[str, Any]:
+                 writer_factory: Callable[..., Any] | None, force: bool,
+                 test: bool = False) -> dict[str, Any]:
     if not settings.daily_commit:
         return {"action": "disabled"}
     now = (now or now_ist()).astimezone(IST)
@@ -280,19 +284,19 @@ async def _check(db: Database, settings: Settings, *, now: datetime | None,
     if missed:
         outcome["yesterday"] = missed
 
-    if now.time() < after:
+    if now.time() < after and not test:
         return {**outcome, "action": "not_yet"}
     done_key = f"daily_commit:{today.isoformat()}"
     ok_key = f"daily_commit:ok:{today.isoformat()}"
     if _get(db, done_key) is not None:
         return {**outcome, "action": "already_committed"}
-    if _get(db, ok_key) is not None:
+    if _get(db, ok_key) is not None and not test:
         return {**outcome, "action": "has_commits"}
     start, _end = day_bounds(today)
     login, commits = await commit_contributions(credential, settings, start, now,
                                                 transport=transport)
     outcome["login"] = login
-    if commits > 0:
+    if commits > 0 and not test:
         _put(db, ok_key, str(commits))
         return {**outcome, "action": "has_commits", "commits": commits}
     if not _claim(db, done_key, "started"):
@@ -314,21 +318,28 @@ async def _check(db: Database, settings: Settings, *, now: datetime | None,
     _audit(db, "daily_commit.made", made["repository"],
            {"day": today.isoformat(), "sha": made["sha"], "path": made["path"],
             "created_repository": made["created"]})
-    _report(db, settings, Severity.SUCCESS, f"NEXUS made today's GitHub commit ({today:%d %b})",
-            _success_message(made, login, now, after), f"daily_commit:{today.isoformat()}")
+    title = (f"Daily commit test succeeded ({today:%d %b})" if test
+             else f"NEXUS made today's GitHub commit ({today:%d %b})")
+    _report(db, settings, Severity.SUCCESS, title,
+            _success_message(made, login, now, after, test_commits=commits if test else None),
+            f"daily_commit:{today.isoformat()}")
     report = {k: v for k, v in made.items() if k != "report"}
     return {**outcome, "action": "committed", **report}
 
 
-def _success_message(made: dict[str, Any], login: str, now: datetime, after: time) -> str:
+def _success_message(made: dict[str, Any], login: str, now: datetime, after: time, *,
+                     test_commits: int | None = None) -> str:
     created = (f"Created the private repository {made['repository']} (it did not exist yet). "
                if made["created"] else "")
     first_lines = [ln for ln in made["report"].splitlines()
                    if ln.startswith("- ")][:8]
     return (
-        f"What happened: at {fmt_ist(now)} GitHub showed no commit by {login} today "
-        f"(checked from {fmt_clock(after)} IST). "
-        f"What NEXUS did: {created}Committed {made['path']} ({made['bytes']} bytes) to "
+        (f"What happened: TEST run you asked for at {fmt_ist(now)}. You already had "
+         f"{test_commits} commit(s) today, so normally NEXUS would not commit; this one proves "
+         "the path works. " if test_commits is not None else
+         f"What happened: at {fmt_ist(now)} GitHub showed no commit by {login} today "
+         f"(checked from {fmt_clock(after)} IST). ")
+        + f"What NEXUS did:{created}Committed {made['path']} ({made['bytes']} bytes) to "
         f"{made['repository']} on {made['branch']}, commit {made['sha'][:10]}. "
         f"Link: {made['url']} . "
         "What the file contains (today's NEXUS report): " + " | ".join(first_lines)
