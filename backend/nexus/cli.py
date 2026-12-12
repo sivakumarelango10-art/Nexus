@@ -354,6 +354,7 @@ def _notify_cmd(settings: Settings, db: Database, args: argparse.Namespace) -> i
                         "plan": assess_recovery(db, settings)}
         daily: dict[str, Any] | None = None
         published: dict[str, Any] | None = None
+        services: dict[str, Any] | None = None
         if not allow_recover:
             # owner request 2026-12-12: no GitHub commit by the evening -> NEXUS makes one
             from nexus.ops import daily_commit
@@ -363,10 +364,14 @@ def _notify_cmd(settings: Settings, db: Database, args: argparse.Namespace) -> i
             from nexus.ops import snapshot
 
             published = snapshot.publish(settings, db).to_dict()
+            # restart the API or dashboard if either has stopped (owner saw a 502, 2026-12-12)
+            from nexus.ops import services as services_mod
+
+            services = services_mod.ensure_services(settings, db)
         # Zero counts are only a clean bill of health when every check actually ran.
         print(json.dumps({"status": "check_failed" if errors else "ok", "health": health,
                           "errors": errors, "recovery": recovery, "daily_commit": daily,
-                          "status_page": published,
+                          "status_page": published, "services": services,
                           "delivery": deliver_pending(db, settings)}))
         return HEALTH_NOT_CHECKED if errors else 0
     if args.action == "telegram-chats":

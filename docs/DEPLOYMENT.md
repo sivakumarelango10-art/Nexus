@@ -52,6 +52,11 @@ The dashboard also binds `127.0.0.1` only (`npm run start`, since 2026-12-12). B
 listened on every network, and anyone on the same Wi-Fi could send it a request with a forged
 `Host: localhost` header that the action guard accepted as local.
 
+**Self-healing (2026-12-12):** the health check (sign-in, hourly, on wake) probes the API and the
+dashboard and, if either is down, starts `scripts/windows/start_nexus.ps1 -NoBrowser` in its own
+process (outside the task, like a catch-up cycle), at most every 10 minutes. The script starts
+only what is missing. Audit entry: `services.restart_requested`.
+
 ### Remote access from your own devices: Tailscale Serve (set up 2026-12-12)
 
 Free, no card, and only devices signed into the owner's Tailscale account can connect:

@@ -66,6 +66,9 @@ def _no_real_alerts(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, str]]:
         raise OSError("deploying the status page is disabled in tests")
 
     monkeypatch.setattr("nexus.ops.snapshot._run", refuse_deploy)
+    # the health check never probes or starts the owner's real API and dashboard in tests
+    monkeypatch.setattr("nexus.ops.services.ensure_services",
+                        lambda _s, _db, **_k: {"action": "stubbed in tests"})
     monkeypatch.setattr("nexus.notify.channels.run", fake_toast)
     # channel secrets come from the test's environment only, never the owner's Credential Manager
     monkeypatch.setattr("nexus.notify.channels._keyring_get", lambda _name: None)

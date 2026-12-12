@@ -6,6 +6,9 @@ release is in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 ## Unreleased: completion audit (2026-12-07)
 
 ### Added and fixed (2026-12-12)
+- Fixed: the dashboard could stay down until the next sign-in (the owner saw Tailscale answer
+  502 after the process that had started it ended). The hourly health check now restarts a
+  stopped API or dashboard in its own process (`nexus.ops.services`).
 - Public read-only status page on Cloudflare (free, stays up with the PC off): a static page
   plus a `snapshot.json`, deployed as a Worker with static assets (Cloudflare's current form of
   Pages) and refreshed hourly by the health check. Allowlist only; by default no
