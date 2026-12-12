@@ -98,6 +98,10 @@ of them explicitly to the same values. Check the effective result with `uv run n
 | `NEXUS_DAILY_COMMIT` | `true` (daily GitHub commit guard, [SCHEDULER_OPERATIONS §8](SCHEDULER_OPERATIONS.md#8-daily-github-commit-guard)) |
 | `NEXUS_DAILY_COMMIT_REPO` | `nexus-daily-log` (private, created on first use) |
 | `NEXUS_DAILY_COMMIT_AFTER` | `21:00` IST; `9:00 PM` also accepted |
+| `NEXUS_SNAPSHOT_PUBLISH` | `false` (public status page on Cloudflare Pages, [DEPLOYMENT §3](DEPLOYMENT.md)) |
+| `NEXUS_SNAPSHOT_PROJECT` | empty (the Pages project name) |
+| `NEXUS_SNAPSHOT_DETAIL` | `summary` (private repositories as counts only) or `full` |
+| `NEXUS_SNAPSHOT_EVERY_MINUTES` | `60` (minimum 15) |
 | `NEXUS_DAILY_SCAN_LIMIT` | `5` |
 | `NEXUS_BACKUP_KEEP` | `14` |
 | `TZ` | your time zone (`Asia/Kolkata` in `.env.example`) |

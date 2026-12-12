@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="color-scheme" content="dark">
+  <title>NEXUS status</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top">
+    <div class="brand" aria-label="NEXUS">
+      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="12" cy="13" r="8" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 13V8M12 3h0" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+      <span>NEXUS</span>
+    </div>
+    <p class="status" data-tone="pending"><span class="dot" aria-hidden="true"></span><span id="status-text">Loading the latest snapshot…</span></p>
+    <div class="clock" role="timer" aria-live="off" aria-label="India time">
+      <span id="clock-time" class="clock-time num">&nbsp;</span>
+      <span class="clock-date"><abbr title="Indian Standard Time, UTC+05:30">IST</abbr> <span id="clock-date"></span></span>
+    </div>
+  </header>
+
+  <div id="freshness" class="freshness" role="status"></div>
+
+  <main id="main" class="grid">
+    <section class="panel cycle" aria-labelledby="cycle-h">
+      <h2 id="cycle-h">Nightly cycle</h2>
+      <p class="next"><span id="next-run" class="next-time">—</span></p>
+      <p id="next-in" class="muted"></p>
+      <dl class="facts">
+        <div><dt>Last run</dt><dd id="last-run">—</dd></div>
+        <div><dt>Catch-up</dt><dd id="catch-up">—</dd></div>
+        <div><dt>Daily commit</dt><dd id="daily-commit">—</dd></div>
+      </dl>
+    </section>
+
+    <section class="panel kpis" aria-label="Key numbers">
+      <div class="kpi"><span class="kpi-label">Repositories</span><span id="k-repos" class="kpi-value num">—</span><span id="k-repos-sub" class="kpi-sub"></span></div>
+      <div class="kpi"><span class="kpi-label">Average health</span><span id="k-health" class="kpi-value num">—</span></div>
+      <div class="kpi"><span class="kpi-label">Open findings</span><span id="k-findings" class="kpi-value num">—</span><span id="k-findings-sub" class="kpi-sub"></span></div>
+      <div class="kpi"><span class="kpi-label">Jobs, last 24 h</span><span id="k-jobs" class="kpi-value num">—</span><span id="k-jobs-sub" class="kpi-sub"></span></div>
+    </section>
+
+    <section class="panel wide" aria-labelledby="repos-h">
+      <h2 id="repos-h">Repositories</h2>
+      <p id="repos-note" class="muted"></p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Repository</th><th scope="col">Type</th><th scope="col">Language</th><th scope="col" class="r">Health</th><th scope="col" class="r">Last scan</th></tr></thead>
+          <tbody id="repos"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel" aria-labelledby="runs-h">
+      <h2 id="runs-h">Recent cycles</h2>
+      <ul id="runs" class="rows"></ul>
+    </section>
+
+    <section class="panel" aria-labelledby="platform-h">
+      <h2 id="platform-h">Platform health</h2>
+      <ul id="platform" class="rows"></ul>
+      <p id="alerts" class="muted"></p>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <p>Read-only snapshot published by NEXUS from its home PC, about every hour while that PC is on.
+      <span id="detail-note"></span> Version <span id="version">—</span>.</p>
+  </footer>
+</body>
+</html>

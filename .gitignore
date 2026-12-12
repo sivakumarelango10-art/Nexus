@@ -37,3 +37,6 @@ Thumbs.db
 .DS_Store
 .vscode/
 .idea/
+
+# Cloudflare wrangler cache (status page deploys)
+.wrangler/

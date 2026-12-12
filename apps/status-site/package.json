@@ -1,0 +1,12 @@
+{
+  "name": "nexus-status-site",
+  "private": true,
+  "description": "NEXUS public read-only status page (static). Published to Cloudflare Pages by `nexus snapshot publish`.",
+  "scripts": {
+    "login": "wrangler login",
+    "whoami": "wrangler whoami"
+  },
+  "devDependencies": {
+    "wrangler": "^4"
+  }
+}

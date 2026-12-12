@@ -99,6 +99,12 @@ class Settings:
     daily_commit: bool = True
     daily_commit_repo: str = "nexus-daily-log"
     daily_commit_after: str = "21:00"
+    # Public read-only status page on Cloudflare Pages (ops/snapshot.py, owner request
+    # 2026-12-12). Off until the owner has logged wrangler in and named the project.
+    snapshot_publish: bool = False
+    snapshot_project: str | None = None
+    snapshot_detail: str = "summary"  # summary | full
+    snapshot_every_minutes: int = 60
     api_token: str | None = field(default=None, repr=False)
     # Raw merged environment (may contain API keys): never printed.
     env: Mapping[str, str] = field(default_factory=dict, repr=False, compare=False)
@@ -194,6 +200,10 @@ class Settings:
             daily_commit=_bool(merged.get("NEXUS_DAILY_COMMIT"), True),
             daily_commit_repo=(merged.get("NEXUS_DAILY_COMMIT_REPO") or "nexus-daily-log").strip(),
             daily_commit_after=_clock(merged.get("NEXUS_DAILY_COMMIT_AFTER") or "21:00"),
+            snapshot_publish=_bool(merged.get("NEXUS_SNAPSHOT_PUBLISH"), False),
+            snapshot_project=(merged.get("NEXUS_SNAPSHOT_PROJECT") or "").strip() or None,
+            snapshot_detail=_detail(merged.get("NEXUS_SNAPSHOT_DETAIL")),
+            snapshot_every_minutes=max(15, int(merged.get("NEXUS_SNAPSHOT_EVERY_MINUTES") or 60)),
             api_token=(merged.get("NEXUS_API_TOKEN") or "").strip() or None,
             env=dict(merged),
         )
@@ -205,6 +215,12 @@ def _clock(value: str) -> str:
 
     t = parse_clock(value)
     return f"{t.hour:02d}:{t.minute:02d}"
+
+
+def _detail(value: str | None) -> str:
+    """Snapshot detail; anything unknown falls back to the private-safe summary."""
+    v = (value or "summary").strip().lower()
+    return v if v in ("summary", "full") else "summary"
 
 
 def _csv(value: str | None) -> tuple[str, ...]:

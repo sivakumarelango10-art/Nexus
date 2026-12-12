@@ -353,14 +353,20 @@ def _notify_cmd(settings: Settings, db: Database, args: argparse.Namespace) -> i
             recovery = {"action": "disabled", "recovered_slot": None, "exit_code": None,
                         "plan": assess_recovery(db, settings)}
         daily: dict[str, Any] | None = None
+        published: dict[str, Any] | None = None
         if not allow_recover:
             # owner request 2026-12-12: no GitHub commit by the evening -> NEXUS makes one
             from nexus.ops import daily_commit
 
             daily = daily_commit.check_daily_commit_sync(db, settings)
+            # public read-only status page (Cloudflare Pages), hourly while the PC is on
+            from nexus.ops import snapshot
+
+            published = snapshot.publish(settings, db).to_dict()
         # Zero counts are only a clean bill of health when every check actually ran.
         print(json.dumps({"status": "check_failed" if errors else "ok", "health": health,
                           "errors": errors, "recovery": recovery, "daily_commit": daily,
+                          "status_page": published,
                           "delivery": deliver_pending(db, settings)}))
         return HEALTH_NOT_CHECKED if errors else 0
     if args.action == "telegram-chats":
@@ -945,6 +951,11 @@ def main(argv: list[str] | None = None) -> int:
     me.add_argument("--reason", default="", help="correct/forget: why (audited)")
     me.add_argument("--limit", type=int, default=20)
     me.add_argument("--all", action="store_true", help="list: include replaced entries")
+    sn = sub.add_parser("snapshot", help="public read-only status page: export it to "
+                                         "data/status-site, or publish it to Cloudflare Pages")
+    sn.add_argument("action", choices=["export", "publish"])
+    sn.add_argument("--detail", choices=["summary", "full"], default=None,
+                    help="export only: override NEXUS_SNAPSHOT_DETAIL")
     sub.add_parser("daily-commit", help="check now for today's GitHub commit; after "
                                          "NEXUS_DAILY_COMMIT_AFTER (IST) make one if missing")
     dr = sub.add_parser("doctor", help="read-only health report of the whole platform")
@@ -1042,6 +1053,16 @@ def main(argv: list[str] | None = None) -> int:
             return _memory_cmd(settings, db, args)
         if args.command == "fleet":
             return _fleet_cmd(settings, db, args)
+        if args.command == "snapshot":
+            from nexus.ops import snapshot
+
+            if args.action == "export":
+                out = snapshot.export_site(settings, db, detail=args.detail)
+                print(json.dumps({"exported": str(out)}))
+                return 0
+            res = snapshot.publish(settings, db, force=True)
+            print(json.dumps(res.to_dict()))
+            return 0 if res.action == "published" else 1
         if args.command == "daily-commit":
             from nexus.ops import daily_commit
 

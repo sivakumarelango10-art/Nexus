@@ -61,6 +61,11 @@ def _no_real_alerts(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, str]]:
     # API loop in tests; its own tests call check_daily_commit with a fake transport
     monkeypatch.setattr("nexus.ops.daily_commit.check_daily_commit_sync",
                         lambda _db, _s: {"action": "stubbed in tests"})
+    # no test ever deploys the public status page; publish tests pass their own runner
+    def refuse_deploy(*_a: Any, **_k: Any) -> Any:
+        raise OSError("deploying the status page is disabled in tests")
+
+    monkeypatch.setattr("nexus.ops.snapshot._run", refuse_deploy)
     monkeypatch.setattr("nexus.notify.channels.run", fake_toast)
     # channel secrets come from the test's environment only, never the owner's Credential Manager
     monkeypatch.setattr("nexus.notify.channels._keyring_get", lambda _name: None)

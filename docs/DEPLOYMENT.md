@@ -70,7 +70,32 @@ stays on loopback and is never served.
 
 Cloudflare Tunnel with Cloudflare Access also works, but Access needs either a domain on Cloudflare
 or a Zero Trust account, whose free plan still asks for payment details. A quick
-`*.trycloudflare.com` link has no sign-in and must not be used with this dashboard.
+`*.trycloudflare.com` link has no sign-in and must not be used with this dashboard. Like Tailscale,
+every tunnel stops working when the PC is off.
+
+### Public read-only status page: Cloudflare Pages (set up 2026-12-12)
+
+The only part of NEXUS that stays reachable with the PC off: a static page
+(`apps/status-site`) plus one `snapshot.json`, published to Cloudflare Pages (free, no card).
+It shows the data as of the last publish, says how old it is, and has no buttons.
+- **What it shows** (`NEXUS_SNAPSHOT_DETAIL=summary`, the default): status, the nightly cycle
+  (next run, recent runs, catch-up), daily commit state, fleet counts and average health, public
+  repositories with health and last scan, open finding counts by severity, job counts, alert
+  counts and platform check states. Private repositories appear only as a count; no alert title,
+  job error, finding text, path, setting or token is published (`backend/nexus/ops/snapshot.py`
+  copies allowlisted fields only). `NEXUS_SNAPSHOT_DETAIL=full` adds private repository names,
+  job targets, alert titles and check summaries; the page is public either way.
+- **When:** `nexus health-check` (sign-in, hourly, on wake) publishes at most every
+  `NEXUS_SNAPSHOT_EVERY_MINUTES` (60). `uv run nexus snapshot publish` publishes now;
+  `uv run nexus snapshot export` only writes `data/status-site` for a local look.
+- **Setup, once:**
+  1. `cd apps/status-site; npm ci`
+  2. `npx wrangler login` and approve in the browser (a free Cloudflare account; no card).
+  3. `npx wrangler pages project create <name> --production-branch main`
+  4. In `.env`: `NEXUS_SNAPSHOT_PUBLISH=true`, `NEXUS_SNAPSHOT_PROJECT=<name>`, then
+     `uv run nexus snapshot publish`. The page is `https://<name>.pages.dev`.
+- **Off:** `NEXUS_SNAPSHOT_PUBLISH=false` stops publishing; delete the Pages project in the
+  Cloudflare dashboard to take the page down. Live control stays on the PC and Tailscale.
 
 A hosted dashboard (Vercel, Cloudflare Pages) cannot reach a loopback API and is not supported.
 
