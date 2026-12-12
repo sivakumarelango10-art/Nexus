@@ -48,10 +48,29 @@ web 3100), so it can run while the real dashboard serves `.next`.
 Default: **loopback only**. The API binds `127.0.0.1`, CORS allows only the local dashboard, and the
 dashboard refuses other `Host` headers (DNS-rebinding guard). Do not set `NEXUS_API_HOST=0.0.0.0`.
 
-To reach the dashboard from another device, put an authenticated tunnel or reverse proxy in front
-of the **dashboard** (for example Cloudflare Tunnel with Cloudflare Access, or Tailscale), keep the
-API on loopback, and add the public host name to `NEXUS_DASHBOARD_HOSTS`. This has not been set
-up or tested here.
+The dashboard also binds `127.0.0.1` only (`npm run start`, since 2026-12-12). Before that it
+listened on every network, and anyone on the same Wi-Fi could send it a request with a forged
+`Host: localhost` header that the action guard accepted as local.
+
+### Remote access from your own devices: Tailscale Serve (set up 2026-12-12)
+
+Free, no card, and only devices signed into the owner's Tailscale account can connect:
+1. Serve the local dashboard on the tailnet over HTTPS (Tailscale's own certificate; the setting
+   persists across restarts):
+   ```powershell
+   & "C:\Program Files\Tailscale\tailscale.exe" serve --bg http://127.0.0.1:3000
+   ```
+2. Allow that name for dashboard actions in the root `.env` (the dashboard reads it there too):
+   `NEXUS_DASHBOARD_HOSTS=<pc>.<tailnet>.ts.net`, then restart the dashboard.
+3. On a phone or another computer: install Tailscale, sign in with the same account, and open
+   `https://<pc>.<tailnet>.ts.net`. The PC must be on.
+
+Check with `tailscale serve status`; turn it off with `tailscale serve --https=443 off`. The API
+stays on loopback and is never served.
+
+Cloudflare Tunnel with Cloudflare Access also works, but Access needs either a domain on Cloudflare
+or a Zero Trust account, whose free plan still asks for payment details. A quick
+`*.trycloudflare.com` link has no sign-in and must not be used with this dashboard.
 
 A hosted dashboard (Vercel, Cloudflare Pages) cannot reach a loopback API and is not supported.
 

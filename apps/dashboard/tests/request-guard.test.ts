@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { checkLocalHost, checkSameOrigin } from "../src/lib/request-guard";
+import { checkLocalHost, checkSameOrigin, extraAllowedHosts } from "../src/lib/request-guard";
 
 const h = (init: Record<string, string>) => new Headers(init);
 
@@ -44,5 +44,18 @@ describe("request guard", () => {
     expect(checkSameOrigin(rebinding).ok).toBe(false);
     expect(checkLocalHost(h({ host: "evil.example:3000" })).ok).toBe(false);
     expect(checkLocalHost(h({ host: "nexus.lan:3000" }), ["nexus.lan"]).ok).toBe(true);
+  });
+
+  it("reads extra hosts from the environment, trimmed", () => {
+    const before = process.env.NEXUS_DASHBOARD_HOSTS;
+    process.env.NEXUS_DASHBOARD_HOSTS = " pc.tail1234.ts.net , ,other.lan ";
+    try {
+      expect(extraAllowedHosts()).toEqual(["pc.tail1234.ts.net", "other.lan"]);
+      expect(checkSameOrigin(h({ host: "pc.tail1234.ts.net", origin: "https://pc.tail1234.ts.net",
+        "sec-fetch-site": "same-origin" }), extraAllowedHosts()).ok).toBe(true);
+    } finally {
+      if (before === undefined) delete process.env.NEXUS_DASHBOARD_HOSTS;
+      else process.env.NEXUS_DASHBOARD_HOSTS = before;
+    }
   });
 });

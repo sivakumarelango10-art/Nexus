@@ -49,7 +49,7 @@ function Test-ApiHealth([string]$ApiHost, [int]$ApiPort) {
 
 function Test-DashboardHealth {
     try {
-        $resp = Invoke-WebRequest -UseBasicParsing -Uri "http://localhost:3000" -TimeoutSec 2
+        $resp = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:3000" -TimeoutSec 2
         return ($resp.StatusCode -eq 200)
     } catch {
         return $false

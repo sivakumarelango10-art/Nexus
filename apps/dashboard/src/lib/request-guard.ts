@@ -7,6 +7,9 @@
  * Requests with neither header (curl, scripts) come from local processes, which could read
  * the .env file anyway.
  */
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
 export type GuardResult = { ok: true } | { ok: false; status: number; reason: string };
@@ -53,6 +56,18 @@ export function checkSameOrigin(headers: Headers, extraHosts: string[] = []): Gu
   return { ok: true };
 }
 
+/** Extra host names (e.g. the Tailscale name the dashboard is served on): the environment
+ *  first, then NEXUS_DASHBOARD_HOSTS in the NEXUS root .env, as documented. */
 export function extraAllowedHosts(): string[] {
-  return (process.env.NEXUS_DASHBOARD_HOSTS ?? "").split(",").filter(Boolean);
+  let raw = process.env.NEXUS_DASHBOARD_HOSTS;
+  if (raw === undefined) {
+    try {
+      const text = readFileSync(join(process.cwd(), "..", "..", ".env"), "utf-8");
+      const line = text.split(/\r?\n/).find((l) => l.startsWith("NEXUS_DASHBOARD_HOSTS="));
+      raw = line?.slice("NEXUS_DASHBOARD_HOSTS=".length);
+    } catch {
+      raw = undefined;
+    }
+  }
+  return (raw ?? "").split(",").map((h) => h.trim()).filter(Boolean);
 }

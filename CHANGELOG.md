@@ -6,6 +6,11 @@ release is in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 ## Unreleased: completion audit (2026-12-07)
 
 ### Added and fixed (2026-12-12)
+- Remote access for the owner's own devices: Tailscale Serve publishes the dashboard on the
+  tailnet over HTTPS (`https://<pc>.<tailnet>.ts.net`); the dashboard now reads
+  `NEXUS_DASHBOARD_HOSTS` from the root `.env` as documented (DEPLOYMENT §3).
+- Security: the production dashboard listened on every network, so a device on the same Wi-Fi
+  could press dashboard buttons with a forged `Host: localhost`. It now binds `127.0.0.1` only.
 - Daily GitHub commit guard (owner request): from 9:00 PM IST, if GitHub shows no commit from
   the owner that day, NEXUS commits the day's NEXUS report to its private `nexus-daily-log`
   repository and emails and Telegrams a detailed report. One commit per day, never backdated; a
