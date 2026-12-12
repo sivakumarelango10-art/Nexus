@@ -73,10 +73,12 @@ or a Zero Trust account, whose free plan still asks for payment details. A quick
 `*.trycloudflare.com` link has no sign-in and must not be used with this dashboard. Like Tailscale,
 every tunnel stops working when the PC is off.
 
-### Public read-only status page: Cloudflare Pages (set up 2026-12-12)
+### Public read-only status page: Cloudflare (set up 2026-12-12)
 
 The only part of NEXUS that stays reachable with the PC off: a static page
-(`apps/status-site`) plus one `snapshot.json`, published to Cloudflare Pages (free, no card).
+(`apps/status-site`) plus one `snapshot.json`, on Cloudflare's free plan (no card). Cloudflare
+now creates new Pages projects as Workers with static assets, so the address is
+`https://<project>.<account>.workers.dev` and publishing uses `wrangler deploy --assets`.
 It shows the data as of the last publish, says how old it is, and has no buttons.
 - **What it shows** (`NEXUS_SNAPSHOT_DETAIL=summary`, the default): status, the nightly cycle
   (next run, recent runs, catch-up), daily commit state, fleet counts and average health, public
@@ -86,18 +88,19 @@ It shows the data as of the last publish, says how old it is, and has no buttons
   copies allowlisted fields only). `NEXUS_SNAPSHOT_DETAIL=full` adds private repository names,
   job targets, alert titles and check summaries; the page is public either way.
 - **When:** `nexus health-check` (sign-in, hourly, on wake) publishes at most every
-  `NEXUS_SNAPSHOT_EVERY_MINUTES` (60). `uv run nexus snapshot publish` publishes now;
-  `uv run nexus snapshot export` only writes `data/status-site` for a local look.
-- **Setup, once:**
+  `NEXUS_SNAPSHOT_EVERY_MINUTES` (60, with 5 minutes of slack). `uv run nexus snapshot publish`
+  publishes now; `uv run nexus snapshot export` only writes `data/status-site`.
+- **Setup, once** (done on 2026-12-12):
   1. `cd apps/status-site; npm ci`
-  2. `npx wrangler login` and approve in the browser (a free Cloudflare account; no card).
+  2. `npx wrangler login --scopes account:read user:read pages:write workers_scripts:write`
+     and approve in the browser on this PC (free Cloudflare account; only these permissions).
   3. `npx wrangler pages project create <name> --production-branch main`
   4. In `.env`: `NEXUS_SNAPSHOT_PUBLISH=true`, `NEXUS_SNAPSHOT_PROJECT=<name>`, then
-     `uv run nexus snapshot publish`. The page is `https://<name>.pages.dev`.
-- **Off:** `NEXUS_SNAPSHOT_PUBLISH=false` stops publishing; delete the Pages project in the
-  Cloudflare dashboard to take the page down. Live control stays on the PC and Tailscale.
-
-A hosted dashboard (Vercel, Cloudflare Pages) cannot reach a loopback API and is not supported.
+     `uv run nexus snapshot publish`, which prints the address.
+- **Headers:** `_headers` sets a strict CSP, `noindex`, `no-referrer`, and `no-cache` for
+  `snapshot.json`; the file itself is not served.
+- **Off:** `NEXUS_SNAPSHOT_PUBLISH=false` stops publishing; delete the Worker in the Cloudflare
+  dashboard to take the page down. Live control stays on the PC and Tailscale.
 
 ## 4. Upgrading
 

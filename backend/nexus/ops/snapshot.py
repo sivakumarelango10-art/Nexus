@@ -1,4 +1,7 @@
-"""Public read-only status snapshot, published to Cloudflare Pages (owner request 2026-12-12).
+"""Public read-only status snapshot, published to Cloudflare (owner request 2026-12-12).
+
+Cloudflare now runs new Pages projects on Workers, so the site is deployed as a Worker with static
+assets (`wrangler deploy --assets`); the address is `https://<project>.<account>.workers.dev`.
 
 The NEXUS dashboard needs this PC (API, database, Docker). This module writes a small static site
 (`apps/status-site` plus one `snapshot.json`) that stays reachable when the PC is off, showing
@@ -16,6 +19,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 from collections import Counter
@@ -38,6 +42,10 @@ log = logging.getLogger(__name__)
 SCHEMA = 1
 SITE_FILES = ("index.html", "app.js", "styles.css", "_headers")
 LAST_PUBLISH_KEY = "snapshot:last_publish"
+URL_KEY = "snapshot:url"
+COMPATIBILITY_DATE = "2026-12-01"
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+_URL = re.compile(r"https://[a-z0-9.-]+\.(?:workers|pages)\.dev\b")
 DETAILS = ("summary", "full")
 
 
@@ -230,29 +238,37 @@ def publish(settings: Settings, db: Database, *, force: bool = False,
         with db.session() as s:
             row = s.get(SystemState, LAST_PUBLISH_KEY)
             last = datetime.fromisoformat(row.value) if row else None
-        if not force and last and now - last < timedelta(minutes=settings.snapshot_every_minutes):
+        # 5 minutes of slack: the hourly task never fires at exactly the same second
+        gap = timedelta(minutes=settings.snapshot_every_minutes - 5)
+        if not force and last and now - last < gap:
             return PublishResult("recently_published")
         out = export_site(settings, db, now=now)
-        cmd = [*_wrangler(settings), "pages", "deploy", str(out),
-               "--project-name", settings.snapshot_project, "--branch", "main",
-               "--commit-dirty=true"]
+        cmd = [*_wrangler(settings), "deploy", "--assets", str(out),
+               "--name", settings.snapshot_project,
+               "--compatibility-date", COMPATIBILITY_DATE]
         env = {k: v for k, v in os.environ.items() if not k.startswith("NEXUS_")}
-        env["WRANGLER_SEND_METRICS"] = "false"
+        env.update(WRANGLER_SEND_METRICS="false", WRANGLER_HIDE_BANNER="true",
+                   NO_COLOR="1", FORCE_COLOR="0")
         run = runner or _run
         proc = run(cmd, cwd=str(site_source(settings)), env=env, capture_output=True,
                    text=True, timeout=240, encoding="utf-8", errors="replace")
-        output = redact((proc.stdout or "") + (proc.stderr or ""))
+        output = _ANSI.sub("", redact((proc.stdout or "") + (proc.stderr or "")))
         if proc.returncode != 0:
             reason = _first_error(output)
             _record(db, "snapshot.publish_failed", {"reason": reason})
             return PublishResult("failed", reason)
+        found = _URL.search(output)
         with db.session() as s:
-            row = s.get(SystemState, LAST_PUBLISH_KEY)
-            if row is None:
-                s.add(SystemState(key=LAST_PUBLISH_KEY, value=now.isoformat()))
-            else:
-                row.value = now.isoformat()
-        url = f"https://{settings.snapshot_project}.pages.dev"
+            previous = s.get(SystemState, URL_KEY)
+            url = found.group(0) if found else (previous.value if previous else None)
+            for key, value in ((LAST_PUBLISH_KEY, now.isoformat()), (URL_KEY, url)):
+                if value is None:
+                    continue
+                row = s.get(SystemState, key)
+                if row is None:
+                    s.add(SystemState(key=key, value=value))
+                else:
+                    row.value = value
         _record(db, "snapshot.published", {"url": url, "detail": settings.snapshot_detail})
         return PublishResult("published", settings.snapshot_detail, url)
     except subprocess.TimeoutExpired:

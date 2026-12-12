@@ -112,7 +112,8 @@ def test_export_writes_the_static_site(tmp_path: Path) -> None:
 
 
 class Runner:
-    def __init__(self, code: int = 0, output: str = "Deployment complete!") -> None:
+    def __init__(self, code: int = 0, output: str = "Uploaded nexus-status-test\n"
+                 "  https://nexus-status-test.owner.workers.dev\nCurrent Version ID: 1") -> None:
         self.code, self.output = code, output
         self.calls: list[dict[str, Any]] = []
 
@@ -145,14 +146,15 @@ def test_publish_deploys_then_waits_an_hour(tmp_path: Path, monkeypatch: Any) ->
     runner = Runner()
     res = snapshot.publish(settings, db, now=NOW, runner=runner)
     assert res.to_dict() == {"action": "published", "detail": "summary",
-                             "url": "https://nexus-status-test.pages.dev"}
+                             "url": "https://nexus-status-test.owner.workers.dev"}
     cmd = runner.calls[0]["cmd"]
-    assert cmd[2:] == ["pages", "deploy", str(snapshot.site_output(settings)), "--project-name",
-                       "nexus-status-test", "--branch", "main", "--commit-dirty=true"]
+    assert cmd[2:] == ["deploy", "--assets", str(snapshot.site_output(settings)), "--name",
+                       "nexus-status-test", "--compatibility-date", snapshot.COMPATIBILITY_DATE]
     assert not any(k.startswith("NEXUS_") for k in runner.calls[0]["env"])  # no NEXUS secrets
     assert snapshot.publish(settings, db, now=NOW + timedelta(minutes=30),
                             runner=runner).action == "recently_published"
-    assert snapshot.publish(settings, db, now=NOW + timedelta(minutes=61),
+    # the hourly task drifts by seconds: 59 minutes later still publishes
+    assert snapshot.publish(settings, db, now=NOW + timedelta(minutes=59),
                             runner=runner).action == "published"
     with db.session() as s:
         assert s.get(SystemState, snapshot.LAST_PUBLISH_KEY) is not None
@@ -162,9 +164,10 @@ def test_publish_deploys_then_waits_an_hour(tmp_path: Path, monkeypatch: Any) ->
 
 def test_a_failed_deploy_says_why_and_retries_next_time(tmp_path: Path) -> None:
     settings, db = ready(tmp_path)
-    failing = Runner(1, "X [ERROR] Not logged in. Run `wrangler login`.\nmore")
+    failing = Runner(1, "\x1b[31mX [ERROR]\x1b[0m Not logged in. Run `wrangler login`.\nmore")
     res = snapshot.publish(settings, db, now=NOW, runner=failing)
     assert res.action == "failed" and "Not logged in" in (res.detail or "")
+    assert "\x1b" not in (res.detail or "")  # no terminal colour codes in the record
     ok = Runner()
     assert snapshot.publish(settings, db, now=NOW + timedelta(minutes=5),
                             runner=ok).action == "published"

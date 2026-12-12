@@ -4,9 +4,11 @@
   "description": "NEXUS public read-only status page (static). Published to Cloudflare Pages by `nexus snapshot publish`.",
   "scripts": {
     "login": "wrangler login",
-    "whoami": "wrangler whoami"
+    "whoami": "wrangler whoami",
+    "deploy": "wrangler deploy",
+    "preview": "wrangler dev"
   },
   "devDependencies": {
-    "wrangler": "^4"
+    "wrangler": "^4.173.1"
   }
 }

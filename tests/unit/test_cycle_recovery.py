@@ -39,6 +39,11 @@ def make(tmp_path: Path, **env: str) -> tuple[Settings, Database]:
     return settings, db
 
 
+def recent_slot_time() -> str:
+    """An IST slot time 8 hours ago, for tests that run against the real clock."""
+    return f"{datetime.now(UTC).astimezone(IST) - timedelta(hours=8):%H:%M}"
+
+
 def ok(settings: Settings) -> cond.Conditions:
     return cond.evaluate(settings, cond.Power(True, 100), True)
 
@@ -280,6 +285,9 @@ def test_scheduled_health_check_starts_the_catch_up_in_its_own_process(
     monkeypatch.setenv("NEXUS_DATA_DIR", str(data_dir))
     monkeypatch.setenv("NEXUS_NOTIFY_DESKTOP", "false")
     monkeypatch.delenv("NEXUS_CYCLE_AUTO_RECOVER", raising=False)
+    # a slot 8 h ago: inside its catch-up window at any time of day (a fixed 02:00 slot
+    # failed this test after 20:00 IST, when that day's window had closed)
+    monkeypatch.setenv("NEXUS_CYCLE_TIME", recent_slot_time())
     spawned: list[Settings] = []
     monkeypatch.setattr(launch, "spawn_recovery", lambda s: spawned.append(s) or 777)
     db = Database(f"sqlite:///{(data_dir / 'database' / 'nexus.db').as_posix()}")
@@ -296,7 +304,7 @@ def test_scheduled_health_check_starts_the_catch_up_in_its_own_process(
 
 
 def test_api_health_loop_starts_the_catch_up(tmp_path: Path) -> None:
-    settings, db = make(tmp_path)
+    settings, db = make(tmp_path, NEXUS_CYCLE_TIME=recent_slot_time())
     with db.session() as s:
         marker = s.get(SystemState, cycle_mod.MONITOR_KEY)
         assert marker is not None

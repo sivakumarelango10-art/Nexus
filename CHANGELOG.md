@@ -6,8 +6,9 @@ release is in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 ## Unreleased: completion audit (2026-12-07)
 
 ### Added and fixed (2026-12-12)
-- Public read-only status page on Cloudflare Pages (free, stays up with the PC off): a static
-  page plus a `snapshot.json` published hourly by the health check. Allowlist only; by default no
+- Public read-only status page on Cloudflare (free, stays up with the PC off): a static page
+  plus a `snapshot.json`, deployed as a Worker with static assets (Cloudflare's current form of
+  Pages) and refreshed hourly by the health check. Allowlist only; by default no
   private repository name and no free text from the database is published
   (`nexus snapshot export|publish`, `NEXUS_SNAPSHOT_*`, DEPLOYMENT §3).
 - Remote access for the owner's own devices: Tailscale Serve publishes the dashboard on the
