@@ -9,6 +9,7 @@ import logging
 import os
 import sys
 from datetime import UTC, datetime
+from typing import Any
 
 from sqlalchemy import select
 
@@ -351,9 +352,15 @@ def _notify_cmd(settings: Settings, db: Database, args: argparse.Namespace) -> i
             health = check_cycle_health(db, settings, errors=errors)
             recovery = {"action": "disabled", "recovered_slot": None, "exit_code": None,
                         "plan": assess_recovery(db, settings)}
+        daily: dict[str, Any] | None = None
+        if not allow_recover:
+            # owner request 2026-12-12: no GitHub commit by the evening -> NEXUS makes one
+            from nexus.ops import daily_commit
+
+            daily = daily_commit.check_daily_commit_sync(db, settings)
         # Zero counts are only a clean bill of health when every check actually ran.
         print(json.dumps({"status": "check_failed" if errors else "ok", "health": health,
-                          "errors": errors, "recovery": recovery,
+                          "errors": errors, "recovery": recovery, "daily_commit": daily,
                           "delivery": deliver_pending(db, settings)}))
         return HEALTH_NOT_CHECKED if errors else 0
     if args.action == "telegram-chats":
@@ -421,7 +428,6 @@ def _notify_setup(settings: Settings, db: Database) -> int:
     """Interactive: secrets are typed hidden into Credential Manager, never echoed or logged."""
     import getpass
     from pathlib import Path
-    from typing import Any
 
     from nexus.ai.keys import keyring_set
     from nexus.config import PROJECT_ROOT, load_dotenv
@@ -939,6 +945,8 @@ def main(argv: list[str] | None = None) -> int:
     me.add_argument("--reason", default="", help="correct/forget: why (audited)")
     me.add_argument("--limit", type=int, default=20)
     me.add_argument("--all", action="store_true", help="list: include replaced entries")
+    sub.add_parser("daily-commit", help="check now for today's GitHub commit; after "
+                                         "NEXUS_DAILY_COMMIT_AFTER (IST) make one if missing")
     dr = sub.add_parser("doctor", help="read-only health report of the whole platform")
     dr.add_argument("--json", action="store_true")
     dr.add_argument("--no-probe", action="store_true",
@@ -1034,6 +1042,12 @@ def main(argv: list[str] | None = None) -> int:
             return _memory_cmd(settings, db, args)
         if args.command == "fleet":
             return _fleet_cmd(settings, db, args)
+        if args.command == "daily-commit":
+            from nexus.ops import daily_commit
+
+            result = asyncio.run(daily_commit.check_daily_commit(db, settings, force=True))
+            print(json.dumps(result, default=str))
+            return 1 if result.get("action") in ("failed", "error") else 0
         if args.command == "doctor":
             from nexus.ops.diagnostics import collect, render
 

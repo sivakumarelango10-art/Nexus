@@ -276,3 +276,26 @@ Plan for the next restart, with nothing running that matters
 | `NEXUS_DOCKER_AUTOSTART` / `NEXUS_DOCKER_START_WAIT_S` | `true` / `240` | Docker preflight |
 
 All settings: [CONFIGURATION](CONFIGURATION.md).
+
+## 8. Daily GitHub commit guard
+
+Owner request (2026-12-12): if a day would end with no GitHub commit, NEXUS makes one.
+- **When:** from `NEXUS_DAILY_COMMIT_AFTER` (9:00 PM IST) until midnight, at every health check
+  while the PC is on: the hourly task and the API's 5-minute loop (at most one GitHub query per 15
+  minutes). `uv run nexus daily-commit` checks at once.
+- **Check:** one read-only GraphQL query for your commit contributions since midnight IST. A day
+  with any commit is left alone and not checked again.
+- **Commit:** otherwise NEXUS writes that day's report (cycle runs, jobs, scans, new findings,
+  repairs, alerts) to `logs/YYYY-MM-DD.md` in the private repository `NEXUS_DAILY_COMMIT_REPO`
+  (`nexus-daily-log`, created on first use) on its default branch. The writer allows only new
+  files of that form in that repository; one commit per day at most (atomic claim). Private
+  commits show on your public contribution graph only if *Include private contributions* is on
+  in your GitHub profile settings.
+- **Report:** a `daily_commit` notification goes to email and Telegram, whatever their minimum
+  severity: what was checked, what was created, the file, commit and link, and what the file
+  says. A failure is reported the same way and retried at the next check before midnight.
+- **Never backdated:** if no check runs between 9:00 PM and midnight (PC off, asleep or offline),
+  the next check reports the day as missed instead of faking a commit.
+- **Off switch:** `NEXUS_DAILY_COMMIT=false`. The emergency stop also blocks it. Audit entries:
+  `daily_commit.made`, `daily_commit.failed`, `daily_commit.missed`, plus the writer's own
+  `github.daily_log_created` and `github.commit`.

@@ -294,6 +294,9 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
                 plan = assess_recovery(database, settings)
                 request_automatic_recovery(database, settings, plan, actor="api",
                                            launcher=recovery_launcher)
+            from nexus.ops import daily_commit
+
+            daily_commit.check_daily_commit_sync(database, settings)  # 15-min cooldown inside
             deliver_pending(database, settings)
             cleanup(database, settings)
 

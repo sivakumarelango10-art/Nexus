@@ -74,8 +74,9 @@ class WritePolicy:
         self.check_stop()
         if not private and self.settings.new_repo_visibility != "public":
             raise PolicyViolation("new repositories must be private (NEXUS_NEW_REPO_VISIBILITY)")
-        if name.lower() == self.settings.fixture_repo.lower():
-            return  # the system fixture does not count against the creative budget
+        if name.lower() in (self.settings.fixture_repo.lower(),
+                            self.settings.daily_commit_repo.lower()):
+            return  # system repositories do not count against the creative budget
         used = self._count("github.repo_created", datetime.now(UTC) - timedelta(days=7))
         if used >= self.settings.max_new_repos_per_week:
             cap = self.settings.max_new_repos_per_week

@@ -5,7 +5,9 @@ Design rules (SECURITY_MODEL §2):
 - Commits are built with the Git Data API (blobs → tree → commit → ref). The token never reaches a
   git process, a remote URL or a command line.
 - Ref updates are always `force: false`. The default branch is never written, except for the initial
-  content of a repository this writer created itself, and for the dedicated sandbox fixture.
+  content of a repository this writer created itself, for the dedicated sandbox fixture, and for
+  the owner's daily log repository (`NEXUS_DAILY_COMMIT_REPO`, private): there only new
+  `logs/YYYY-MM-DD.md` files are added, never a change or deletion (owner request 2026-12-12).
 - Branch deletion is limited to `nexus/*` branches (rollback / post-merge cleanup).
 - Opening a PR, merging and creating a repository also pass the autonomy policy
   (core/policy/autonomy.py): where it asks for a person, an approval pinned to exactly this
@@ -18,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote
@@ -33,6 +36,7 @@ from nexus.github.client import API_VERSION, GitHubError, RateLimitExhausted
 log = logging.getLogger(__name__)
 ACTOR = "github-writer"
 MAX_FILE_BYTES = 1_000_000
+DAILY_LOG_PATH = re.compile(r"^logs/\d{4}-\d{2}-\d{2}\.md$")
 
 
 def _rate_limited(resp: httpx.Response, message: str) -> bool:
@@ -118,11 +122,20 @@ class GitHubWriter:
     async def login(self) -> str:
         return str((await self._call("GET", "/user"))["login"])
 
+    async def repository(self, full_name: str) -> dict[str, Any] | None:
+        try:
+            return dict(await self._call("GET", self._repo(full_name)))
+        except GitHubError as exc:
+            if exc.status == 404:
+                return None
+            raise
+
     # ------------------------------------------------------------------ repositories
     async def create_private_repository(self, name: str, description: str) -> dict[str, Any]:
         self.policy.check_new_repo(name, private=True)
         full_name = f"{self.policy.settings.github_owner}/{name}"
-        if name != self.policy.settings.fixture_repo:
+        daily_log = name.lower() == self.policy.settings.daily_commit_repo.lower()
+        if name != self.policy.settings.fixture_repo and not daily_log:
             # a new repository always needs a person's approval pinned to this exact name
             self.policy.check_operation("create_repo", full_name, name)
         data = await self._call("POST", "/user/repos", {
@@ -133,7 +146,7 @@ class GitHubWriter:
             raise PolicyViolation("repository was created under an unexpected owner")
         self._created.add(full_name.lower())
         action = "github.fixture_created" if name == self.policy.settings.fixture_repo \
-            else "github.repo_created"
+            else "github.daily_log_created" if daily_log else "github.repo_created"
         self._audit(action, full_name, {"private": True})
         return data
 
@@ -146,6 +159,9 @@ class GitHubWriter:
         if branch == default_branch and full_name.lower() == \
                 self.policy.settings.fixture_full_name.lower():
             self.policy.check_stop()  # sandbox fixture: seeding test defects is its purpose
+            return
+        if branch == default_branch and self._is_daily_log(full_name):
+            self.policy.check_stop()  # the daily log; paths are checked in commit_files
             return
         if not fresh:
             self.policy.check_repo(full_name)
@@ -170,7 +186,23 @@ class GitHubWriter:
         for path in files:
             if path.startswith("/") or ".." in path.split("/") or path.startswith(".git/"):
                 raise PolicyViolation(f"refused path {path!r}")
+        daily = branch == default_branch and self._is_daily_log(full_name) \
+            and full_name.lower() not in self._created
+        if daily:
+            for path, content in files.items():
+                if content is None or not DAILY_LOG_PATH.match(path):
+                    raise PolicyViolation(
+                        f"the daily log only takes new logs/YYYY-MM-DD.md files, not {path!r}")
         repo = self._repo(full_name)
+        if daily:
+            for path in files:  # add only: an existing day's log is never rewritten
+                try:
+                    await self._call("GET", f"{repo}/contents/{quote(path)}?ref={quote(branch)}")
+                except GitHubError as exc:
+                    if exc.status == 404:
+                        continue
+                    raise
+                raise PolicyViolation(f"{path} already exists in the daily log")
         current = await self.ref_sha(full_name, branch)
         if current != expected_head:
             raise PolicyViolation(f"{branch} moved ({current} != {expected_head}); not committing")
@@ -195,6 +227,9 @@ class GitHubWriter:
         self._audit("github.commit", full_name, {"branch": branch, "sha": commit["sha"],
                                                  "files": sorted(files)})
         return CommitResult(str(commit["sha"]), str(tree["sha"]), len(files))
+
+    def _is_daily_log(self, full_name: str) -> bool:
+        return full_name.lower() == self.policy.settings.daily_commit_full_name.lower()
 
     async def delete_branch(self, full_name: str, branch: str, default_branch: str) -> None:
         self.policy.check_branch(branch, default_branch)  # nexus/* only, never the default

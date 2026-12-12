@@ -93,6 +93,12 @@ class Settings:
     cycle_retry_minutes: int = 30
     cycle_recover_min_battery: int = 50
     cycle_recover_needs_internet: bool = True
+    # Daily GitHub commit guard (owner request 2026-12-12): from `daily_commit_after` (IST)
+    # until midnight, if the owner has no commit contribution that day, NEXUS commits that
+    # day's report to its own private log repository and mails/Telegrams what it did.
+    daily_commit: bool = True
+    daily_commit_repo: str = "nexus-daily-log"
+    daily_commit_after: str = "21:00"
     api_token: str | None = field(default=None, repr=False)
     # Raw merged environment (may contain API keys): never printed.
     env: Mapping[str, str] = field(default_factory=dict, repr=False, compare=False)
@@ -108,6 +114,10 @@ class Settings:
     @property
     def stop_file(self) -> Path:
         return self.data_dir / "STOP"
+
+    @property
+    def daily_commit_full_name(self) -> str:
+        return f"{self.github_owner}/{self.daily_commit_repo}"
 
     @property
     def fixture_full_name(self) -> str:
@@ -181,6 +191,9 @@ class Settings:
             cycle_recover_min_battery=int(merged.get("NEXUS_CYCLE_RECOVER_MIN_BATTERY") or 50),
             cycle_recover_needs_internet=_bool(merged.get("NEXUS_CYCLE_RECOVER_NEEDS_INTERNET"),
                                                True),
+            daily_commit=_bool(merged.get("NEXUS_DAILY_COMMIT"), True),
+            daily_commit_repo=(merged.get("NEXUS_DAILY_COMMIT_REPO") or "nexus-daily-log").strip(),
+            daily_commit_after=_clock(merged.get("NEXUS_DAILY_COMMIT_AFTER") or "21:00"),
             api_token=(merged.get("NEXUS_API_TOKEN") or "").strip() or None,
             env=dict(merged),
         )

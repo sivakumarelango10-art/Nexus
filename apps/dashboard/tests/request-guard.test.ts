@@ -11,6 +11,23 @@ describe("request guard", () => {
     expect(checkSameOrigin(h({ host: "[::1]:3000", origin: "http://[::1]:3000" })).ok).toBe(true);
   });
 
+  it("allows the dashboard behind a local proxy on another port", () => {
+    // 2026-12-12: Acknowledge all failed at localhost:50954 (a preview proxy to :3000)
+    expect(checkSameOrigin(h({ host: "localhost:3000", origin: "http://localhost:50954",
+      "sec-fetch-site": "same-origin" })).ok).toBe(true);
+    expect(checkSameOrigin(h({ host: "127.0.0.1:3000", origin: "http://127.0.0.1:50954",
+      "sec-fetch-site": "same-origin" })).ok).toBe(true);
+  });
+
+  it("refuses other local ports and non-loopback pages that claim the same origin", () => {
+    expect(checkSameOrigin(h({ host: "localhost:3000", origin: "http://localhost:8080",
+      "sec-fetch-site": "same-site" })).ok).toBe(false);
+    expect(checkSameOrigin(h({ host: "localhost:3000", origin: "http://localhost:8080" })).ok)
+      .toBe(false);
+    expect(checkSameOrigin(h({ host: "localhost:3000", origin: "https://evil.example",
+      "sec-fetch-site": "same-origin" })).ok).toBe(false);
+  });
+
   it("refuses other websites", () => {
     expect(checkSameOrigin(h({ host: "localhost:3000", origin: "https://evil.example",
       "sec-fetch-site": "cross-site" })).ok).toBe(false);

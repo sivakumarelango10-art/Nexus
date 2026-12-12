@@ -95,6 +95,9 @@ of them explicitly to the same values. Check the effective result with `uv run n
 | `NEXUS_CYCLE_RETRY_MINUTES` | `30` (minimum 5) |
 | `NEXUS_CYCLE_RECOVER_MIN_BATTERY` | `50` (`101` = mains power only) |
 | `NEXUS_CYCLE_RECOVER_NEEDS_INTERNET` | `true` |
+| `NEXUS_DAILY_COMMIT` | `true` (daily GitHub commit guard, [SCHEDULER_OPERATIONS §8](SCHEDULER_OPERATIONS.md#8-daily-github-commit-guard)) |
+| `NEXUS_DAILY_COMMIT_REPO` | `nexus-daily-log` (private, created on first use) |
+| `NEXUS_DAILY_COMMIT_AFTER` | `21:00` IST; `9:00 PM` also accepted |
 | `NEXUS_DAILY_SCAN_LIMIT` | `5` |
 | `NEXUS_BACKUP_KEEP` | `14` |
 | `TZ` | your time zone (`Asia/Kolkata` in `.env.example`) |

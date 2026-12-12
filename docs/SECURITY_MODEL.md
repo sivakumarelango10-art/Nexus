@@ -25,7 +25,7 @@ untrusted input and can never change policy.
 | Clone repositories | Automatic | Phase 2 clone manager |
 | Run scanners / tests | Automatic, sandboxed | Phase 2 `execution.sandbox` |
 | Create feature branches, commit, open PR | By autonomy mode: automatic in modes 4–5 for approved categories within limits, otherwise a person's approval pinned to the diff hash; only for the fixture and `NEXUS_WRITE_ALLOWLIST` | `core/policy/autonomy.py`, checked again in `github/writer.py` |
-| Create new repositories (private) | Always a person's approval (pinned to the name), except the fixture | `core/policy/autonomy.py`, `github/writer.py` |
+| Create new repositories (private) | Always a person's approval (pinned to the name), except the fixture and the daily log repository (`NEXUS_DAILY_COMMIT_REPO`, authorised by the owner on 2026-12-12) | `core/policy/autonomy.py`, `github/writer.py` |
 | Merge eligible PR | Automatic only for the fixture in mode 5 (low risk); every real repository needs a person's approval pinned to the head SHA | merge gate + `github/writer.py` |
 | Modify production secrets | Blocked | policy |
 | Delete repositories | Prohibited (no code path exists) | — |
@@ -94,7 +94,10 @@ Those changes always require human review regardless of risk tier.
 - **Ref updates.** Always `force: false` and fast-forward only, and refused if the branch moved since
   verification.
 - **Branch names.** Only `nexus/[a-z0-9._/-]+`. The default branch is refused, except for the
-  initial content of a repository NEXUS just created and for the fixture.
+  initial content of a repository NEXUS just created, for the fixture, and for the private daily
+  log repository (`NEXUS_DAILY_COMMIT_REPO`). There the writer only adds new
+  `logs/YYYY-MM-DD.md` files: no other path, no change to an existing file, no deletion.
+  The owner authorised this on 2026-12-12 (daily commit guard, see SCHEDULER_OPERATIONS §8).
 - **Model output is data.**
   - Edits are path-contained: no `..`, absolute paths, `.git/` or symlinks, and each search text
     must match exactly once.

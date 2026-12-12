@@ -57,6 +57,10 @@ def _no_real_alerts(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, str]]:
     monkeypatch.setattr(
         "nexus.orchestrator.conditions.recovery_conditions",
         lambda s: conditions_mod.evaluate(s, conditions_mod.Power(True, 100), True))
+    # the daily GitHub commit guard never calls the real GitHub from the health check or the
+    # API loop in tests; its own tests call check_daily_commit with a fake transport
+    monkeypatch.setattr("nexus.ops.daily_commit.check_daily_commit_sync",
+                        lambda _db, _s: {"action": "stubbed in tests"})
     monkeypatch.setattr("nexus.notify.channels.run", fake_toast)
     # channel secrets come from the test's environment only, never the owner's Credential Manager
     monkeypatch.setattr("nexus.notify.channels._keyring_get", lambda _name: None)

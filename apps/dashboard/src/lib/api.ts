@@ -34,7 +34,15 @@ export async function notificationAction(body: NotificationAction): Promise<unkn
   const response = await fetch("/control/notifications", {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
   });
-  if (!response.ok) throw new ApiError(response.status, `notification ${body.action} failed`);
+  if (!response.ok) {
+    let reason = `HTTP ${response.status}`;
+    try {
+      const data = (await response.json()) as { error?: unknown; detail?: unknown };
+      const text = data.error ?? data.detail;
+      if (typeof text === "string" && text) reason = text;
+    } catch { /* not JSON: keep the status */ }
+    throw new ApiError(response.status, reason);
+  }
   return response.json();
 }
 

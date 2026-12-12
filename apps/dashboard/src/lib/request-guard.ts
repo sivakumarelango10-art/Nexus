@@ -40,7 +40,13 @@ export function checkSameOrigin(headers: Headers, extraHosts: string[] = []): Gu
     } catch {
       return { ok: false, status: 403, reason: "bad Origin" };
     }
-    if (originHost !== (headers.get("host") ?? "").trim().toLowerCase()) {
+    const host = (headers.get("host") ?? "").trim().toLowerCase();
+    // A local proxy in front of the dashboard (an IDE or app preview on another localhost
+    // port) rewrites Host to :3000 but keeps the page's Origin. The browser's own
+    // Sec-Fetch-Site (pages cannot set it) still says same-origin, and a page on any other
+    // port gets "same-site", so only a loopback page behind such a proxy passes here.
+    const proxied = site === "same-origin" && LOOPBACK.has(hostname(originHost));
+    if (originHost !== host && !proxied) {
       return { ok: false, status: 403, reason: "cross-origin request refused" };
     }
   }

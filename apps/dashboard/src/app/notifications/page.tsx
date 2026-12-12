@@ -5,7 +5,7 @@ import { Empty, Skeleton } from "@/components/Lists";
 import { Panel } from "@/components/Panel";
 import { Stamp } from "@/components/Stamp";
 import { StatusPill } from "@/components/StatusPill";
-import { notificationAction, type NotificationAction } from "@/lib/api";
+import { ApiError, notificationAction, type NotificationAction } from "@/lib/api";
 import { useNow } from "@/lib/client-stores";
 import { useLive } from "@/lib/live";
 import {
@@ -180,8 +180,11 @@ export default function Notifications() {
     try {
       await notificationAction(body);
       setMessage(done);
-    } catch {
-      setMessage("Action failed. Check that the NEXUS API is running and the token is set.");
+    } catch (err) {
+      // say what actually failed: a refused request is not a stopped API
+      setMessage(err instanceof ApiError && err.status !== 502
+        ? `Action refused: ${err.message}.`
+        : "Action failed: the NEXUS API did not answer. Check that it is running.");
     } finally {
       setBusy(false);
       setRevision((r) => r + 1);

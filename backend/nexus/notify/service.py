@@ -59,6 +59,7 @@ class Category(StrEnum):
     PR_OPENED = "pr_opened"
     PR_MERGED = "pr_merged"
     DELIVERY_FAILED = "delivery_failed"
+    DAILY_COMMIT = "daily_commit"
     TEST = "test"
 
 
@@ -99,6 +100,9 @@ class Event:
     dedupe_minutes: int | None = None
     # If an acknowledged event with the same key exists inside the window, stay silent.
     quiet_if_acknowledged: bool = False
+    # Configured channels that receive this event whatever their minimum severity (a report
+    # the owner asked to get by email and Telegram).
+    always_to: tuple[str, ...] = ()
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -186,7 +190,7 @@ def _add_deliveries(s: Any, settings: Settings, row: Notification, event: Event,
     if str(event.category) in settings.notify_muted:
         return  # muted categories stay in the notification centre only
     for name, minimum in channel_minimums(settings).items():
-        if RANK[severity] >= RANK[minimum]:
+        if RANK[severity] >= RANK[minimum] or name in event.always_to:
             s.add(NotificationDelivery(notification_id=row.id, channel=name,
                                        next_attempt_at=now))
 

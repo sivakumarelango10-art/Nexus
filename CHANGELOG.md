@@ -5,6 +5,17 @@ release is in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
 ## Unreleased: completion audit (2026-12-07)
 
+### Added and fixed (2026-12-12)
+- Daily GitHub commit guard (owner request): from 9:00 PM IST, if GitHub shows no commit from
+  the owner that day, NEXUS commits the day's NEXUS report to its private `nexus-daily-log`
+  repository and emails and Telegrams a detailed report. One commit per day, never backdated; a
+  day that ends with the PC off is reported as missed. The writer may only add new
+  `logs/YYYY-MM-DD.md` files there (`nexus daily-commit`, SCHEDULER_OPERATIONS §8).
+- Fixed: *Acknowledge all* (and every dashboard action) was refused when the dashboard was
+  opened through a local proxy on another port (e.g. `localhost:50954`): the proxy rewrote Host
+  but kept the page's Origin. A loopback Origin is now accepted when the browser itself reports
+  the request as same-origin. A refused action now says why instead of blaming the API.
+
 ### Verified (2026-12-09)
 - Criterion 24 passed: after the owner's shutdown, the real sign-in at 09:33 IST ran the hidden
   health check to the end with exit 0. Operational acceptance is 49 / 49. No tag was created.
