@@ -14,6 +14,7 @@ import asyncio
 import logging
 import os
 import socket
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol, TypeVar
@@ -80,6 +81,7 @@ class AgentContext:
     db: Database
     services: Any
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
+    thread_cancel: threading.Event = field(default_factory=threading.Event)
     ai_calls: int = 0
     sent: list[int] = field(default_factory=list)
 
@@ -90,10 +92,10 @@ class AgentContext:
         return self.task.goal_target
 
     def cancelled(self) -> bool:
-        return self.cancel_event.is_set()
+        return self.cancel_event.is_set() or self.thread_cancel.is_set()
 
     def check_cancelled(self) -> None:
-        if self.cancel_event.is_set():
+        if self.cancelled():
             raise TaskCancelled("cancelled at a safe point")
 
     def send(self, message: AnyMessage, *, to: str = "*", key: str = "") -> int:
@@ -144,7 +146,7 @@ class AgentRuntime:
         self.store = AgentStore(db, lease_s=lease_s)
         self.concurrency = max(1, concurrency)
         self.role_limits = {**DEFAULT_ROLE_LIMITS, **(role_limits or {})}
-        self.heartbeat_s = heartbeat_s or max(1.0, lease_s / 4)
+        self.heartbeat_s = heartbeat_s or min(30.0, max(1.0, lease_s / 4))
         self.retry_base_s = retry_base_s
         self.after, self.outcome = after, outcome
         self.owner = owner or f"{socket.gethostname()}:{os.getpid()}:{id(self) % 100_000}"
@@ -217,7 +219,8 @@ class AgentRuntime:
         try:
             output = await asyncio.wait_for(asyncio.shield(work), timeout=task.timeout_s)
         except TimeoutError:
-            ctx.cancel_event.set()  # thread work stops at its next safe point
+            ctx.cancel_event.set()  # thread work stops cleanly
+            ctx.thread_cancel.set()
             work.cancel()
             await asyncio.gather(work, return_exceptions=True)
             state = await asyncio.to_thread(
@@ -227,6 +230,7 @@ class AgentRuntime:
             self.stats["retried" if state == "ready" else "failed"] += 1
             self._audit("agent.task_timed_out", task, {"state": state})
         except (TaskCancelled, asyncio.CancelledError) as exc:
+            ctx.thread_cancel.set()
             if not ctx.cancelled() and isinstance(exc, asyncio.CancelledError):
                 work.cancel()
                 await asyncio.to_thread(self.store.mark_cancelled, task.id, self.owner,
@@ -272,6 +276,7 @@ class AgentRuntime:
                 continue
             if stop or not mine or self.settings.stop_file.exists():
                 ctx.cancel_event.set()
+                ctx.thread_cancel.set()
                 if stop or not mine:
                     work.cancel()
                 return

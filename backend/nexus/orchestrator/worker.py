@@ -8,18 +8,23 @@ requeued after a crash resumes safely.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import inspect
 import logging
 import os
+import threading
+import time
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import select
 
 from nexus import audit
 from nexus.config import Settings
-from nexus.core.policy import PolicyViolation, WritePolicy
+from nexus.core.policy import PolicyViolation, WritePolicy, is_scan_allowed
 from nexus.db.models import Approval, AuditLog, RepairJob, Repository
 from nexus.db.session import Database
 from nexus.execution.sandbox import SandboxUnavailable
@@ -95,18 +100,79 @@ async def h_discover(sv: Services, _job: ClaimedJob) -> dict[str, Any]:
     return result.to_dict()
 
 
-async def h_scan(sv: Services, job: ClaimedJob) -> dict[str, Any]:
-    from nexus.intelligence.scan_service import scan_repository
+async def _run_in_thread(
+    fn: Callable[..., Any],
+    cancel_event: threading.Event,
+    /,
+    *args: Any,
+    _shutdown_wait_s: float = 12.0,
+    **kwargs: Any,
+) -> Any:
+    """Run blocking work on a dedicated daemon thread so task cancellation sets `cancel_event`,
+    joins up to `_shutdown_wait_s` for subprocess/Docker cleanup, and never blocks `asyncio.run()`'s
+    default executor teardown indefinitely."""
+    loop = asyncio.get_running_loop()
+    done: asyncio.Future[Any] = loop.create_future()
+
+    def target() -> None:
+        try:
+            out = fn(*args, **kwargs)
+        except BaseException as exc:
+            if not done.done():
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(
+                        lambda e=exc: done.set_exception(e) if not done.done() else None)
+        else:
+            if not done.done():
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(
+                        lambda r=out: done.set_result(r) if not done.done() else None)
+
+    thread = threading.Thread(target=target, name="nexus-worker-blocking", daemon=True)
+    thread.start()
+    try:
+        return await done
+    except (asyncio.CancelledError, KeyboardInterrupt):
+        cancel_event.set()
+        thread.join(timeout=_shutdown_wait_s)
+        raise
+
+
+def _accepts_cancel_event(handler: Any) -> bool:
+    with contextlib.suppress(TypeError, ValueError):
+        sig = inspect.signature(handler)
+        return any(
+            p.kind == inspect.Parameter.VAR_KEYWORD or p.name == "cancel_event"
+            for p in sig.parameters.values()
+        )
+    return False
+
+
+async def h_scan(sv: Services, job: ClaimedJob, *,
+                 cancel_event: threading.Event | None = None) -> dict[str, Any]:
+    from nexus.intelligence.scan_service import DOCKER_DOWN, scan_repository
 
     if not job.target:
         raise ValueError("scan job needs a target")
-    from nexus.intelligence.scan_service import DOCKER_DOWN
-
+    if sv.settings.stop_file.exists():
+        raise JobCancelled({"status": "cancelled", "error": "emergency stop is active"})
+    one_time = bool(
+        job.checkpoint.get("one_time_scan_target")
+        and str(job.checkpoint.get("one_time_scan_target")).lower() == job.target.lower()
+    )
+    if not one_time:
+        WritePolicy(sv.settings, sv.db).check_scan_repo(job.target)
     if not sv.docker_ok():  # wait for the sandbox; do not record a scan that never ran
         raise SandboxUnavailable(DOCKER_DOWN)
-    queue = JobQueue(sv.db)
-    report = await asyncio.to_thread(scan_repository, sv.settings, sv.db, job.target,
-                                     should_cancel=lambda: queue.cancel_requested(job.id))
+    queue = JobQueue(sv.db, settings=sv.settings)
+    ev = cancel_event or threading.Event()
+    report = await _run_in_thread(
+        scan_repository, ev, sv.settings, sv.db, job.target,
+        cancel_event=ev,
+        should_cancel=lambda: ev.is_set() or sv.settings.stop_file.exists()
+        or queue.cancel_requested(job.id),
+        allow_one_time=one_time,
+    )
     if report.status == "cancelled":
         raise JobCancelled({"status": "cancelled", "scan_id": report.scan_id,
                             "error": report.error})
@@ -282,29 +348,42 @@ class JobCancelled(Exception):  # noqa: N818 - a control signal, not an error
 async def run_worker(settings: Settings, db: Database, *, max_jobs: int | None = None,
                      handlers: dict[str, Handler] | None = None,
                      services: Services | None = None) -> dict[str, int]:
-    queue = JobQueue(db)
+    from nexus.intelligence.scan_service import recover_interrupted_scans
+    from nexus.repair.service import recover_interrupted_repairs
+
+    queue = JobQueue(db, settings=settings)
+    using_default_handlers = handlers is None
     handlers = handlers or HANDLERS
     sv = services or Services(settings, db)
     stats = {"succeeded": 0, "failed": 0, "retried": 0, "stopped": 0}
     processed = 0
-    recovered = queue.recover_expired()
-    if recovered:
-        notify(db, settings, Event(
-            Category.WORKER_CRASH, Severity.WARNING, "Recovered work from a stopped worker",
-            f"{recovered} job(s) were still marked running after their lease expired, so a "
-            "previous worker crashed or was closed. They were re-queued.", source="worker",
-            dedupe_key="worker-recovered", dedupe_minutes=60))
-    from nexus.intelligence.scan_service import recover_interrupted_scans
-
-    interrupted = recover_interrupted_scans(db, queue.running_targets())
-    if interrupted:
-        log.warning("%s scan(s) were cut off by a stopped worker; marked failed", interrupted)
-    from nexus.repair.service import recover_interrupted_repairs
-
-    cut_off = recover_interrupted_repairs(db)
-    if cut_off:
-        log.warning("%s repair(s) were cut off by a stopped process; findings reopened", cut_off)
     try:
+        if settings.stop_file.exists():
+            stats["stopped"] = 1
+            log.warning("emergency stop present; worker exits before recovery or claiming jobs")
+            return stats
+        stalled = queue.reconcile_stalled_jobs()
+        recovered = len(stalled["requeued"])
+        if recovered:
+            notify(db, settings, Event(
+                Category.WORKER_CRASH, Severity.WARNING, "Recovered work from a stopped worker",
+                f"{recovered} job(s) were still marked running after their lease expired or worker "
+                "stopped, so a previous worker crashed or was closed. They were re-queued.",
+                source="worker", dedupe_key="worker-recovered", dedupe_minutes=60))
+        if (recovered or stalled["reconciled"]) and using_default_handlers \
+                and not queue.running_targets() and sv.docker_ok():
+            from nexus.execution.sandbox import DockerSandbox
+
+            cleaned = DockerSandbox().cleanup_orphans()
+            if cleaned["containers"] or cleaned["volumes"]:
+                log.warning("cleaned orphaned sandbox artifacts: %s", cleaned)
+        interrupted = recover_interrupted_scans(db, queue.running_targets())
+        if interrupted:
+            log.warning("%s scan(s) were cut off by a stopped worker; marked failed", interrupted)
+        cut_off = recover_interrupted_repairs(db)
+        if cut_off:
+            log.warning("%s repair(s) were cut off by a stopped process; findings reopened",
+                        cut_off)
         while max_jobs is None or processed < max_jobs:
             if settings.stop_file.exists():
                 stats["stopped"] = 1
@@ -315,10 +394,16 @@ async def run_worker(settings: Settings, db: Database, *, max_jobs: int | None =
                 break
             handler = handlers.get(job.kind)
             processed += 1
+            cancel_event = threading.Event()
             try:
                 if handler is None:
                     raise ValueError(f"unknown job kind {job.kind}")
-                result = await _with_heartbeat(queue, job.id, handler(sv, job))
+                coro = (handler(sv, job, cancel_event=cancel_event)  # type: ignore[call-arg]
+                        if _accepts_cancel_event(handler) else handler(sv, job))
+                result = await _with_heartbeat(
+                    queue, job.id, coro,
+                    cancel_event=cancel_event, stop_file=settings.stop_file,
+                )
                 queue.complete(job.id, result)
                 stats["succeeded"] += 1
                 if job.kind == "scan":  # a scan job can succeed with a failed scan inside
@@ -333,6 +418,25 @@ async def run_worker(settings: Settings, db: Database, *, max_jobs: int | None =
                 stats["cancelled"] = stats.get("cancelled", 0) + 1
                 with db.session() as s:
                     audit.append(s, ACTOR, "job.cancelled", job.target, {"job_id": job.id})
+            except (asyncio.CancelledError, KeyboardInterrupt) as exc:
+                cancel_event.set()
+                stats["interrupted"] = stats.get("interrupted", 0) + 1
+                if settings.stop_file.exists() or queue.cancel_requested(job.id):
+                    queue.mark_cancelled(
+                        job.id,
+                        {"status": "cancelled", "error": f"interrupted: {exc.__class__.__name__}"},
+                    )
+                    stats["cancelled"] = stats.get("cancelled", 0) + 1
+                    with db.session() as s:
+                        audit.append(s, ACTOR, "job.cancelled", job.target,
+                                     {"job_id": job.id, "reason": exc.__class__.__name__})
+                else:
+                    settled = queue.reconcile_stalled_jobs(
+                        job_ids=[job.id], force=True, requeue_incomplete=False)
+                    if job.id not in settled["reconciled"]:
+                        queue.release(job.id, reason=f"interrupted by {exc.__class__.__name__}")
+                recover_interrupted_scans(db, queue.running_targets())
+                raise
             except Exception as exc:  # noqa: BLE001 - every failure is recorded on the job
                 retry = not isinstance(exc, NON_RETRYABLE)
                 state = queue.fail(job.id, f"{exc.__class__.__name__}: {exc}", retryable=retry)
@@ -344,29 +448,55 @@ async def run_worker(settings: Settings, db: Database, *, max_jobs: int | None =
     finally:
         if services is None:
             await sv.aclose()
-    with db.session() as s:
-        audit.append(s, ACTOR, "worker.finished", None, dict(stats))
+        with db.session() as s:
+            audit.append(s, ACTOR, "worker.finished", None, dict(stats))
     return stats
 
 
 async def _with_heartbeat(queue: JobQueue, job_id: int,
-                          work: Awaitable[dict[str, Any]]) -> dict[str, Any]:
-    """Keep the job's lease alive while a long scan runs, so no second worker re-claims it."""
-    interval = max(5.0, queue.lease_s / 4)
+                          work: Awaitable[dict[str, Any]], *,
+                          cancel_event: threading.Event | None = None,
+                          stop_file: Path | None = None) -> dict[str, Any]:
+    """Keep the job's lease alive and signal cancellation promptly on STOP or job cancel."""
+    interval = min(60.0, max(5.0, queue.lease_s / 4))
+    watch_stop = cancel_event is not None or stop_file is not None
+    tick = min(interval, 1.0) if watch_stop else interval
 
     async def beat() -> None:
+        last_beat = time.monotonic()
+        last_cancel_poll = 0.0
         while True:
-            await asyncio.sleep(interval)
-            try:
-                await asyncio.to_thread(queue.heartbeat, job_id)
-            except Exception:  # noqa: BLE001 - a missed beat is retried next interval
-                log.debug("lease heartbeat failed", exc_info=True)
+            await asyncio.sleep(tick)
+            now = time.monotonic()
+            if watch_stop:
+                if stop_file is not None and stop_file.exists():
+                    if cancel_event is not None:
+                        cancel_event.set()
+                    continue
+                if now - last_cancel_poll >= min(interval, 2.0):
+                    last_cancel_poll = now
+                    try:
+                        if await asyncio.to_thread(queue.cancel_requested, job_id) \
+                                and cancel_event is not None:
+                            cancel_event.set()
+                    except Exception:  # noqa: BLE001
+                        log.debug("cancel check failed", exc_info=True)
+            if now - last_beat >= interval:
+                last_beat = now
+                try:
+                    alive = await asyncio.to_thread(queue.heartbeat, job_id)
+                    if not alive and cancel_event is not None:
+                        cancel_event.set()
+                except Exception:  # noqa: BLE001 - a missed beat is retried next interval
+                    log.debug("lease heartbeat failed", exc_info=True)
 
     pulse = asyncio.create_task(beat())
     try:
         return await work
     finally:
         pulse.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await pulse
 
 
 def _alert_failure(settings: Settings, db: Database, job: ClaimedJob, exc: Exception,
@@ -407,9 +537,12 @@ def _alert_failure(settings: Settings, db: Database, job: ClaimedJob, exc: Excep
 
 def plan_daily_cycle(settings: Settings, db: Database) -> list[int]:
     """Enqueue today's work. Idempotent: duplicates of active jobs are skipped."""
+    if settings.stop_file.exists():
+        log.warning("emergency stop active; daily cycle planner skips enqueueing")
+        return []
     from nexus.autonomy.approvals import expire_stale
 
-    queue = JobQueue(db)
+    queue = JobQueue(db, settings=settings)
     expired = expire_stale(db)
     ids: list[int | None] = [queue.enqueue("discover", priority=10)]
     policy = WritePolicy(settings, db)
@@ -419,8 +552,10 @@ def plan_daily_cycle(settings: Settings, db: Database) -> list[int]:
         repos = list(s.scalars(select(Repository).where(
             Repository.access_status == "accessible", Repository.is_archived.is_(False),
             Repository.default_branch.is_not(None))))
-    oldest = sorted(repos, key=lambda r: (r.full_name.lower() not in scope,
-                                          r.last_scanned_at or datetime.min.replace(tzinfo=UTC)))
+    allowed_repos = [r for r in repos if is_scan_allowed(settings, r.full_name)]
+    oldest = sorted(allowed_repos,
+                    key=lambda r: (r.full_name.lower() not in scope,
+                                   r.last_scanned_at or datetime.min.replace(tzinfo=UTC)))
     for repo in oldest[: settings.daily_scan_limit]:
         ids.append(queue.enqueue("scan", repo.full_name, priority=50))
     # Repairs are agent goals (manager → research → developer → tester → security →
@@ -428,7 +563,7 @@ def plan_daily_cycle(settings: Settings, db: Database) -> list[int]:
     from nexus.agents.workflows import active_goal_count, start_goal
 
     repairing, new_goals = [], 0
-    for repo in repos:
+    for repo in allowed_repos:
         pol = effective.get(repo.full_name.lower())
         if pol is not None and pol.permission("propose_patch") == "allow":
             repairing.append(repo.full_name)

@@ -58,6 +58,7 @@ class Settings:
     dep_cache_max_mb: int = 10240
     # --- autonomy policy ---
     write_allowlist: tuple[str, ...] = ()
+    scan_allowlist: tuple[str, ...] = ()
     fixture_repo: str = "nexus-sandbox-fixture"
     auto_merge: bool = True
     new_repo_visibility: str = "private"
@@ -163,6 +164,7 @@ class Settings:
             dep_cache=_bool(merged.get("NEXUS_DEP_CACHE"), True),
             dep_cache_max_mb=int(merged.get("NEXUS_DEP_CACHE_MAX_MB") or 10240),
             write_allowlist=_csv(merged.get("NEXUS_WRITE_ALLOWLIST")),
+            scan_allowlist=_csv(merged.get("NEXUS_SCAN_ALLOWLIST")),
             fixture_repo=merged.get("NEXUS_FIXTURE_REPO") or "nexus-sandbox-fixture",
             auto_merge=_bool(merged.get("NEXUS_AUTO_MERGE"), True),
             new_repo_visibility=_visibility(merged.get("NEXUS_NEW_REPO_VISIBILITY")),

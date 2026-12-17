@@ -196,9 +196,29 @@ def _fresh_copy(src: Path, dst: Path) -> None:
     shutil.copytree(src, dst, ignore=_COPY_IGNORE, symlinks=True)
 
 
+def _accepts_kw(fn: object, name: str) -> bool:
+    import contextlib
+    import inspect
+
+    with contextlib.suppress(TypeError, ValueError):
+        sig = inspect.signature(fn)  # type: ignore[arg-type]
+        return any(
+            p.kind == inspect.Parameter.VAR_KEYWORD or p.name == name
+            for p in sig.parameters.values()
+        )
+    return False
+
+
 def _verify(settings: Settings, ctx: _Context, root: Path,
-            sandbox: DockerSandbox | None) -> tuple[bool, dict[str, Any], str]:
-    analysis = analyze_tree(settings, root, deep=False, sandbox=sandbox)
+            sandbox: DockerSandbox | None, *,
+            cancel_event: Any = None,
+            should_cancel: Any = None) -> tuple[bool, dict[str, Any], str]:
+    kw: dict[str, Any] = {}
+    if cancel_event is not None and _accepts_kw(analyze_tree, "cancel_event"):
+        kw["cancel_event"] = cancel_event
+    if should_cancel is not None and _accepts_kw(analyze_tree, "should_cancel"):
+        kw["should_cancel"] = should_cancel
+    analysis = analyze_tree(settings, root, deep=False, sandbox=sandbox, **kw)
     after = {f.fingerprint for f in analysis.findings if f.confidence in FIXABLE}
     introduced = sorted(after - ctx.baseline)
     target_gone = ctx.fingerprint not in after
@@ -343,9 +363,12 @@ async def materialize(job_id: int, db: Database, clone_path: Path, job_dir: Path
 
 
 def verify_patch(settings: Settings, ctx: _Context, root: Path,
-                 sandbox: DockerSandbox | None) -> tuple[bool, dict[str, Any], str]:
+                 sandbox: DockerSandbox | None, *,
+                 cancel_event: Any = None,
+                 should_cancel: Any = None) -> tuple[bool, dict[str, Any], str]:
     """Tester step: rescan the patched tree in the sandbox (see `_verify`)."""
-    return _verify(settings, ctx, root, sandbox)
+    return _verify(settings, ctx, root, sandbox, cancel_event=cancel_event,
+                   should_cancel=should_cancel)
 
 
 def give_up(db: Database, job_id: int, finding_id: int, evidence: dict[str, Any],

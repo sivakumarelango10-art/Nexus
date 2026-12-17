@@ -540,8 +540,11 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
     def policy() -> dict[str, Any]:
         from nexus.core.policy import WritePolicy
 
+        wp = WritePolicy(settings, database)
+        s_scope = wp.scan_scope()
         return {
-            "write_scope": sorted(WritePolicy(settings, database).write_scope()),
+            "write_scope": sorted(wp.write_scope()),
+            "scan_scope": sorted(s_scope) if s_scope is not None else None,
             "auto_merge": settings.auto_merge, "max_prs_per_day": settings.max_prs_per_day,
             "max_new_repos_per_week": settings.max_new_repos_per_week,
             "new_repo_visibility": settings.new_repo_visibility,
@@ -650,6 +653,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
     def decide_approval(approval_id: int, body: DecisionIn,
                         x_nexus_token: str | None = Header(default=None)) -> dict[str, Any]:
         from nexus.autonomy.control import spawn_worker
+        from nexus.core.policy import PolicyViolation
         from nexus.orchestrator.queue import JobQueue
 
         require_token(x_nexus_token)
@@ -663,8 +667,12 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
             raise HTTPException(code, text) from None
         job_id = worker_pid = None
         if row["status"] == "approved":
-            job_id = JobQueue(database).enqueue("approval", f"approval#{approval_id}",
-                                                {"approval_id": approval_id}, priority=5)
+            try:
+                job_id = JobQueue(database, settings=settings).enqueue(
+                    "approval", f"approval#{approval_id}", {"approval_id": approval_id},
+                    priority=5)
+            except PolicyViolation as exc:
+                raise HTTPException(409, str(exc)) from None
             worker_pid = (worker_launcher or spawn_worker)(settings, database)
         return {"approval": row, "job_id": job_id, "worker_started": worker_pid is not None}
 
@@ -684,6 +692,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
                          x_nexus_token: str | None = Header(default=None)) -> dict[str, Any]:
         from nexus.agents.workflows import start_goal
         from nexus.autonomy.control import spawn_worker
+        from nexus.core.policy import PolicyViolation
         from nexus.orchestrator.queue import JobQueue
 
         require_token(x_nexus_token)
@@ -702,9 +711,13 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
             params["finding_id"] = body.finding_id
         if body.rescan:
             params["rescan"] = True
-        goal_id, created = start_goal(settings, database, body.kind, full,
-                                      requested_by="dashboard", params=params)
-        job_id = JobQueue(database).enqueue("agents", priority=40, max_attempts=2)
+        try:
+            goal_id, created = start_goal(settings, database, body.kind, full,
+                                          requested_by="dashboard", params=params)
+            job_id = JobQueue(database, settings=settings).enqueue(
+                "agents", priority=40, max_attempts=2)
+        except PolicyViolation as exc:
+            raise HTTPException(409, str(exc)) from None
         worker_pid = (worker_launcher or spawn_worker)(settings, database)
         return {"goal_id": goal_id, "created": created, "job_id": job_id,
                 "worker_started": worker_pid is not None}

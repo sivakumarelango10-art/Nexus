@@ -8,7 +8,13 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import func, select
 
 from nexus.config import Settings
-from nexus.core.policy.autonomy import AutonomyPolicy, OperationDecision, write_scope
+from nexus.core.policy.autonomy import (
+    AutonomyPolicy,
+    OperationDecision,
+    is_scan_allowed,
+    scan_scope,
+    write_scope,
+)
 from nexus.db.models import AuditLog
 from nexus.db.session import Database
 
@@ -28,6 +34,18 @@ class WritePolicy:
     # ------------------------------------------------------------------ scope
     def write_scope(self) -> frozenset[str]:
         return write_scope(self.settings)
+
+    def scan_scope(self) -> frozenset[str] | None:
+        return scan_scope(self.settings)
+
+    def is_scan_allowed(self, full_name: str) -> bool:
+        return is_scan_allowed(self.settings, full_name)
+
+    def check_scan_repo(self, full_name: str) -> None:
+        self.check_stop()
+        if not self.is_scan_allowed(full_name):
+            raise PolicyViolation(
+                f"{full_name} is not in the scan allowlist (NEXUS_SCAN_ALLOWLIST)")
 
     @property
     def autonomy(self) -> AutonomyPolicy:

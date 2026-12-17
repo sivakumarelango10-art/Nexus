@@ -123,7 +123,7 @@ def test_emergency_stop_denies_every_side_effect(tmp_path: Path, db: Database) -
     pol.settings.stop_file.write_text("stop", encoding="utf-8")
     eff = pol.effective(FIXTURE)
     assert {op: d.permission for op, d in eff.operations.items()} == {
-        "scan": "allow", "ai_analysis": "deny", "propose_patch": "deny", "open_pr": "deny",
+        "scan": "deny", "ai_analysis": "deny", "propose_patch": "deny", "open_pr": "deny",
         "merge": "deny"}
     assert pol.global_operation("create_repo").permission == "deny"
 
