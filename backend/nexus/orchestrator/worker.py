@@ -25,7 +25,7 @@ from sqlalchemy import select
 from nexus import audit
 from nexus.config import Settings
 from nexus.core.policy import PolicyViolation, WritePolicy, is_scan_allowed
-from nexus.db.models import Approval, AuditLog, RepairJob, Repository
+from nexus.db.models import Approval, AuditLog, OperationIntent, RepairJob, Repository
 from nexus.db.session import Database
 from nexus.execution.sandbox import SandboxUnavailable
 from nexus.github.auth import resolve_credential
@@ -281,7 +281,7 @@ async def h_approval(sv: Services, job: ClaimedJob) -> dict[str, Any]:
     """Carry out one action a person approved. Every policy is checked again now, and the
     GitHub writer checks the approval's claim & pin before sending anything."""
     from nexus.autonomy import approvals
-    from nexus.creator.service import create_project
+    from nexus.creator.service import CreatorError, create_approved_project
     from nexus.repair.service import (
         RepairError,
         merge_approved_pr,
@@ -317,17 +317,18 @@ async def h_approval(sv: Services, job: ClaimedJob) -> dict[str, Any]:
                     for r in out.reasons):
                 return {"status": "waiting", "reasons": out.reasons}  # retried next cycle
         elif row["kind"] == "create_repo":
-            claimed = approvals.claim_atomic(
-                sv.db, approval_id, kind="create_repo", repository=row["repository"],
-                pin=row["pin"], subject_id=row.get("subject_id"),
+            out_dict = await create_approved_project(
+                sv.settings,
+                sv.db,
+                int(row["subject_id"]),
+                approval_id=approval_id,
+                writer=await sv.writer(),
+                reader=await sv.reader(),
             )
-            if claimed is None:
-                return {"status": "skipped", "reason": "approval already claimed or expired"}
-            full = await create_project(sv.db, int(row["subject_id"]),
-                                        writer=await sv.writer(), reader=await sv.reader(),
-                                        claimed_approval_id=approval_id)
-            result, ok = {"repository": full}, True
-            approvals.mark_executed(sv.db, approval_id, result)
+            if out_dict.get("status") == "skipped":
+                return out_dict
+            result = out_dict
+            ok = out_dict.get("status") == "created"
         else:
             raise ValueError(f"unknown approval kind {row['kind']}")
         if result.get("status") == "rate_limited":
@@ -337,10 +338,11 @@ async def h_approval(sv: Services, job: ClaimedJob) -> dict[str, Any]:
     except RateLimitExhausted as exc:
         # transient: leave approval intact if not claimed yet, or require reconciliation
         return {"status": "waiting", "reasons": [f"GitHub rate limit: {exc}"]}
-    except (PolicyViolation, RepairError) as exc:
+    except (PolicyViolation, RepairError, CreatorError) as exc:
         latest = approvals.get(sv.db, approval_id)
-        if latest and latest["status"] in ("approved", "executing"):
-            approvals.mark_executed(sv.db, approval_id, error=f"refused by policy: {exc}")
+        if latest and latest["status"] == "approved":
+            with contextlib.suppress(approvals.ApprovalError):
+                approvals.mark_executed(sv.db, approval_id, error=f"refused by policy: {exc}")
         raise
     _ = push_feature_branch
     return {"approval_id": approval_id, "kind": row["kind"], "ok": ok, **result}
@@ -369,12 +371,27 @@ class JobCancelled(Exception):  # noqa: N818 - a control signal, not an error
         self.result = result
 
 
+def _has_executing_operations(db: Database) -> bool:
+    with db.session() as s:
+        has_intent = s.scalars(
+            select(OperationIntent.id).where(OperationIntent.status == "executing").limit(1)
+        ).first() is not None
+        if has_intent:
+            return True
+        return s.scalars(
+            select(Approval.id).where(Approval.status == "executing").limit(1)
+        ).first() is not None
+
+
 async def run_worker(settings: Settings, db: Database, *, max_jobs: int | None = None,
                      handlers: dict[str, Handler] | None = None,
                      services: Services | None = None) -> dict[str, int]:
     from nexus.autonomy.control import acquire_worker_lock, release_worker_lock
     from nexus.intelligence.scan_service import recover_interrupted_scans
-    from nexus.repair.service import recover_interrupted_repairs
+    from nexus.repair.service import (
+        recover_interrupted_repairs,
+        recover_stale_executing_operations,
+    )
 
     queue = JobQueue(db, settings=settings)
     using_default_handlers = handlers is None
@@ -413,6 +430,22 @@ async def run_worker(settings: Settings, db: Database, *, max_jobs: int | None =
         if cut_off:
             log.warning("%s repair(s) were cut off by a stopped process; findings reopened",
                         cut_off)
+        if _has_executing_operations(db):
+            recovery_reader: GitHubClient | None = sv._reader
+            if recovery_reader is None:
+                with contextlib.suppress(Exception):
+                    recovery_reader = await sv.reader()
+            stale_ops = await recover_stale_executing_operations(
+                db,
+                recovery_reader,
+                skip_repositories=queue.running_targets(),
+            )
+            if stale_ops["reconciled"] or stale_ops["frozen"]:
+                log.warning(
+                    "recovered stale executing operations: %s reconciled, %s frozen",
+                    len(stale_ops["reconciled"]),
+                    stale_ops["frozen"],
+                )
         while max_jobs is None or processed < max_jobs:
             if settings.stop_file.exists():
                 stats["stopped"] = 1

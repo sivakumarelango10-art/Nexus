@@ -558,6 +558,9 @@ class AutonomyPolicy:
                     Approval.repository == full_name.lower(),
                     Approval.pin == pin,
                     Approval.status == "executing",
+                    Approval.decided_by.is_not(None),
+                    func.length(func.trim(Approval.decided_by)) > 0,
+                    Approval.decided_at.is_not(None),
                 )).first()
                 if row is None or row.claimed_at is None:
                     return None
@@ -567,11 +570,18 @@ class AutonomyPolicy:
                 ).order_by(OperationIntent.id.desc())).first()
                 if intent is not None and intent.status != "executing":
                     return None
+                if kind == "create_repo" and intent is None:
+                    return None
             else:
                 row = s.scalars(select(Approval).where(
-                    Approval.kind == kind, Approval.repository == full_name.lower(),
-                    Approval.pin == pin, Approval.status == "approved").order_by(
-                    Approval.id.desc())).first()
+                    Approval.kind == kind,
+                    Approval.repository == full_name.lower(),
+                    Approval.pin == pin,
+                    Approval.status == "approved",
+                    Approval.decided_by.is_not(None),
+                    func.length(func.trim(Approval.decided_by)) > 0,
+                    Approval.decided_at.is_not(None),
+                ).order_by(Approval.id.desc())).first()
             if row is None or row.expires_at < now:
                 return None
             checks = (

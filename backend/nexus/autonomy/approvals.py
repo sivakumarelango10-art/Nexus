@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
@@ -150,6 +150,9 @@ def decide(db: Database, approval_id: int, decision: str, actor: str,
     """Approve or reject a pending approval. A reason is required either way."""
     if decision not in DECISIONS:
         raise ApprovalError("decision must be approve or reject")
+    actor_clean = (actor or "").strip()
+    if not actor_clean:
+        raise ApprovalError("a deciding actor is required")
     why = (reason or "").strip()
     if len(why) < MIN_REASON:
         raise ApprovalError(f"a reason of at least {MIN_REASON} characters is required")
@@ -164,10 +167,10 @@ def decide(db: Database, approval_id: int, decision: str, actor: str,
         if row.status != "pending":
             raise ApprovalError(f"approval {approval_id} is already {row.status}")
         row.status = "approved" if decision == "approve" else "rejected"
-        row.decided_by, row.decided_at, row.reason = actor[:32], now, why[:500]
+        row.decided_by, row.decided_at, row.reason = actor_clean[:32], now, why[:500]
         if row.status == "rejected":
             _release_subject(s, row)
-        audit.append(s, actor, f"approval.{row.status}", row.repository,
+        audit.append(s, actor_clean, f"approval.{row.status}", row.repository,
                      {"approval_id": row.id, "kind": row.kind, "pin": row.pin[:16],
                       "reason": why[:300]})
         return to_dict(row)
@@ -242,6 +245,9 @@ def claim_atomic(
         Approval.repository == repo,
         Approval.pin == pin,
         Approval.status == "approved",
+        Approval.decided_by.is_not(None),
+        func.length(func.trim(Approval.decided_by)) > 0,
+        Approval.decided_at.is_not(None),
         Approval.expires_at >= ts,
     ]
     if approval_id is not None:
@@ -350,6 +356,10 @@ def mark_executed_in_session(
         raise ApprovalError(
             f"approval {approval_id} is terminal ({row.status}) and cannot be overwritten"
         )
+    if row.status == "pending":
+        raise ApprovalError(
+            f"approval {approval_id} is pending and has not been decided/claimed"
+        )
     if row.status == "uncertain" and not allow_uncertain:
         raise ApprovalError(
             f"approval {approval_id} is uncertain and requires reconciliation"
@@ -387,6 +397,10 @@ def mark_uncertain_in_session(
         return
     if row.status in ("executed", "rejected", "expired", "failed"):
         return
+    if row.status not in ("executing", "uncertain"):
+        raise ApprovalError(
+            f"approval {approval_id} cannot become uncertain from status {row.status!r}"
+        )
     row.status = "uncertain"
     row.executed_at = datetime.now(UTC)
     row.result, row.error = result or {}, error[:2000]

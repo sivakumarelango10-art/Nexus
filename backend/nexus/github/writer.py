@@ -31,7 +31,12 @@ from nexus import __version__, audit
 from nexus.core.policy import PolicyViolation, WritePolicy
 from nexus.db.session import Database
 from nexus.github.auth import GitHubCredential
-from nexus.github.client import API_VERSION, GitHubError, RateLimitExhausted
+from nexus.github.client import (
+    API_VERSION,
+    RATE_LIMIT_BODY_TOKENS,
+    GitHubError,
+    RateLimitExhausted,
+)
 
 log = logging.getLogger(__name__)
 ACTOR = "github-writer"
@@ -40,11 +45,15 @@ DAILY_LOG_PATH = re.compile(r"^logs/\d{4}-\d{2}-\d{2}\.md$")
 
 
 def _rate_limited(resp: httpx.Response, message: str) -> bool:
-    """GitHub's primary (remaining 0) and secondary (retry-after / "rate limit") limits."""
+    """GitHub's primary (remaining 0), HTTP 429, and secondary/abuse limits."""
     if resp.status_code not in (403, 429):
         return False
-    return (resp.headers.get("x-ratelimit-remaining") == "0" or "retry-after" in resp.headers
-            or "rate limit" in message.lower())
+    if resp.status_code == 429:
+        return True
+    if resp.headers.get("x-ratelimit-remaining") == "0" or "retry-after" in resp.headers:
+        return True
+    body = f"{message}\n{resp.text[:1000]}".lower()
+    return any(tok in body for tok in RATE_LIMIT_BODY_TOKENS)
 
 
 @dataclass(frozen=True)
@@ -141,7 +150,11 @@ class GitHubWriter:
         fixture_active = (self.policy.settings.fixture_mode_enabled
                           and name.lower() == self.policy.settings.fixture_repo.lower())
         if not fixture_active and not daily_log:
-            # a new repository always needs a person's approval pinned to this exact name
+            # a new repository always needs a claimed approval pinned to this exact name
+            if claimed_approval_id is None:
+                raise PolicyViolation(
+                    "creating a repository requires an atomically claimed approval"
+                )
             self.policy.check_operation(
                 "create_repo", full_name, name, claimed_approval_id=claimed_approval_id
             )
@@ -154,7 +167,7 @@ class GitHubWriter:
         self._created.add(full_name.lower())
         action = "github.fixture_created" if fixture_active \
             else "github.daily_log_created" if daily_log else "github.repo_created"
-        self._audit(action, full_name, {"private": True})
+        self._audit(action, full_name, {"private": True, "approval_id": claimed_approval_id})
         return data
 
     # ------------------------------------------------------------------ branches & commits

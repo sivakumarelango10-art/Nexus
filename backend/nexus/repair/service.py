@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import logging
 import re
 import shutil
@@ -33,6 +34,7 @@ from nexus.core.policy.write_policy import BRANCH_NAMESPACES
 from nexus.db.models import (
     Approval,
     OperationIntent,
+    ProjectIdea,
     RepairJob,
     Repository,
     RepositoryScan,
@@ -1125,6 +1127,9 @@ async def reconcile_operation_intent(
     if snapshot["kind"] == "open_pr":
         return await _reconcile_open_pr(db, reader, snapshot, owner, name, now)
 
+    if snapshot["kind"] == "create_repo":
+        return await _reconcile_create_repo(db, reader, snapshot, owner, name, now)
+
     # merge reconciliation
     job_id = snapshot["job_id"]
     pr_number = None
@@ -1200,12 +1205,13 @@ async def reconcile_operation_intent(
 def _repair_finalized_intent_mismatch(
     db: Database, snapshot: dict[str, Any], now: datetime
 ) -> dict[str, Any]:
-    """Repair a finalized intent if its Approval or RepairJob stayed unfinished."""
+    """Repair a finalized intent if its Approval, RepairJob, or ProjectIdea stayed unfinished."""
     operation_id = str(snapshot["operation_id"])
     full = str(snapshot["repository"])
     kind = str(snapshot["kind"])
     st_val = str(snapshot["status"])
     res_data = dict(snapshot.get("result") or {})
+    payload = dict(snapshot.get("payload") or {})
     with db.session() as s:
         ap = (
             s.get(Approval, int(snapshot["approval_id"]))
@@ -1213,8 +1219,19 @@ def _repair_finalized_intent_mismatch(
             else None
         )
         jr = s.get(RepairJob, int(snapshot["job_id"])) if snapshot["job_id"] is not None else None
+        idea_id: int | None = (
+            int(payload["idea_id"])
+            if kind == "create_repo" and payload.get("idea_id") is not None
+            else int(ap.subject_id)
+            if kind == "create_repo" and ap is not None and ap.subject_id is not None
+            else None
+        )
+        idea = s.get(ProjectIdea, idea_id) if idea_id is not None else None
         needs_ap = ap is not None and ap.status in ("executing", "uncertain")
         needs_jr = False
+        needs_idea = kind == "create_repo" and st_val == "succeeded" and (
+            idea is not None and idea.status != "created"
+        )
         if jr is not None:
             if st_val == "succeeded":
                 if kind == "open_pr" and res_data.get("merged"):
@@ -1227,10 +1244,22 @@ def _repair_finalized_intent_mismatch(
                     needs_jr = jr.status not in ("branch_pushed", "pr_opened", "merged")
             elif st_val == "failed" and jr.status == "uncertain":
                 needs_jr = True
-        if not needs_ap and not needs_jr:
+        if not needs_ap and not needs_jr and not needs_idea:
             return {"operation_id": operation_id, "status": st_val, "changed": False}
 
         if st_val == "succeeded":
+            if kind == "create_repo" and idea is not None and idea.status != "created":
+                idea.status = "created"
+                idea.repo_full_name = full
+                idea.error = None
+                audit.append(s, "creator", "project.created", full, {
+                    "idea_id": idea_id,
+                    "template": payload.get("template"),
+                    "manifest_sha256": payload.get("manifest_sha256"),
+                    "commit_sha": snapshot.get("commit_sha") or res_data.get("commit_sha"),
+                    "operation_id": operation_id,
+                    "reconciled": True,
+                })
             if jr is not None:
                 if kind == "open_pr" and res_data.get("merged"):
                     jr.status = "merged"
@@ -1288,6 +1317,230 @@ def _repair_finalized_intent_mismatch(
         "status": st_val,
         "changed": True,
         "outcome": "finalized_unfinished_approval",
+    }
+
+
+async def _reconcile_create_repo(
+    db: Database,
+    reader: GitHubClient,
+    snapshot: dict[str, Any],
+    owner: str,
+    name: str,
+    now: datetime,
+) -> dict[str, Any]:
+    """Read-only reconciliation for interrupted/uncertain `create_repo` operations."""
+    operation_id = str(snapshot["operation_id"])
+    full = str(snapshot["repository"])
+    payload = dict(snapshot.get("payload") or {})
+    result_prev = dict(snapshot.get("result") or {})
+
+    idea_id: int | None = (
+        int(payload["idea_id"]) if payload.get("idea_id") is not None else None
+    )
+    if idea_id is None and snapshot["approval_id"] is not None:
+        with db.session() as s:
+            ap_row = s.get(Approval, int(snapshot["approval_id"]))
+            if ap_row is not None and ap_row.subject_id is not None:
+                idea_id = int(ap_row.subject_id)
+
+    def _finish_failed(
+        outcome_label: str, error_msg: str, details: dict[str, Any]
+    ) -> dict[str, Any]:
+        with db.session() as s:
+            row = s.get(OperationIntent, snapshot["id"])
+            if row is not None:
+                row.status = "failed"
+                row.reconciled_at = now
+                row.error = error_msg[:2000]
+                row.result = {"reconciled": outcome_label, **details}
+            if snapshot["approval_id"] is not None:
+                approvals.mark_executed_in_session(
+                    s, int(snapshot["approval_id"]),
+                    {"reconciled": outcome_label, **details},
+                    error=error_msg,
+                    allow_uncertain=True,
+                )
+            audit.append(s, ACTOR, "contribution.reconciled", full, {
+                "operation_id": operation_id, "kind": "create_repo",
+                "outcome": outcome_label, **details,
+            })
+        return {
+            "operation_id": operation_id,
+            "status": "failed",
+            "outcome": outcome_label,
+            **details,
+        }
+
+    def _record_manual(outcome_label: str, details: dict[str, Any]) -> dict[str, Any]:
+        with db.session() as s:
+            row = s.get(OperationIntent, snapshot["id"])
+            if row is not None:
+                row.status = "reconciliation_required"
+                row.reconciled_at = now
+                row.result = {**result_prev, "reconciled": outcome_label, **details}
+            if snapshot["approval_id"] is not None:
+                approvals.mark_uncertain_in_session(
+                    s, int(snapshot["approval_id"]),
+                    {"reconciled": outcome_label, **details},
+                    error=f"reconciliation_required: {outcome_label}",
+                )
+            audit.append(s, ACTOR, "contribution.reconciled", full, {
+                "operation_id": operation_id, "kind": "create_repo",
+                "outcome": outcome_label, **details,
+            })
+        return {
+            "operation_id": operation_id,
+            "status": "reconciliation_required",
+            "outcome": outcome_label,
+            **details,
+        }
+
+    repo_data = await reader.get_json(f"/repos/{quote(owner)}/{quote(name)}", allow=(404,))
+    if repo_data is None:
+        return _finish_failed(
+            "repo_absent",
+            "reconciled: remote repository absent",
+            {"repository": full},
+        )
+    if not isinstance(repo_data, dict):
+        return _record_manual("repo_state_mismatch", {"reason": "unexpected repo payload"})
+
+    actual_full = str(repo_data.get("full_name") or "").lower()
+    raw_owner = repo_data.get("owner")
+    actual_owner = str(raw_owner.get("login") or "").lower() if isinstance(raw_owner, dict) else ""
+    if (
+        actual_full != full.lower()
+        or (actual_owner and actual_owner != owner.lower())
+        or repo_data.get("private") is not True
+        or repo_data.get("fork") is True
+        or repo_data.get("archived") is True
+    ):
+        return _record_manual("repo_state_mismatch", {
+            "actual_full_name": repo_data.get("full_name"),
+            "actual_owner": actual_owner or None,
+            "private": repo_data.get("private"),
+            "fork": repo_data.get("fork"),
+            "archived": repo_data.get("archived"),
+        })
+
+    live_default = str(
+        repo_data.get("default_branch") or result_prev.get("default_branch") or "main"
+    )
+    if snapshot["branch"] and live_default != snapshot["branch"]:
+        return _record_manual("default_branch_mismatch", {
+            "expected_branch": snapshot["branch"], "actual_branch": live_default,
+        })
+
+    live_sha = await _safe_ref_sha(reader, full, live_default)
+    if live_sha is None:
+        return _record_manual("repo_created_no_default_branch", {"default_branch": live_default})
+
+    commit_data = await reader.get_json(
+        f"/repos/{quote(owner)}/{quote(name)}/git/commits/{quote(live_sha)}", allow=(404,)
+    )
+    file_hashes = payload.get("file_hashes")
+    if not isinstance(file_hashes, dict) or not file_hashes:
+        return _record_manual("missing_expected_manifest", {"live_sha": live_sha})
+
+    mismatches: list[str] = []
+    missing_files: list[str] = []
+    for rel_path, expected_sha256 in sorted(file_hashes.items()):
+        file_resp = await reader.get_json(
+            f"/repos/{quote(owner)}/{quote(name)}/contents/{quote(str(rel_path))}",
+            params={"ref": live_sha},
+            allow=(404,),
+        )
+        if file_resp is None:
+            missing_files.append(str(rel_path))
+            continue
+        if not isinstance(file_resp, dict) or file_resp.get("encoding") != "base64":
+            mismatches.append(str(rel_path))
+            continue
+        actual_sha256 = hashlib.sha256(
+            base64.b64decode(str(file_resp.get("content", "")))
+        ).hexdigest()
+        if actual_sha256 != str(expected_sha256):
+            mismatches.append(str(rel_path))
+
+    commit_msg = str((commit_data or {}).get("message") or "")
+    if missing_files or mismatches:
+        only_auto_init_readme = set(mismatches) <= {"README.md"} and len(missing_files) >= max(
+            1, len(file_hashes) - 1
+        )
+        outcome = (
+            "repo_created_scaffold_incomplete"
+            if only_auto_init_readme
+            else "repo_state_mismatch"
+        )
+        return _record_manual(outcome, {
+            "live_sha": live_sha,
+            "missing_files": missing_files[:10],
+            "mismatched_files": mismatches[:10],
+        })
+
+    if "starter project scaffolded by NEXUS AI" not in commit_msg and not (
+        snapshot["commit_sha"] and live_sha == snapshot["commit_sha"]
+    ):
+        return _record_manual("foreign_commit_on_repo", {
+            "live_sha": live_sha, "message": commit_msg[:200],
+        })
+
+    with db.session() as s:
+        if idea_id is not None:
+            idea = s.get(ProjectIdea, idea_id)
+            if idea is not None:
+                idea.status = "created"
+                idea.repo_full_name = full
+                idea.error = None
+        audit_ev = audit.append(s, "creator", "project.created", full, {
+            "idea_id": idea_id,
+            "template": payload.get("template"),
+            "manifest_sha256": payload.get("manifest_sha256"),
+            "files": len(file_hashes),
+            "commit_sha": live_sha,
+            "operation_id": operation_id,
+            "reconciled": True,
+        })
+        row = s.get(OperationIntent, snapshot["id"])
+        if row is not None:
+            row.status = "succeeded"
+            row.branch = live_default
+            row.commit_sha = live_sha
+            row.reconciled_at = now
+            row.audit_event_id = audit_ev.id
+            row.error = None
+            row.result = {
+                "repository": full,
+                "branch": live_default,
+                "commit_sha": live_sha,
+                "manifest_sha256": payload.get("manifest_sha256"),
+                "repo_created": True,
+                "scaffolded": True,
+                "reconciled": "matched_scaffold",
+            }
+        if snapshot["approval_id"] is not None:
+            approvals.mark_executed_in_session(
+                s,
+                int(snapshot["approval_id"]),
+                {
+                    "repository": full,
+                    "branch": live_default,
+                    "commit_sha": live_sha,
+                    "operation_id": operation_id,
+                    "reconciled": True,
+                },
+                allow_uncertain=True,
+            )
+        audit.append(s, ACTOR, "contribution.reconciled", full, {
+            "operation_id": operation_id, "kind": "create_repo",
+            "outcome": "matched_scaffold", "commit_sha": live_sha,
+        })
+    return {
+        "operation_id": operation_id,
+        "status": "succeeded",
+        "outcome": "matched_scaffold",
+        "repository": full,
+        "commit_sha": live_sha,
     }
 
 
@@ -1438,12 +1691,13 @@ async def _reconcile_open_pr(
         is_merged = bool(matched.get("merged_at"))
     elif p_state == "open":
         is_merged = False
-    elif p_state == "closed":
+    if (p_state == "closed" and is_merged is None) or (is_merged and not merge_sha):
         detail = await reader.get_json(
             f"/repos/{quote(owner)}/{quote(name)}/pulls/{pr_num}", allow=(404,)
         )
         if isinstance(detail, dict):
-            is_merged = bool(detail.get("merged") or detail.get("merged_at"))
+            if is_merged is None:
+                is_merged = bool(detail.get("merged") or detail.get("merged_at"))
             merge_sha = str(detail.get("merge_commit_sha") or merge_sha)
 
     if not p_base or p_base != expected_base:
@@ -1809,6 +2063,123 @@ def recover_interrupted_repairs(db: Database, *, older_than: timedelta = timedel
                          {"job_id": job.id, "was": "generating/verifying"})
             fixed += 1
     return fixed
+
+
+async def recover_stale_executing_operations(
+    db: Database,
+    reader: GitHubClient | None = None,
+    *,
+    skip_repositories: set[str] | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Reconcile or freeze stale `executing` OperationIntents and Approvals safely on restart."""
+    skip = {r.strip().lower() for r in (skip_repositories or set()) if r}
+    cur_now = now or datetime.now(UTC)
+    reconciled: list[dict[str, Any]] = []
+    frozen = 0
+
+    with db.session() as s:
+        executing_ops = [
+            (it.operation_id, it.repository)
+            for it in s.scalars(
+                select(OperationIntent).where(OperationIntent.status == "executing")
+                .order_by(OperationIntent.id)
+            )
+        ]
+
+    for op_id, repo_name in executing_ops:
+        if repo_name.lower() in skip:
+            continue
+        if reader is not None:
+            try:
+                res = await reconcile_operation_intent(db, reader, op_id)
+                reconciled.append(res)
+                continue
+            except Exception as exc:  # noqa: BLE001 - freeze fail-closed when remote check fails
+                err_msg = f"stale executing operation reconciliation deferred ({exc})"
+        else:
+            err_msg = "interrupted while executing; reconciliation required"
+
+        with db.session() as s:
+            ir = s.scalars(
+                select(OperationIntent).where(OperationIntent.operation_id == op_id)
+            ).first()
+            if ir is not None and ir.status == "executing":
+                ir.status = "uncertain"
+                ir.error = err_msg[:2000]
+                if ir.job_id is not None:
+                    jr = s.get(RepairJob, ir.job_id)
+                    if jr is not None:
+                        jr.status = "uncertain"
+                        jr.error = err_msg[:2000]
+                if ir.approval_id is not None:
+                    approvals.mark_uncertain_in_session(s, ir.approval_id, error=err_msg)
+                audit.append(s, ACTOR, "contribution.uncertain", ir.repository, {
+                    "operation_id": op_id, "approval_id": ir.approval_id,
+                    "error": err_msg[:300],
+                })
+                frozen += 1
+
+    with db.session() as s:
+        stale_approvals = list(s.scalars(
+            select(Approval).where(Approval.status == "executing").order_by(Approval.id)
+        ))
+        stale_info = [
+            (ap.id, ap.repository, ap.kind)
+            for ap in stale_approvals
+            if ap.repository.lower() not in skip
+        ]
+
+    for ap_id, repo_name, _kind in stale_info:
+        with db.session() as s:
+            latest = s.scalars(
+                select(OperationIntent)
+                .where(OperationIntent.approval_id == ap_id)
+                .order_by(OperationIntent.id.desc())
+            ).first()
+            latest_op_id = latest.operation_id if latest is not None else None
+            latest_status = latest.status if latest is not None else None
+        if latest_op_id is not None and latest_status in ("succeeded", "failed"):
+            with db.session() as s:
+                row = s.scalars(
+                    select(OperationIntent).where(OperationIntent.operation_id == latest_op_id)
+                ).first()
+                if row is None:
+                    continue
+                snap = {
+                    "id": row.id,
+                    "operation_id": row.operation_id,
+                    "kind": row.kind,
+                    "status": row.status,
+                    "repository": row.repository,
+                    "job_id": row.job_id,
+                    "approval_id": row.approval_id,
+                    "branch": row.branch,
+                    "base_sha": row.base_sha,
+                    "parent_sha": row.parent_sha,
+                    "commit_sha": row.commit_sha,
+                    "diff_hash": row.diff_hash,
+                    "payload": dict(row.payload or {}),
+                    "result": dict(row.result or {}),
+                    "error": row.error,
+                }
+            res = _repair_finalized_intent_mismatch(db, snap, cur_now)
+            reconciled.append(res)
+            continue
+
+        with db.session() as s:
+            ap = s.get(Approval, ap_id)
+            if ap is not None and ap.status == "executing":
+                approvals.mark_uncertain_in_session(
+                    s, ap_id, error="stale executing approval frozen for reconciliation"
+                )
+                audit.append(s, ACTOR, "contribution.uncertain", repo_name, {
+                    "approval_id": ap_id,
+                    "error": "stale executing approval without finalized intent",
+                })
+                frozen += 1
+
+    return {"reconciled": reconciled, "frozen": frozen}
 
 
 def _diff_files(diff: str) -> dict[str, tuple[int, int]]:

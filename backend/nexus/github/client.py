@@ -23,6 +23,7 @@ log = logging.getLogger(__name__)
 API_VERSION = "2022-11-28"
 READ_METHODS = frozenset({"GET", "HEAD"})
 MAX_PAGES = 50
+RATE_LIMIT_BODY_TOKENS = ("rate limit", "abuse detection", "too many requests")
 
 
 class ReadOnlyViolation(RuntimeError):
@@ -115,10 +116,7 @@ class GitHubClient:
                 msg = _message(response)
                 msg_lower = msg.lower()
                 retry_after = response.headers.get("retry-after")
-                is_rate_msg = any(
-                    tok in msg_lower
-                    for tok in ("rate limit", "abuse detection", "too many requests")
-                )
+                is_rate_msg = any(tok in msg_lower for tok in RATE_LIMIT_BODY_TOKENS)
                 if self.rate.remaining == 0:
                     raise RateLimitExhausted(response.status_code, "primary rate limit hit", path)
                 if retry_after is not None:

@@ -13,6 +13,7 @@ from nexus.core.policy import PolicyViolation
 from nexus.creator.service import (
     CreatorError,
     best_idea,
+    create_approved_project,
     create_project,
     generate_ideas,
     request_creation,
@@ -77,23 +78,33 @@ async def test_generate_and_create_private_project(tmp_path: Path, db: Database)
     remote = FakeRemote()
     settings = settings_for(tmp_path)
     async with writer_for(remote, settings, db) as w, reader_for(remote) as r:
-        # a new repository is never created without a person's approval
+        # a new repository is never created without a person's atomically claimed approval
         with pytest.raises(PolicyViolation, match="approval"):
             await create_project(db, best, writer=w, reader=r)
         assert remote.writes() == []
         approval_id = request_creation(db, settings, best)
         assert request_creation(db, settings, best) == approval_id  # no duplicate requests
         approvals.decide(db, approval_id, "approve", "test", "looks useful")
-        full = await create_project(db, best, writer=w, reader=r)
+        # direct call without claim_atomic / claimed_approval_id is still refused
+        with pytest.raises(PolicyViolation, match="approval"):
+            await create_project(db, best, writer=w, reader=r)
+        assert remote.writes() == []
+        out = await create_approved_project(settings, db, best, approval_id=approval_id,
+                                            writer=w, reader=r)
+        assert out["status"] == "created"
+        full = str(out["repository"])
         assert full == f"{OWNER}/habit-forge"
         files = remote.files_at(full, "main")
         assert "habit_forge/__main__.py" in files and "ROADMAP.md" in files
         body = next(b for m, p, b in remote.requests if p == "/user/repos")
         assert body["private"] is True
         # weekly cap: a second project in the same week is refused before any request
+        second_aid = request_creation(db, settings, ids[1])
+        approvals.decide(db, second_aid, "approve", "test", "try second repo")
         before = len(remote.requests)
         with pytest.raises(PolicyViolation, match="weekly"):
-            await create_project(db, ids[1], writer=w, reader=r)
+            await create_approved_project(settings, db, ids[1], approval_id=second_aid,
+                                          writer=w, reader=r)
         assert len(remote.requests) == before
     with db.session() as s:
         row = s.get(ProjectIdea, best)
@@ -105,9 +116,13 @@ async def test_existing_name_is_rejected(tmp_path: Path, db: Database) -> None:
     [idea_id] = await generate_ideas(router, db)  # type: ignore[arg-type]
     remote = FakeRemote()
     remote.add_repo(f"{OWNER}/habit-forge", {"a": "b"})
-    async with writer_for(remote, settings_for(tmp_path), db) as w, reader_for(remote) as r:
+    settings = settings_for(tmp_path)
+    approval_id = request_creation(db, settings, idea_id)
+    approvals.decide(db, approval_id, "approve", "test", "check name availability")
+    async with writer_for(remote, settings, db) as w, reader_for(remote) as r:
         with pytest.raises(CreatorError, match="already exists"):
-            await create_project(db, idea_id, writer=w, reader=r)
+            await create_approved_project(settings, db, idea_id, approval_id=approval_id,
+                                          writer=w, reader=r)
     assert remote.writes() == []
 
 
@@ -134,15 +149,22 @@ async def test_approval_pins_the_starter_files_and_changed_content_is_refused(
     remote = FakeRemote()
     async with writer_for(remote, settings, db) as w, reader_for(remote) as r:
         with pytest.raises(PolicyViolation, match="changed after approval"):
-            await create_project(db, idea_id, writer=w, reader=r)
+            await create_approved_project(settings, db, idea_id, approval_id=approval_id,
+                                          writer=w, reader=r)
         assert remote.writes() == []
         assert not any(p == "/user/repos" for _m, p, _b in remote.requests)
     with db.session() as s:
         idea = s.get(ProjectIdea, idea_id)
         assert idea is not None and idea.status == "proposed"  # not rejected; re-approvable
 
-    # unchanged content is created, and the audit records the published hash
+    # restored content still needs a fresh approval (stale mismatched approval was failed),
+    # then succeeds and records the published hash
     monkeypatch.setattr(service, "render", real_render)
+    approval_id_2 = request_creation(db, settings, idea_id)
+    assert approval_id_2 != approval_id
+    approvals.decide(db, approval_id_2, "approve", "test", "re-approved restored files")
     async with writer_for(remote, settings, db) as w, reader_for(remote) as r:
-        full = await create_project(db, idea_id, writer=w, reader=r)
+        out = await create_approved_project(settings, db, idea_id, approval_id=approval_id_2,
+                                            writer=w, reader=r)
+        full = str(out["repository"])
     assert sorted(remote.files_at(full, "main")) == sorted(files)

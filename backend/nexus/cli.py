@@ -479,7 +479,7 @@ def _notify_setup(settings: Settings, db: Database) -> int:
 
 
 async def _creator(settings: Settings, db: Database, args: argparse.Namespace) -> int:
-    from nexus.creator.service import best_idea, create_project, generate_ideas
+    from nexus.creator.service import best_idea, generate_ideas
     from nexus.db.models import ProjectIdea
 
     if args.command == "ideas" and args.action == "generate":
@@ -502,16 +502,53 @@ async def _creator(settings: Settings, db: Database, args: argparse.Namespace) -
             print("no proposed idea above the score threshold", file=sys.stderr)
             return 1
         from nexus.autonomy import approvals
-        from nexus.creator.service import request_creation
+        from nexus.core.policy import PolicyViolation
+        from nexus.creator.service import (
+            CreatorError,
+            create_approved_project,
+            request_creation,
+        )
+        from nexus.github.client import GitHubError, RateLimitExhausted
 
-        approval_id = request_creation(db, settings, idea)
+        try:
+            approval_id = request_creation(db, settings, idea)
+        except (approvals.ApprovalError, CreatorError) as exc:
+            print(f"creator approval blocked: {exc}", file=sys.stderr)
+            return 2
         row = approvals.get(db, approval_id) or {}
         if row.get("status") != "approved":
             print(f"approval #{approval_id} is {row.get('status')}: a new repository needs your "
                   f"approval first (`nexus approvals approve {approval_id} --reason ...`)")
             return 3
-        full = await create_project(db, idea, writer=await sv.writer(), reader=await sv.reader())
-        approvals.mark_executed(db, approval_id, {"repository": full})
+        try:
+            out = await create_approved_project(
+                settings,
+                db,
+                idea,
+                approval_id=approval_id,
+                writer=await sv.writer(),
+                reader=await sv.reader(),
+            )
+        except RateLimitExhausted as exc:
+            print(f"GitHub rate limit: {exc}", file=sys.stderr)
+            return 4
+        except (PolicyViolation, CreatorError, GitHubError) as exc:
+            print(f"creator failed: {exc}", file=sys.stderr)
+            return 2
+        if out.get("status") == "uncertain":
+            print(
+                f"repository creation for approval #{approval_id} is uncertain "
+                f"(operation {out.get('operation_id')}): reconcile before retrying",
+                file=sys.stderr,
+            )
+            return 5
+        if out.get("status") != "created":
+            print(
+                f"repository creation skipped ({out.get('reason', out.get('status'))})",
+                file=sys.stderr,
+            )
+            return 3
+        full = str(out["repository"])
         print(f"created private repository {full}")
         return 0
     finally:
