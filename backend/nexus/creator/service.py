@@ -415,45 +415,78 @@ async def create_project(
 ) -> str:
     """Create a private repository from a stored idea via a claimed OperationIntent."""
     policy: WritePolicy = writer.policy
-    policy.check_stop()
-    policy.require_audit_intact()
-    owner = policy.settings.github_owner
-    with db.session() as s:
-        row = s.get(ProjectIdea, idea_id)
-        if row is None or row.status != "proposed":
-            raise CreatorError(f"idea {idea_id} is not a proposed idea")
-        scored = score_idea({**row.payload, "name": row.name, "template": row.template}, [])
-    full = f"{owner}/{scored.idea.name}"
-    rendered = render(scored.template, scored.idea)
-    manifest_hash = manifest_sha256(rendered)
-    manifest_files = {f["path"]: str(f["sha256"]) for f in file_manifest(rendered)}
-
-    op_id = _verify_claimed_create_intent(
-        db,
-        claimed_approval_id=claimed_approval_id,
-        operation_id=operation_id,
-        full_name=full,
-        pin=scored.idea.name,
-        idea_id=idea_id,
-    )
     if claimed_approval_id is None:
-        raise PolicyViolation("creating a repository requires an atomically claimed approval")
+        raise PolicyViolation(
+            "creating a repository requires an atomically claimed approval "
+            "(missing claimed_approval_id)"
+        )
 
-    if _has_other_unresolved_intent(db, full, exclude_operation_id=op_id):
-        msg = f"unresolved remote operation exists for {full}; reconcile before continuing"
-        _record_create_failed(db, op_id, approval_id=claimed_approval_id, error=msg)
-        raise PolicyViolation(msg)
-
+    owner = policy.settings.github_owner
     repo_create_attempted = False
     repo_created = False
     default_branch = "main"
     head: str | None = None
+    op_id: str | None = operation_id
+    full = ""
+    pin_name = ""
+
+    def _finalize_early_failure(err: str, *, reject_idea: bool = False) -> None:
+        target_op = op_id
+        if target_op is None:
+            with db.session() as s:
+                ir = s.scalars(
+                    select(OperationIntent)
+                    .where(
+                        OperationIntent.approval_id == claimed_approval_id,
+                        OperationIntent.kind == "create_repo",
+                        OperationIntent.status == "executing",
+                    )
+                    .order_by(OperationIntent.id.desc())
+                ).first()
+                target_op = ir.operation_id if ir is not None else None
+        if target_op is not None:
+            _record_create_failed(
+                db,
+                target_op,
+                approval_id=claimed_approval_id,
+                error=err,
+                idea_id=idea_id,
+                reject_idea=reject_idea,
+            )
 
     try:
-        policy.check_new_repo(scored.idea.name, private=True)
+        with db.session() as s:
+            row = s.get(ProjectIdea, idea_id)
+            if row is None or row.status != "proposed":
+                raise CreatorError(f"idea {idea_id} is not a proposed idea")
+            scored = score_idea({**row.payload, "name": row.name, "template": row.template}, [])
+        pin_name = scored.idea.name
+        full = f"{owner}/{pin_name}"
+        rendered = render(scored.template, scored.idea)
+        manifest_hash = manifest_sha256(rendered)
+        manifest_files = {f["path"]: str(f["sha256"]) for f in file_manifest(rendered)}
+
+        op_id = _verify_claimed_create_intent(
+            db,
+            claimed_approval_id=claimed_approval_id,
+            operation_id=operation_id,
+            full_name=full,
+            pin=pin_name,
+            idea_id=idea_id,
+        )
+
+        policy.check_stop()
+        policy.require_audit_intact()
+
+        if _has_other_unresolved_intent(db, full, exclude_operation_id=op_id):
+            raise PolicyViolation(
+                f"unresolved remote operation exists for {full}; reconcile before continuing"
+            )
+
+        policy.check_new_repo(pin_name, private=True)
         # before any GitHub write: the content must match what the owner approved
         pinned = _approved_manifest(
-            db, full, scored.idea.name, claimed_approval_id=claimed_approval_id
+            db, full, pin_name, claimed_approval_id=claimed_approval_id
         )
         if pinned is not None and pinned != manifest_hash:
             raise PolicyViolation(
@@ -465,7 +498,7 @@ async def create_project(
             op_id,
             payload_patch={
                 "idea_id": idea_id,
-                "name": scored.idea.name,
+                "name": pin_name,
                 "title": scored.idea.title,
                 "template": scored.template,
                 "manifest_sha256": manifest_hash,
@@ -473,7 +506,7 @@ async def create_project(
             },
             result_patch={"repository": full, "stage": "checking_availability"},
         )
-        if not await name_available(reader, db, owner, scored.idea.name):
+        if not await name_available(reader, db, owner, pin_name):
             raise CreatorError(f"{full} already exists")
 
         _update_create_checkpoint(
@@ -483,7 +516,7 @@ async def create_project(
         )
         repo_create_attempted = True
         created_repo = await writer.create_private_repository(
-            scored.idea.name, scored.idea.title, claimed_approval_id=claimed_approval_id
+            pin_name, scored.idea.title, claimed_approval_id=claimed_approval_id
         )
         repo_created = True
         default_branch = str(created_repo.get("default_branch") or "main")
@@ -571,7 +604,7 @@ async def create_project(
             )
         return full
     except RateLimitExhausted as exc:
-        if repo_created:
+        if repo_created and op_id is not None:
             _record_create_uncertain(
                 db,
                 op_id,
@@ -581,19 +614,21 @@ async def create_project(
                 error=f"rate_limited after repository creation: {exc}",
                 result={"repo_created": True, "default_branch": default_branch, "base_sha": head},
             )
-        else:
+        elif op_id is not None and pin_name:
             _record_create_rate_limited(
                 db,
                 op_id,
                 approval_id=claimed_approval_id,
                 full_name=full,
-                pin=scored.idea.name,
+                pin=pin_name,
                 idea_id=idea_id,
                 error=str(exc),
             )
+        else:
+            _finalize_early_failure(f"rate_limited: {exc}")
         raise
     except PolicyViolation as exc:
-        if repo_create_attempted:
+        if repo_create_attempted and op_id is not None:
             _record_create_uncertain(
                 db,
                 op_id,
@@ -608,12 +643,10 @@ async def create_project(
                 },
             )
         else:
-            _record_create_failed(
-                db, op_id, approval_id=claimed_approval_id, error=f"refused by policy: {exc}"
-            )
+            _finalize_early_failure(f"refused by policy: {exc}")
         raise
     except CreatorError as exc:
-        if repo_create_attempted:
+        if repo_create_attempted and op_id is not None:
             _record_create_uncertain(
                 db,
                 op_id,
@@ -628,17 +661,10 @@ async def create_project(
                 },
             )
         else:
-            _record_create_failed(
-                db,
-                op_id,
-                approval_id=claimed_approval_id,
-                error=str(exc),
-                idea_id=idea_id,
-                reject_idea=True,
-            )
+            _finalize_early_failure(str(exc), reject_idea=op_id is not None)
         raise
     except GitHubError as exc:
-        if repo_create_attempted or exc.status == 0 or exc.status >= 500:
+        if (repo_create_attempted or exc.status == 0 or exc.status >= 500) and op_id is not None:
             _record_create_uncertain(
                 db,
                 op_id,
@@ -653,27 +679,27 @@ async def create_project(
                 },
             )
         else:
-            _record_create_failed(
+            _finalize_early_failure(f"GitHub HTTP {exc.status}: {exc}")
+        raise
+    except BaseException as exc:
+        if op_id is not None and full:
+            _record_create_uncertain(
                 db,
                 op_id,
                 approval_id=claimed_approval_id,
-                error=f"GitHub HTTP {exc.status}: {exc}",
+                full_name=full,
+                idea_id=idea_id,
+                error=f"interrupted create_repo ({exc.__class__.__name__}): {exc}",
+                result={
+                    "repo_created": repo_created,
+                    "default_branch": default_branch,
+                    "base_sha": head,
+                },
             )
-        raise
-    except BaseException as exc:
-        _record_create_uncertain(
-            db,
-            op_id,
-            approval_id=claimed_approval_id,
-            full_name=full,
-            idea_id=idea_id,
-            error=f"interrupted create_repo ({exc.__class__.__name__}): {exc}",
-            result={
-                "repo_created": repo_created,
-                "default_branch": default_branch,
-                "base_sha": head,
-            },
-        )
+        else:
+            _finalize_early_failure(
+                f"interrupted before execution ({exc.__class__.__name__}): {exc}"
+            )
         raise
 
 
@@ -788,6 +814,18 @@ async def create_approved_project(
             }
         raise
     except (asyncio.CancelledError, KeyboardInterrupt, PolicyViolation, CreatorError):
+        with db.session() as s:
+            ir_chk = s.scalars(
+                select(OperationIntent).where(OperationIntent.operation_id == operation_id)
+            ).first()
+            still_executing = ir_chk is not None and ir_chk.status == "executing"
+        if still_executing:
+            _record_create_failed(
+                db,
+                operation_id,
+                approval_id=approval_id,
+                error="create_repo aborted cleanly before remote write",
+            )
         raise
     except GitHubError as exc:
         with db.session() as s:

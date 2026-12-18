@@ -1485,6 +1485,33 @@ async def _reconcile_create_repo(
             "live_sha": live_sha, "message": commit_msg[:200],
         })
 
+    tree_sha = str(((commit_data or {}).get("tree") or {}).get("sha") or "")
+    if not tree_sha:
+        return _record_manual("missing_commit_tree", {"live_sha": live_sha})
+    tree_data = await reader.get_json(
+        f"/repos/{quote(owner)}/{quote(name)}/git/trees/{quote(tree_sha)}",
+        params={"recursive": "1"},
+        allow=(404,),
+    )
+    if (
+        not isinstance(tree_data, dict)
+        or tree_data.get("truncated") is True
+        or not isinstance(tree_data.get("tree"), list)
+    ):
+        return _record_manual("missing_commit_tree", {"live_sha": live_sha, "tree_sha": tree_sha})
+    remote_blob_paths = {
+        str(entry.get("path"))
+        for entry in tree_data["tree"]
+        if isinstance(entry, dict) and entry.get("type") == "blob" and entry.get("path")
+    }
+    expected_paths = {str(p) for p in file_hashes}
+    unexpected_files = sorted(remote_blob_paths - expected_paths)
+    if unexpected_files:
+        return _record_manual("unexpected_files_on_repo", {
+            "live_sha": live_sha,
+            "unexpected_files": unexpected_files[:10],
+        })
+
     with db.session() as s:
         if idea_id is not None:
             idea = s.get(ProjectIdea, idea_id)

@@ -559,7 +559,7 @@ class AutonomyPolicy:
                     Approval.pin == pin,
                     Approval.status == "executing",
                     Approval.decided_by.is_not(None),
-                    func.length(func.trim(Approval.decided_by)) > 0,
+                    func.length(func.trim(Approval.decided_by, " \t\n\r")) > 0,
                     Approval.decided_at.is_not(None),
                 )).first()
                 if row is None or row.claimed_at is None:
@@ -579,7 +579,7 @@ class AutonomyPolicy:
                     Approval.pin == pin,
                     Approval.status == "approved",
                     Approval.decided_by.is_not(None),
-                    func.length(func.trim(Approval.decided_by)) > 0,
+                    func.length(func.trim(Approval.decided_by, " \t\n\r")) > 0,
                     Approval.decided_at.is_not(None),
                 ).order_by(Approval.id.desc())).first()
             if row is None or row.expires_at < now:

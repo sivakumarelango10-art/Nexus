@@ -246,7 +246,7 @@ def claim_atomic(
         Approval.pin == pin,
         Approval.status == "approved",
         Approval.decided_by.is_not(None),
-        func.length(func.trim(Approval.decided_by)) > 0,
+        func.length(func.trim(Approval.decided_by, " \t\n\r")) > 0,
         Approval.decided_at.is_not(None),
         Approval.expires_at >= ts,
     ]
@@ -360,6 +360,12 @@ def mark_executed_in_session(
         raise ApprovalError(
             f"approval {approval_id} is pending and has not been decided/claimed"
         )
+    if row.status == "approved" and not (error and error.strip()):
+        raise ApprovalError(
+            f"approval {approval_id} must be atomically claimed before marking executed"
+        )
+    if row.status == "executing" and row.claimed_at is None:
+        raise ApprovalError(f"approval {approval_id} is missing claimed_at timestamp")
     if row.status == "uncertain" and not allow_uncertain:
         raise ApprovalError(
             f"approval {approval_id} is uncertain and requires reconciliation"

@@ -30,7 +30,7 @@ from nexus.creator.templates import render
 from nexus.db.models import Approval, OperationIntent, ProjectIdea, RepairJob, ScanFinding
 from nexus.db.session import Database
 from nexus.github.auth import AuthMode, GitHubCredential
-from nexus.github.client import GitHubError, RateLimitExhausted
+from nexus.github.client import GitHubClient, GitHubError, RateLimitExhausted
 from nexus.github.writer import GitHubWriter
 from nexus.orchestrator.queue import ClaimedJob
 from nexus.orchestrator.worker import h_approval, run_worker
@@ -921,3 +921,233 @@ def test_r4_p1_migration_upgrades_legacy_triggers_adds_no_delete_and_preserves_h
             assert approvals.get(upgraded, aid_exec)["status"] == "executed"  # type: ignore[index]
     finally:
         upgraded.dispose()
+
+
+@pytest.mark.anyio
+async def test_r4_residual_non_dict_json_errors_and_finite_retry_after(
+    tmp_path: Path, db: Database
+) -> None:
+    settings = settings_for(tmp_path)
+    policy = repair_service.WritePolicy(settings, db)
+    cred = GitHubCredential(AuthMode.ENV_TOKEN, FAKE_TOKEN)
+
+    writer_responses = [
+        httpx.Response(403, json=["You have exceeded a secondary rate limit"]),
+        httpx.Response(422, json=123),
+    ]
+    async with GitHubWriter(
+        cred, policy, db, transport=httpx.MockTransport(lambda _r: writer_responses.pop(0))
+    ) as writer:
+        with pytest.raises(RateLimitExhausted):
+            await writer._call("POST", "/user/repos", {"name": "x"})  # noqa: SLF001
+        with pytest.raises(GitHubError) as exc_422:
+            await writer._call("POST", "/user/repos", {"name": "x"})  # noqa: SLF001
+        assert exc_422.value.status == 422
+
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    # Non-dict JSON list errors and bad Retry-After must not AttributeError or spin
+    async with GitHubClient(
+        cred,
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(403, json=["You have triggered an abuse detection mechanism"])
+        ),
+        sleep=fake_sleep,
+    ) as c_list_rl:
+        with pytest.raises(RateLimitExhausted):
+            await c_list_rl.get_json("/repos/o/r")
+
+    async with GitHubClient(
+        cred,
+        transport=httpx.MockTransport(lambda _r: httpx.Response(400, json=["bad payload"])),
+        sleep=fake_sleep,
+    ) as c_list_400:
+        with pytest.raises(GitHubError) as exc_400:
+            await c_list_400.get_json("/repos/o/r")
+        assert exc_400.value.status == 400 and "bad payload" in str(exc_400.value)
+
+    for bad_retry in ("NaN", "inf", "-inf", "-5", "abc"):
+        sleeps.clear()
+        async with GitHubClient(
+            cred,
+            transport=httpx.MockTransport(
+                lambda _r, ra=bad_retry: httpx.Response(
+                    403, headers={"Retry-After": ra}, json={"message": "Wait"}
+                )
+            ),
+            sleep=fake_sleep,
+            max_attempts=3,
+        ) as c_bad:
+            with pytest.raises(RateLimitExhausted):
+                await c_bad.get_json("/repos/o/r")
+        assert sleeps == [], f"malformed/non-finite Retry-After={bad_retry!r} should fail closed"
+
+    # Valid finite 0s / short Retry-After retries max_attempts - 1 times cleanly then raises
+    sleeps.clear()
+    async with GitHubClient(
+        cred,
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(403, headers={"Retry-After": "1"}, json={"message": "Wait"})
+        ),
+        sleep=fake_sleep,
+        max_attempts=3,
+    ) as c_short:
+        with pytest.raises(RateLimitExhausted):
+            await c_short.get_json("/repos/o/r")
+    assert sleeps == [1.0, 1.0]
+
+
+@pytest.mark.anyio
+async def test_r4_residual_pre_try_exception_after_claim_finalizes_intent_and_approval(
+    tmp_path: Path, db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    remote = FakeRemote()
+    settings, idea_id, ap_id, _full = await _seed_approved_idea(tmp_path, db)
+    orig_claim = approvals.claim_atomic
+
+    def claim_then_activate_stop(*args: Any, **kwargs: Any) -> Any:
+        res = orig_claim(*args, **kwargs)
+        settings.stop_file.parent.mkdir(parents=True, exist_ok=True)
+        settings.stop_file.write_text("STOP\n", encoding="utf-8")
+        return res
+
+    monkeypatch.setattr(approvals, "claim_atomic", claim_then_activate_stop)
+    async with writer_for(remote, settings, db) as w, reader_for(remote) as r:
+        sv = _FakeServices(settings, db, w, r)
+        with pytest.raises(PolicyViolation, match="emergency stop"):
+            await h_approval(sv, _claimed_approval_job(ap_id))  # type: ignore[arg-type]
+
+    assert remote.writes() == []
+    assert approvals.get(db, ap_id)["status"] == "failed"  # type: ignore[index]
+    with db.session() as s:
+        ir = s.scalars(select(OperationIntent).where(OperationIntent.approval_id == ap_id)).one()
+        pi = s.get(ProjectIdea, idea_id)
+        assert ir.status == "failed"
+        assert pi is not None and pi.status == "proposed"
+
+
+@pytest.mark.anyio
+async def test_r4_residual_reconcile_rejects_unexpected_extra_remote_files(
+    tmp_path: Path, db: Database
+) -> None:
+    remote = FakeRemote()
+    settings, idea_id, ap_id, full = await _seed_approved_idea(tmp_path, db)
+    files = render("python-cli", score_idea(IDEA, []).idea)
+    file_hashes = {
+        f["path"]: str(f["sha256"]) for f in creator_service.file_manifest(files)
+    }
+    op_id = "op-extra-remote-files"
+    assert approvals.claim_atomic(
+        db, ap_id, kind="create_repo", repository=full, pin="habit-forge", subject_id=idea_id,
+        intent_operation_id=op_id,
+        intent_payload={
+            "idea_id": idea_id, "name": "habit-forge", "template": "python-cli",
+            "manifest_sha256": creator_service.manifest_sha256(files),
+            "file_hashes": file_hashes,
+        },
+    ) is not None
+
+    base_sha = remote.add_repo(full, {"README.md": "# habit-forge\n"})
+    tree_sha = f"{base_sha[:8]}_extra_tree"
+    remote.repos[full].trees[tree_sha] = {
+        **files,
+        ".github/workflows/pwn.yml": "on: push\n",
+    }
+    commit_sha = f"{base_sha[:8]}_extra_commit"
+    remote.repos[full].commits[commit_sha] = {
+        "tree": tree_sha,
+        "parents": [base_sha],
+        "message": "chore: starter project scaffolded by NEXUS AI",
+    }
+    remote.repos[full].refs["main"] = commit_sha
+
+    async with reader_for(remote) as r:
+        rec = await repair_service.reconcile_operation_intent(db, r, op_id)
+
+    assert rec["status"] == "reconciliation_required"
+    assert rec["outcome"] == "unexpected_files_on_repo"
+    assert approvals.get(db, ap_id)["status"] == "uncertain"  # type: ignore[index]
+    with db.session() as s:
+        pi = s.get(ProjectIdea, idea_id)
+        assert pi is not None and pi.status == "proposed"
+
+
+def test_r4_residual_sqlite_whitespace_dates_and_no_unclaimed_approved_to_executed(
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "hardened_triggers.db"
+    db = Database(f"sqlite:///{db_file.as_posix()}")
+    db.create_all()
+    try:
+        def _req(tag: str) -> int:
+            aid, _ = approvals.request(db, ApprovalRequest(
+                kind="create_repo", repository=f"{OWNER}/{tag}", pin=tag, subject_id=1,
+                title=f"Create {tag}",
+            ), "creator")
+            return aid
+
+        ap_tab = _req("tab")
+        ap_nl = _req("nl")
+        ap_empty_dt = _req("emptydt")
+        ap_bad_dt = _req("baddt")
+
+        ap_appr = _req("appr-direct")
+        approvals.decide(db, ap_appr, "approve", "owner", "approved cleanly")
+        with pytest.raises(ApprovalError, match="atomically claimed"):
+            approvals.mark_executed(db, ap_appr, {"ok": True})
+
+        ap_appr_fail = _req("appr-fail")
+        approvals.decide(db, ap_appr_fail, "approve", "owner", "approved cleanly")
+
+        con = sqlite3.connect(db_file)
+        con.execute("PRAGMA foreign_keys = ON")
+        try:
+            for sql_stmt, params in (
+                (
+                    "UPDATE approvals SET status='approved', decided_by=?, "
+                    "decided_at='2026-12-01 00:00:00' WHERE id=?",
+                    ("\t", ap_tab),
+                ),
+                (
+                    "UPDATE approvals SET status='approved', decided_by=?, "
+                    "decided_at='2026-12-01 00:00:00' WHERE id=?",
+                    ("\n ", ap_nl),
+                ),
+                (
+                    "UPDATE approvals SET status='approved', decided_by='owner', "
+                    "decided_at=? WHERE id=?",
+                    ("", ap_empty_dt),
+                ),
+                (
+                    "UPDATE approvals SET status='approved', decided_by='owner', "
+                    "decided_at=? WHERE id=?",
+                    ("not-a-date", ap_bad_dt),
+                ),
+                (
+                    "UPDATE approvals SET status='executed', "
+                    "executed_at='2026-12-01 00:00:00' WHERE id=?",
+                    (ap_appr,),
+                ),
+                (
+                    "UPDATE approvals SET status='failed', "
+                    "executed_at='2026-12-01 00:00:00', error=NULL WHERE id=?",
+                    (ap_appr_fail,),
+                ),
+            ):
+                with pytest.raises(sqlite3.IntegrityError):
+                    con.execute(sql_stmt, params)
+                con.rollback()
+        finally:
+            con.close()
+
+        assert approvals.get(db, ap_tab)["status"] == "pending"  # type: ignore[index]
+        assert approvals.get(db, ap_bad_dt)["status"] == "pending"  # type: ignore[index]
+        assert approvals.get(db, ap_appr)["status"] == "approved"  # type: ignore[index]
+        # Legitimate policy refusal before claim still marks approved -> failed when error is given
+        approvals.mark_executed(db, ap_appr_fail, error="refused by policy")
+        assert approvals.get(db, ap_appr_fail)["status"] == "failed"  # type: ignore[index]
+    finally:
+        db.dispose()

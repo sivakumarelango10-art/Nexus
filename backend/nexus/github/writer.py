@@ -98,9 +98,13 @@ class GitHubWriter:
                 await asyncio.sleep(1.5 * (attempt + 1))  # fresh repos need a moment
                 continue
             try:
-                message = str(resp.json().get("message", ""))[:300]
+                parsed = resp.json()
             except ValueError:
-                message = resp.text[:300]
+                parsed = None
+            if isinstance(parsed, dict) and parsed.get("message") is not None:
+                message = str(parsed["message"])[:300]
+            else:
+                message = (resp.text or resp.reason_phrase)[:300]
             if _rate_limited(resp, message):
                 # transient: the caller keeps its state (an approval is not used up) and the
                 # next cycle tries again; never retried in a loop here

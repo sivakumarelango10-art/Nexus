@@ -228,6 +228,11 @@ def test_approval_lifecycle_and_pinning(tmp_path: Path, db: Database) -> None:
     assert pol.approved("merge", FIXTURE, "p1") is None
     with pytest.raises(ApprovalError, match="already approved"):
         approvals.decide(db, first, "reject", "test", "changed my mind")
+    with pytest.raises(ApprovalError, match="atomically claimed"):
+        approvals.mark_executed(db, first, {"ok": True})
+    assert approvals.claim_atomic(
+        db, first, kind="open_pr", repository=FIXTURE, pin="p1"
+    ) is not None
     approvals.mark_executed(db, first, {"ok": True})
     assert pol.approved("open_pr", FIXTURE, "p1") is None  # used once only
     with pytest.raises(ApprovalError, match="does not exist"):

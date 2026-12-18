@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -121,7 +122,12 @@ class GitHubClient:
                     raise RateLimitExhausted(response.status_code, "primary rate limit hit", path)
                 if retry_after is not None:
                     try:
-                        delay = max(0.0, float(retry_after))
+                        parsed_delay = float(retry_after)
+                        delay = (
+                            parsed_delay
+                            if math.isfinite(parsed_delay) and parsed_delay >= 0.0
+                            else 61.0
+                        )
                     except ValueError:
                         delay = 61.0
                     if delay <= 60 and attempt < self._max_attempts:
@@ -212,6 +218,9 @@ class GitHubClient:
 
 def _message(response: httpx.Response) -> str:
     try:
-        return str(response.json().get("message", response.reason_phrase))
+        data = response.json()
     except ValueError:
-        return response.reason_phrase
+        data = None
+    if isinstance(data, dict) and data.get("message") is not None:
+        return str(data["message"])
+    return response.text[:300] or response.reason_phrase

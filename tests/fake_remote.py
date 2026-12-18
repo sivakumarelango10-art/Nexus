@@ -157,6 +157,21 @@ class FakeRemote:
                 "parents": [{"sha": p} for p in c["parents"]],
                 "message": c.get("message", ""),
             })
+        if method == "GET" and (g := re.match(r"^/git/trees/(\w+)$", rest)):
+            files = repo.trees[g.group(1)]
+            return httpx.Response(200, json={
+                "sha": g.group(1),
+                "truncated": False,
+                "tree": [
+                    {
+                        "path": p,
+                        "mode": "100644",
+                        "type": "blob",
+                        "sha": _sha("blob", txt),
+                    }
+                    for p, txt in sorted(files.items())
+                ],
+            })
         if method == "POST" and rest == "/git/blobs":
             content = base64.b64decode(body["content"]).decode()
             sha = _sha("blob", content)
