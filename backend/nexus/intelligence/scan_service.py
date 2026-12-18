@@ -309,7 +309,7 @@ def scan_repository(settings: Settings, db: Database, full_name: str, *, deep: b
     try:
         phase("cloning")
         clone = ensure_clone(settings.workspace_dir, full_name, branch, size_kb,
-                             settings.max_repo_size_mb)
+                             settings.max_repo_size_mb, auth_mode=settings.github_auth_mode)
         head_sha = clone.head_sha
         phase("scanning")
         # the shared cache only on the real Docker path (tests inject fake sandboxes)

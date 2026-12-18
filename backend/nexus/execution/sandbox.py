@@ -16,6 +16,7 @@ other than the read-only source during prepare, never the Docker socket.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 import uuid
@@ -31,6 +32,16 @@ log = logging.getLogger(__name__)
 SANDBOX_UID = "10001:10001"
 PYTHON_IMAGE = "python:3.12-slim-bookworm"
 NODE_IMAGE = "node:22-bookworm-slim"
+_BLOCKED_SANDBOX_ENV = frozenset({
+    "GITHUB_TOKEN", "GH_TOKEN", "NEXUS_GITHUB_TOKEN", "NEXUS_GITHUB_CLONE_TOKEN",
+    "_NEXUS_GIT_CLONE_TOKEN", "_NEXUS_GIT_CLONE_HOST", "_NEXUS_GIT_CLONE_SCHEME",
+    "GIT_ASKPASS", "SSH_ASKPASS",
+})
+
+
+def _sandbox_host_env() -> dict[str, str]:
+    """Host environment for ``docker`` CLI calls with GitHub and askpass secrets stripped."""
+    return {k: v for k, v in os.environ.items() if k.upper() not in _BLOCKED_SANDBOX_ENV}
 
 Runner = Callable[..., ProcessResult]
 
@@ -124,7 +135,7 @@ class DockerSandbox:
                        should_cancel: CancelHook | None = None) -> ProcessResult:
         with self._lock:
             self._active_containers.add(container)
-        run_kwargs: dict[str, object] = {"timeout_s": timeout_s}
+        run_kwargs: dict[str, object] = {"timeout_s": timeout_s, "env": _sandbox_host_env()}
         if cancel_event is not None:
             run_kwargs["cancel_event"] = cancel_event
         if should_cancel is not None:
@@ -237,6 +248,8 @@ class DockerSandbox:
                     "COREPACK_HOME": "/work/.nexus/corepack",
                     "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0"}
         for key, value in {**base_env, **(env or {})}.items():
+            if key.upper() in _BLOCKED_SANDBOX_ENV:
+                continue
             if value != "":
                 envs += ["-e", f"{key}={value}"]
         extra: list[str] = []

@@ -319,7 +319,8 @@ class Architect:
             raise PermanentError("repository is empty (no default branch)")
         clone = await asyncio.to_thread(ensure_clone, ctx.settings.workspace_dir,
                                         repo.full_name, repo.default_branch, repo.size_kb,
-                                        ctx.settings.max_repo_size_mb)
+                                        ctx.settings.max_repo_size_mb,
+                                        auth_mode=ctx.settings.github_auth_mode)
         ctx.check_cancelled()
         profile = await asyncio.to_thread(self.describe, clone.path)
         summary, model = self._summary(profile), None

@@ -318,7 +318,8 @@ def start_repair(db: Database, finding_id: int) -> tuple[_Context, int]:
 async def checked_clone(settings: Settings, ctx: _Context) -> Path:
     """The managed clone, at exactly the commit the finding was found on."""
     clone = await asyncio.to_thread(ensure_clone, settings.workspace_dir, ctx.full_name,
-                                    ctx.default_branch, ctx.size_kb, settings.max_repo_size_mb)
+                                    ctx.default_branch, ctx.size_kb, settings.max_repo_size_mb,
+                                    auth_mode=settings.github_auth_mode)
     if clone.head_sha != ctx.scan_head:
         raise RepairError("repository moved since the scan; rescan before repairing")
     return clone.path

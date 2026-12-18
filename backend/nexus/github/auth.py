@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 
 ENV_TOKEN_VARS = ("NEXUS_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
+CLONE_ENV_TOKEN_VARS = ("NEXUS_GITHUB_CLONE_TOKEN",)
 
 
 class AuthMode(StrEnum):
@@ -33,6 +34,10 @@ class GitHubCredential:
     @property
     def authenticated(self) -> bool:
         return self._token is not None
+
+    def secret_value(self) -> str | None:
+        """Return the raw token for ephemeral HTTP header or subprocess askpass injection only."""
+        return self._token
 
     def headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._token}"} if self._token else {}
@@ -92,3 +97,20 @@ def resolve_credential(
             "GitHub CLI is not authenticated. Run `gh auth login` (browser flow) and retry."
         )
     return GitHubCredential(AuthMode.ANONYMOUS)
+
+
+def resolve_clone_credential(
+    mode: str, env: Mapping[str, str], runner: Runner | None = None
+) -> GitHubCredential:
+    """Resolve read credential for git clone/fetch only.
+
+    Checks ``CLONE_ENV_TOKEN_VARS`` (e.g. ``NEXUS_GITHUB_CLONE_TOKEN``) first so a dedicated
+    read-only clone token can be provided without ever qualifying as a write credential in
+    ``resolve_credential()``.
+    """
+    if mode == "auto":
+        for var in CLONE_ENV_TOKEN_VARS:
+            value = (env.get(var) or "").strip()
+            if value:
+                return GitHubCredential(AuthMode.ENV_TOKEN, value)
+    return resolve_credential(mode, env, runner)
