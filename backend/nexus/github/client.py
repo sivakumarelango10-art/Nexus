@@ -112,16 +112,31 @@ class GitHubClient:
                 continue
 
             if response.status_code in (403, 429):
+                msg = _message(response)
+                msg_lower = msg.lower()
                 retry_after = response.headers.get("retry-after")
+                is_rate_msg = any(
+                    tok in msg_lower
+                    for tok in ("rate limit", "abuse detection", "too many requests")
+                )
                 if self.rate.remaining == 0:
                     raise RateLimitExhausted(response.status_code, "primary rate limit hit", path)
-                if retry_after and attempt < self._max_attempts:
-                    delay = float(retry_after)
-                    if delay <= 60:
+                if retry_after is not None:
+                    try:
+                        delay = max(0.0, float(retry_after))
+                    except ValueError:
+                        delay = 61.0
+                    if delay <= 60 and attempt < self._max_attempts:
                         await self._sleep(delay)
                         continue
                     raise RateLimitExhausted(
-                        response.status_code, f"secondary rate limit, retry after {delay}s", path
+                        response.status_code,
+                        f"secondary rate limit, retry after {delay}s",
+                        path,
+                    )
+                if response.status_code == 429 or is_rate_msg:
+                    raise RateLimitExhausted(
+                        response.status_code, f"GitHub rate limit: {msg}", path
                     )
             return response
 

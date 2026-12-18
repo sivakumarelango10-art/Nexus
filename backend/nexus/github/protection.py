@@ -124,6 +124,17 @@ async def _fetch_optional(
             f"GitHub API rate limit while querying {path}: {exc}"
         ) from exc
     except GitHubError as exc:
+        lower = str(exc).lower()
+        if exc.status == 429 or (
+            exc.status == 403
+            and any(
+                tok in lower
+                for tok in ("rate limit", "abuse detection", "too many requests", "retry after")
+            )
+        ):
+            raise ProtectionError(
+                f"GitHub API rate limit while querying {path}: {exc}"
+            ) from exc
         if exc.status in (403, 404):
             return exc.status, None, str(exc)
         raise ProtectionError(

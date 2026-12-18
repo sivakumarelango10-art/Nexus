@@ -30,7 +30,14 @@ from nexus.core.policy import (
     classify_changes,
 )
 from nexus.core.policy.write_policy import BRANCH_NAMESPACES
-from nexus.db.models import OperationIntent, RepairJob, Repository, RepositoryScan, ScanFinding
+from nexus.db.models import (
+    Approval,
+    OperationIntent,
+    RepairJob,
+    Repository,
+    RepositoryScan,
+    ScanFinding,
+)
 from nexus.db.session import Database
 from nexus.execution.sandbox import DockerSandbox, SandboxError
 from nexus.github.client import GitHubClient, GitHubError, RateLimitExhausted
@@ -702,8 +709,67 @@ def _record_uncertain_intent(
             "job_id": job_id, "operation_id": operation_id,
             "approval_id": approval_id, "intent_status": status, "error": error[:300],
         })
-    if approval_id is not None:
-        approvals.mark_uncertain(db, approval_id, error=error)
+        if approval_id is not None:
+            approvals.mark_uncertain_in_session(s, approval_id, error=error)
+
+
+def _record_failed_intent(
+    db: Database,
+    operation_id: str,
+    *,
+    approval_id: int | None,
+    error: str,
+) -> None:
+    with db.session() as s:
+        ir = s.scalars(
+            select(OperationIntent).where(OperationIntent.operation_id == operation_id)
+        ).first()
+        if ir is not None:
+            ir.status = "failed"
+            ir.error = error[:2000]
+        if approval_id is not None:
+            approvals.mark_executed_in_session(s, approval_id, error=error)
+
+
+def _record_rate_limited_intent(
+    db: Database,
+    operation_id: str,
+    *,
+    approval_id: int | None,
+    kind: str,
+    full_name: str,
+    pin: str,
+    job_id: int,
+    branch: str,
+    commit_sha: str,
+    parent_sha: str,
+    base_sha: str,
+    diff_hash: str,
+    error: str,
+) -> None:
+    with db.session() as s:
+        ir = s.scalars(
+            select(OperationIntent).where(OperationIntent.operation_id == operation_id)
+        ).first()
+        if ir is not None:
+            ir.status = "failed"
+            ir.error = f"rate_limited: {error}"[:2000]
+        if approval_id is not None:
+            approvals.requeue_rate_limited_in_session(
+                s,
+                approval_id,
+                error,
+                kind=kind,
+                repository=full_name,
+                pin=pin,
+                subject_id=job_id,
+                branch=branch,
+                commit_sha=commit_sha,
+                parent_sha=parent_sha,
+                base_sha=base_sha,
+                diff_hash=diff_hash,
+                operation_id=operation_id,
+            )
 
 
 async def push_feature_branch(
@@ -940,13 +1006,16 @@ async def reconcile_operation_intent(
             "parent_sha": intent.parent_sha,
             "commit_sha": intent.commit_sha,
             "diff_hash": intent.diff_hash,
+            "payload": dict(intent.payload or {}),
+            "result": dict(intent.result or {}),
+            "error": intent.error,
         }
-    if snapshot["status"] in ("succeeded", "failed"):
-        return {"operation_id": operation_id, "status": snapshot["status"], "changed": False}
-
     full = str(snapshot["repository"])
     owner, name = full.split("/", 1)
     now = datetime.now(UTC)
+
+    if snapshot["status"] in ("succeeded", "failed"):
+        return _repair_finalized_intent_mismatch(db, snapshot, now)
 
     if snapshot["kind"] == "branch_push":
         branch = str(snapshot["branch"] or "")
@@ -1054,64 +1123,7 @@ async def reconcile_operation_intent(
                 "outcome": outcome_label, "live_sha": live_sha}
 
     if snapshot["kind"] == "open_pr":
-        branch = str(snapshot["branch"] or "")
-        pulls = await reader.get_json(
-            f"/repos/{quote(owner)}/{quote(name)}/pulls",
-            params={"head": f"{owner}:{branch}", "state": "all"},
-            allow=(404,),
-        )
-        matched = next(
-            (p for p in (pulls or [])
-             if isinstance(p, dict)
-             and str((p.get("head") or {}).get("sha") or "") == str(snapshot["commit_sha"] or "")),
-            None,
-        )
-        if matched is not None:
-            pr_num = int(matched["number"])
-            pr_url = str(matched.get("html_url") or "")
-            with db.session() as s:
-                row = s.get(OperationIntent, snapshot["id"])
-                if row is not None:
-                    row.status = "succeeded"
-                    row.reconciled_at = now
-                    row.result = {"number": pr_num, "html_url": pr_url}
-                if snapshot["job_id"] is not None:
-                    job_row = s.get(RepairJob, snapshot["job_id"])
-                    if job_row is not None:
-                        job_row.status = "pr_opened"
-                        job_row.pr_number = pr_num
-                        job_row.pr_url = pr_url
-                audit.append(s, ACTOR, "contribution.reconciled", full, {
-                    "operation_id": operation_id, "kind": "open_pr",
-                    "outcome": "matched_pr", "pr": pr_num,
-                })
-            if snapshot["approval_id"] is not None:
-                approvals.mark_executed(db, int(snapshot["approval_id"]),
-                                        {"number": pr_num, "html_url": pr_url},
-                                        allow_uncertain=True)
-            return {"operation_id": operation_id, "status": "succeeded", "pr": pr_num}
-        with db.session() as s:
-            row = s.get(OperationIntent, snapshot["id"])
-            if row is not None:
-                row.status = "failed"
-                row.reconciled_at = now
-                row.result = {"reconciled": "pr_absent"}
-            if snapshot["job_id"] is not None:
-                job_row = s.get(RepairJob, snapshot["job_id"])
-                if job_row is not None and job_row.status == "uncertain" \
-                        and job_row.branch and job_row.head_sha:
-                    job_row.status = "branch_pushed"
-            audit.append(s, ACTOR, "contribution.reconciled", full, {
-                "operation_id": operation_id, "kind": "open_pr", "outcome": "absent",
-            })
-        if snapshot["approval_id"] is not None:
-            approvals.mark_executed(
-                db, int(snapshot["approval_id"]),
-                {"reconciled": "pr_absent"},
-                error="reconciled: remote pull request absent",
-                allow_uncertain=True,
-            )
-        return {"operation_id": operation_id, "status": "failed", "outcome": "pr_absent"}
+        return await _reconcile_open_pr(db, reader, snapshot, owner, name, now)
 
     # merge reconciliation
     job_id = snapshot["job_id"]
@@ -1147,32 +1159,398 @@ async def reconcile_operation_intent(
                 "operation_id": operation_id, "kind": "merge",
                 "outcome": "merged", "merge_sha": merge_sha,
             })
-        if snapshot["approval_id"] is not None:
-            approvals.mark_executed(db, int(snapshot["approval_id"]),
-                                    {"merged": True, "merge_sha": merge_sha},
-                                    allow_uncertain=True)
+            if snapshot["approval_id"] is not None:
+                approvals.mark_executed_in_session(
+                    s, int(snapshot["approval_id"]),
+                    {"merged": True, "merge_sha": merge_sha},
+                    allow_uncertain=True,
+                )
         return {"operation_id": operation_id, "status": "succeeded", "merge_sha": merge_sha}
+    pr_still_open = (
+        isinstance(pr_data, dict)
+        and str(pr_data.get("state") or "").lower() == "open"
+    )
     with db.session() as s:
         row = s.get(OperationIntent, snapshot["id"])
         if row is not None:
             row.status = "failed"
             row.reconciled_at = now
-            row.result = {"reconciled": "not_merged"}
+            row.result = {"reconciled": "not_merged", "pr_open": pr_still_open}
         if job_id is not None:
             jr = s.get(RepairJob, job_id)
-            if jr is not None and jr.status == "uncertain" and jr.pr_number:
-                jr.status = "pr_opened"
+            if jr is not None and jr.status == "uncertain":
+                if pr_still_open and jr.pr_number:
+                    jr.status = "pr_opened"
+                elif jr.branch and jr.head_sha:
+                    jr.status = "branch_pushed"
+                    jr.pr_number = None
         audit.append(s, ACTOR, "contribution.reconciled", full, {
             "operation_id": operation_id, "kind": "merge", "outcome": "not_merged",
         })
-    if snapshot["approval_id"] is not None:
-        approvals.mark_executed(
-            db, int(snapshot["approval_id"]),
-            {"reconciled": "not_merged"},
-            error="reconciled: pull request not merged",
-            allow_uncertain=True,
-        )
+        if snapshot["approval_id"] is not None:
+            approvals.mark_executed_in_session(
+                s, int(snapshot["approval_id"]),
+                {"reconciled": "not_merged"},
+                error="reconciled: pull request not merged",
+                allow_uncertain=True,
+            )
     return {"operation_id": operation_id, "status": "failed", "outcome": "not_merged"}
+
+
+def _repair_finalized_intent_mismatch(
+    db: Database, snapshot: dict[str, Any], now: datetime
+) -> dict[str, Any]:
+    """Repair a finalized intent if its Approval or RepairJob stayed unfinished."""
+    operation_id = str(snapshot["operation_id"])
+    full = str(snapshot["repository"])
+    kind = str(snapshot["kind"])
+    st_val = str(snapshot["status"])
+    res_data = dict(snapshot.get("result") or {})
+    with db.session() as s:
+        ap = (
+            s.get(Approval, int(snapshot["approval_id"]))
+            if snapshot["approval_id"] is not None
+            else None
+        )
+        jr = s.get(RepairJob, int(snapshot["job_id"])) if snapshot["job_id"] is not None else None
+        needs_ap = ap is not None and ap.status in ("executing", "uncertain")
+        needs_jr = False
+        if jr is not None:
+            if st_val == "succeeded":
+                if kind == "open_pr" and res_data.get("merged"):
+                    needs_jr = jr.status != "merged"
+                elif kind == "open_pr":
+                    needs_jr = jr.status not in ("pr_opened", "merged")
+                elif kind == "merge":
+                    needs_jr = jr.status != "merged"
+                elif kind == "branch_push":
+                    needs_jr = jr.status not in ("branch_pushed", "pr_opened", "merged")
+            elif st_val == "failed" and jr.status == "uncertain":
+                needs_jr = True
+        if not needs_ap and not needs_jr:
+            return {"operation_id": operation_id, "status": st_val, "changed": False}
+
+        if st_val == "succeeded":
+            if jr is not None:
+                if kind == "open_pr" and res_data.get("merged"):
+                    jr.status = "merged"
+                    jr.pr_number = res_data.get("number") or jr.pr_number
+                    jr.pr_url = res_data.get("html_url") or jr.pr_url
+                    jr.merge_sha = res_data.get("merge_sha") or jr.merge_sha
+                    if jr.finding_id:
+                        f = s.get(ScanFinding, jr.finding_id)
+                        if f is not None:
+                            f.status = "fixed"
+                elif kind == "open_pr" and jr.status not in ("pr_opened", "merged"):
+                    jr.status = "pr_opened"
+                    jr.pr_number = res_data.get("number") or jr.pr_number
+                    jr.pr_url = res_data.get("html_url") or jr.pr_url
+                elif kind == "merge" and jr.status != "merged":
+                    jr.status = "merged"
+                    jr.merge_sha = res_data.get("merge_sha") or jr.merge_sha
+                    if jr.finding_id:
+                        f = s.get(ScanFinding, jr.finding_id)
+                        if f is not None:
+                            f.status = "fixed"
+                elif kind == "branch_push" and jr.status not in (
+                    "branch_pushed",
+                    "pr_opened",
+                    "merged",
+                ):
+                    jr.status = "branch_pushed"
+                    jr.branch = snapshot["branch"] or jr.branch
+                    jr.head_sha = snapshot["commit_sha"] or jr.head_sha
+            if ap is not None and ap.status in ("executing", "uncertain"):
+                approvals.mark_executed_in_session(s, ap.id, res_data, allow_uncertain=True)
+        else:
+            if jr is not None and jr.status == "uncertain":
+                if kind == "merge" and jr.pr_number:
+                    jr.status = "pr_opened"
+                elif jr.branch and jr.head_sha:
+                    jr.status = "branch_pushed"
+                    if kind == "open_pr":
+                        jr.pr_number = None
+            if ap is not None and ap.status in ("executing", "uncertain"):
+                approvals.mark_executed_in_session(
+                    s, ap.id, res_data,
+                    error=str(snapshot.get("error") or f"reconciled: {kind} failed"),
+                    allow_uncertain=True,
+                )
+        row = s.get(OperationIntent, snapshot["id"])
+        if row is not None and row.reconciled_at is None:
+            row.reconciled_at = now
+        audit.append(s, ACTOR, "contribution.reconciled", full, {
+            "operation_id": operation_id, "kind": kind,
+            "outcome": "finalized_unfinished_approval", "status": st_val,
+        })
+    return {
+        "operation_id": operation_id,
+        "status": st_val,
+        "changed": True,
+        "outcome": "finalized_unfinished_approval",
+    }
+
+
+async def _resolve_expected_base(
+    db: Database, reader: GitHubClient, full_name: str, snapshot: dict[str, Any]
+) -> str:
+    payload_base = str((snapshot.get("payload") or {}).get("base") or "").strip()
+    if payload_base:
+        return payload_base
+    with db.session() as s:
+        if snapshot["job_id"] is not None:
+            jr = s.get(RepairJob, snapshot["job_id"])
+            if jr is not None:
+                repo = s.get(Repository, jr.repository_id)
+                if repo is not None and repo.default_branch:
+                    return str(repo.default_branch)
+        repo_by_name = s.scalars(
+            select(Repository).where(func.lower(Repository.full_name) == full_name.lower())
+        ).first()
+        if repo_by_name is not None and repo_by_name.default_branch:
+            return str(repo_by_name.default_branch)
+    owner, name = full_name.split("/", 1)
+    live_repo = await reader.get_json(f"/repos/{quote(owner)}/{quote(name)}", allow=(404,))
+    if isinstance(live_repo, dict) and live_repo.get("default_branch"):
+        return str(live_repo["default_branch"])
+    return "main"
+
+
+async def _reconcile_open_pr(
+    db: Database,
+    reader: GitHubClient,
+    snapshot: dict[str, Any],
+    owner: str,
+    name: str,
+    now: datetime,
+) -> dict[str, Any]:
+    operation_id = str(snapshot["operation_id"])
+    full = str(snapshot["repository"])
+    branch = str(snapshot["branch"] or "")
+    target_sha = str(snapshot["commit_sha"] or "")
+    expected_base = await _resolve_expected_base(db, reader, full, snapshot)
+
+    pulls = await reader.get_json(
+        f"/repos/{quote(owner)}/{quote(name)}/pulls",
+        params={"head": f"{owner}:{branch}", "state": "all"},
+        allow=(404,),
+    )
+    pulls_list = [p for p in (pulls or []) if isinstance(p, dict)]
+    sha_matches = [
+        p for p in pulls_list
+        if str((p.get("head") or {}).get("sha") or "") == target_sha
+        and (
+            not (p.get("head") or {}).get("ref")
+            or str((p.get("head") or {}).get("ref") or "") == branch
+        )
+    ]
+
+    def _record_ambiguous(outcome_label: str, details: dict[str, Any]) -> dict[str, Any]:
+        with db.session() as s:
+            row = s.get(OperationIntent, snapshot["id"])
+            if row is not None:
+                row.status = "reconciliation_required"
+                row.reconciled_at = now
+                row.result = {"reconciled": outcome_label, **details}
+            if snapshot["job_id"] is not None:
+                jr = s.get(RepairJob, snapshot["job_id"])
+                if jr is not None:
+                    jr.status = "uncertain"
+                    jr.error = f"reconciliation_required: {outcome_label}"[:2000]
+            if snapshot["approval_id"] is not None:
+                approvals.mark_uncertain_in_session(
+                    s, int(snapshot["approval_id"]),
+                    {"reconciled": outcome_label, **details},
+                    error=f"reconciliation_required: {outcome_label}",
+                )
+            audit.append(s, ACTOR, "contribution.reconciled", full, {
+                "operation_id": operation_id, "kind": "open_pr",
+                "outcome": outcome_label, **details,
+            })
+        return {
+            "operation_id": operation_id,
+            "status": "reconciliation_required",
+            "outcome": outcome_label,
+            **details,
+        }
+
+    if len(sha_matches) > 1:
+        summaries = [
+            {
+                "number": p.get("number"),
+                "state": str(p.get("state") or "").lower(),
+                "base": str((p.get("base") or {}).get("ref") or ""),
+            }
+            for p in sha_matches
+        ]
+        return _record_ambiguous(
+            "ambiguous_pull_requests",
+            {"candidates": summaries, "expected_base": expected_base},
+        )
+
+    if not sha_matches:
+        if pulls_list:
+            mismatched = [
+                {
+                    "number": p.get("number"),
+                    "state": str(p.get("state") or "").lower(),
+                    "base": str((p.get("base") or {}).get("ref") or ""),
+                    "head_sha": str((p.get("head") or {}).get("sha") or "")[:12],
+                }
+                for p in pulls_list
+            ]
+            return _record_ambiguous("head_sha_mismatch", {"pulls": mismatched})
+
+        with db.session() as s:
+            row = s.get(OperationIntent, snapshot["id"])
+            if row is not None:
+                row.status = "failed"
+                row.reconciled_at = now
+                row.result = {"reconciled": "pr_absent"}
+            if snapshot["job_id"] is not None:
+                job_row = s.get(RepairJob, snapshot["job_id"])
+                if job_row is not None and job_row.status == "uncertain" \
+                        and job_row.branch and job_row.head_sha:
+                    job_row.status = "branch_pushed"
+            audit.append(s, ACTOR, "contribution.reconciled", full, {
+                "operation_id": operation_id, "kind": "open_pr", "outcome": "absent",
+            })
+            if snapshot["approval_id"] is not None:
+                approvals.mark_executed_in_session(
+                    s, int(snapshot["approval_id"]),
+                    {"reconciled": "pr_absent"},
+                    error="reconciled: remote pull request absent",
+                    allow_uncertain=True,
+                )
+        return {"operation_id": operation_id, "status": "failed", "outcome": "pr_absent"}
+
+    matched = sha_matches[0]
+    pr_num = int(matched["number"])
+    pr_url = str(matched.get("html_url") or "")
+    p_state = str(matched.get("state") or "").lower()
+    p_base = str((matched.get("base") or {}).get("ref") or "")
+
+    is_merged: bool | None = None
+    merge_sha = str(matched.get("merge_commit_sha") or "")
+    if "merged" in matched:
+        is_merged = bool(matched.get("merged"))
+    elif "merged_at" in matched:
+        is_merged = bool(matched.get("merged_at"))
+    elif p_state == "open":
+        is_merged = False
+    elif p_state == "closed":
+        detail = await reader.get_json(
+            f"/repos/{quote(owner)}/{quote(name)}/pulls/{pr_num}", allow=(404,)
+        )
+        if isinstance(detail, dict):
+            is_merged = bool(detail.get("merged") or detail.get("merged_at"))
+            merge_sha = str(detail.get("merge_commit_sha") or merge_sha)
+
+    if not p_base or p_base != expected_base:
+        return _record_ambiguous(
+            "wrong_base_branch",
+            {"pr": pr_num, "base": p_base, "expected_base": expected_base},
+        )
+    if is_merged is None or p_state not in ("open", "closed"):
+        return _record_ambiguous(
+            "ambiguous_pr_state",
+            {"pr": pr_num, "state": p_state},
+        )
+
+    if is_merged:
+        with db.session() as s:
+            row = s.get(OperationIntent, snapshot["id"])
+            if row is not None:
+                row.status = "succeeded"
+                row.reconciled_at = now
+                row.result = {
+                    "number": pr_num, "html_url": pr_url,
+                    "state": "closed", "merged": True, "merge_sha": merge_sha,
+                }
+            if snapshot["job_id"] is not None:
+                job_row = s.get(RepairJob, snapshot["job_id"])
+                if job_row is not None:
+                    job_row.status = "merged"
+                    job_row.pr_number = pr_num
+                    job_row.pr_url = pr_url
+                    job_row.merge_sha = merge_sha or job_row.merge_sha
+                    if job_row.finding_id:
+                        f = s.get(ScanFinding, job_row.finding_id)
+                        if f is not None:
+                            f.status = "fixed"
+            audit.append(s, ACTOR, "contribution.reconciled", full, {
+                "operation_id": operation_id, "kind": "open_pr",
+                "outcome": "closed_merged", "pr": pr_num, "merge_sha": merge_sha,
+            })
+            if snapshot["approval_id"] is not None:
+                approvals.mark_executed_in_session(
+                    s, int(snapshot["approval_id"]),
+                    {"number": pr_num, "html_url": pr_url, "merged": True, "merge_sha": merge_sha},
+                    allow_uncertain=True,
+                )
+        return {
+            "operation_id": operation_id, "status": "succeeded",
+            "outcome": "closed_merged", "pr": pr_num, "merge_sha": merge_sha,
+        }
+
+    if p_state == "closed":
+        with db.session() as s:
+            row = s.get(OperationIntent, snapshot["id"])
+            if row is not None:
+                row.status = "failed"
+                row.reconciled_at = now
+                row.result = {
+                    "reconciled": "pr_closed_unmerged", "number": pr_num, "html_url": pr_url,
+                }
+            if snapshot["job_id"] is not None:
+                job_row = s.get(RepairJob, snapshot["job_id"])
+                if job_row is not None and job_row.status == "uncertain" \
+                        and job_row.branch and job_row.head_sha:
+                    job_row.status = "branch_pushed"
+                    job_row.pr_number = None
+                    job_row.error = f"reconciled: remote PR #{pr_num} closed without merge"[:2000]
+            audit.append(s, ACTOR, "contribution.reconciled", full, {
+                "operation_id": operation_id, "kind": "open_pr",
+                "outcome": "pr_closed_unmerged", "pr": pr_num,
+            })
+            if snapshot["approval_id"] is not None:
+                approvals.mark_executed_in_session(
+                    s, int(snapshot["approval_id"]),
+                    {"reconciled": "pr_closed_unmerged", "number": pr_num},
+                    error=f"reconciled: remote pull request #{pr_num} closed without merge",
+                    allow_uncertain=True,
+                )
+        return {
+            "operation_id": operation_id, "status": "failed",
+            "outcome": "pr_closed_unmerged", "pr": pr_num,
+        }
+
+    with db.session() as s:
+        row = s.get(OperationIntent, snapshot["id"])
+        if row is not None:
+            row.status = "succeeded"
+            row.reconciled_at = now
+            row.result = {
+                "number": pr_num, "html_url": pr_url,
+                "state": "open", "base": p_base,
+            }
+        if snapshot["job_id"] is not None:
+            job_row = s.get(RepairJob, snapshot["job_id"])
+            if job_row is not None:
+                job_row.status = "pr_opened"
+                job_row.pr_number = pr_num
+                job_row.pr_url = pr_url
+        audit.append(s, ACTOR, "contribution.reconciled", full, {
+            "operation_id": operation_id, "kind": "open_pr",
+            "outcome": "open", "pr": pr_num,
+        })
+        if snapshot["approval_id"] is not None:
+            approvals.mark_executed_in_session(
+                s, int(snapshot["approval_id"]),
+                {"number": pr_num, "html_url": pr_url},
+                allow_uncertain=True,
+            )
+    return {"operation_id": operation_id, "status": "succeeded", "outcome": "open", "pr": pr_num}
 
 
 async def open_approved_pr(
@@ -1249,6 +1627,7 @@ async def open_approved_pr(
             diff_hash=job.diff_hash,
             intent_operation_id=operation_id,
             intent_job_id=job_id,
+            intent_payload={"base": base},
         )
         if claimed is None:
             raise PolicyViolation(
@@ -1271,6 +1650,7 @@ async def open_approved_pr(
                 parent_sha=parent_sha,
                 commit_sha=job.head_sha,
                 diff_hash=job.diff_hash,
+                payload={"base": base},
             ))
             jr = s.get(RepairJob, job_id)
             if jr is not None:
@@ -1303,15 +1683,46 @@ async def open_approved_pr(
             diff_hash=job.diff_hash,
             claimed_approval_id=claimed_id,
         )
-    except RateLimitExhausted as exc:
+        pr_num = int(pr["number"])
+        pr_url = str(pr["html_url"])
         with db.session() as s:
+            audit_ev = audit.append(s, ACTOR, "repair.pr_opened", full, {
+                "job_id": job_id, "pr": pr_num, "branch": job.branch,
+                "commit_sha": job.head_sha, "approval_id": claimed_id, "risk": risk.tier,
+            })
             ir = s.scalars(
                 select(OperationIntent).where(OperationIntent.operation_id == operation_id)
             ).first()
             if ir is not None:
-                ir.status, ir.error = "failed", str(exc)[:2000]
-        if claimed_id is not None:
-            approvals.requeue_rate_limited(db, claimed_id, str(exc))
+                ir.status = "succeeded"
+                ir.audit_event_id = audit_ev.id
+                ir.result = {"number": pr_num, "html_url": pr_url, "state": "open", "base": base}
+            jr = s.get(RepairJob, job_id)
+            if jr is not None:
+                jr.status = "pr_opened"
+                jr.pr_number = pr_num
+                jr.pr_url = pr_url
+                jr.last_operation_id = operation_id
+            if claimed_id is not None:
+                approvals.mark_executed_in_session(
+                    s, claimed_id, {"number": pr_num, "html_url": pr_url}
+                )
+    except RateLimitExhausted as exc:
+        _record_rate_limited_intent(
+            db,
+            operation_id,
+            approval_id=claimed_id,
+            kind="open_pr",
+            full_name=full,
+            pin=claimed_pin,
+            job_id=job_id,
+            branch=job.branch,
+            commit_sha=job.head_sha,
+            parent_sha=parent_sha,
+            base_sha=job.base_sha,
+            diff_hash=job.diff_hash,
+            error=str(exc),
+        )
         raise
     except GitHubError as exc:
         if exc.status == 0 or exc.status >= 500:
@@ -1321,24 +1732,12 @@ async def open_approved_pr(
             )
             outcome.status, outcome.reasons = "uncertain", [str(exc)]
             return outcome
-        with db.session() as s:
-            ir = s.scalars(
-                select(OperationIntent).where(OperationIntent.operation_id == operation_id)
-            ).first()
-            if ir is not None:
-                ir.status, ir.error = "failed", str(exc)[:2000]
-        if claimed_id is not None:
-            approvals.mark_executed(db, claimed_id, error=str(exc))
+        _record_failed_intent(db, operation_id, approval_id=claimed_id, error=str(exc))
         raise
     except PolicyViolation as exc:
-        with db.session() as s:
-            ir = s.scalars(
-                select(OperationIntent).where(OperationIntent.operation_id == operation_id)
-            ).first()
-            if ir is not None:
-                ir.status, ir.error = "failed", str(exc)[:2000]
-        if claimed_id is not None:
-            approvals.mark_executed(db, claimed_id, error=f"refused by policy: {exc}")
+        _record_failed_intent(
+            db, operation_id, approval_id=claimed_id, error=f"refused by policy: {exc}"
+        )
         raise
     except BaseException as exc:
         _record_uncertain_intent(
@@ -1350,28 +1749,6 @@ async def open_approved_pr(
         outcome.status, outcome.reasons = "uncertain", [str(exc)]
         return outcome
 
-    pr_num = int(pr["number"])
-    pr_url = str(pr["html_url"])
-    with db.session() as s:
-        audit_ev = audit.append(s, ACTOR, "repair.pr_opened", full, {
-            "job_id": job_id, "pr": pr_num, "branch": job.branch,
-            "commit_sha": job.head_sha, "approval_id": claimed_id, "risk": risk.tier,
-        })
-        ir = s.scalars(
-            select(OperationIntent).where(OperationIntent.operation_id == operation_id)
-        ).first()
-        if ir is not None:
-            ir.status = "succeeded"
-            ir.audit_event_id = audit_ev.id
-            ir.result = {"number": pr_num, "html_url": pr_url}
-        jr = s.get(RepairJob, job_id)
-        if jr is not None:
-            jr.status = "pr_opened"
-            jr.pr_number = pr_num
-            jr.pr_url = pr_url
-            jr.last_operation_id = operation_id
-    if claimed_id is not None:
-        approvals.mark_executed(db, claimed_id, {"number": pr_num, "html_url": pr_url})
     outcome.status = "pr_opened"
     outcome.pr_url = pr_url
     outcome.reasons = [f"opened pull request #{pr_num}"]
@@ -1569,15 +1946,47 @@ async def merge_approved_pr(
             diff_hash=diff_hash,
             claimed_approval_id=claimed_id,
         )
-    except RateLimitExhausted as exc:
         with db.session() as s:
+            audit_ev = audit.append(s, ACTOR, "repair.merged", gi.full_name, {
+                "job_id": job_id, "pr": gi.pr_number, "merge_sha": merge_sha,
+                "approved": decision.permission == "approval", "approval_id": claimed_id,
+            })
             ir = s.scalars(
                 select(OperationIntent).where(OperationIntent.operation_id == operation_id)
             ).first()
             if ir is not None:
-                ir.status, ir.error = "failed", str(exc)[:2000]
-        if claimed_id is not None:
-            approvals.requeue_rate_limited(db, claimed_id, str(exc))
+                ir.status = "succeeded"
+                ir.audit_event_id = audit_ev.id
+                ir.result = {"merge_sha": merge_sha, "pr": gi.pr_number}
+            jr = s.get(RepairJob, job_id)
+            if jr is not None:
+                jr.status = "merged"
+                jr.merge_sha = merge_sha
+                jr.last_operation_id = operation_id
+            if finding_id:
+                f_row = s.get(ScanFinding, finding_id)
+                if f_row is not None:
+                    f_row.status = "fixed"
+            if claimed_id is not None:
+                approvals.mark_executed_in_session(
+                    s, claimed_id, {"merged": True, "merge_sha": merge_sha}
+                )
+    except RateLimitExhausted as exc:
+        _record_rate_limited_intent(
+            db,
+            operation_id,
+            approval_id=claimed_id,
+            kind="merge",
+            full_name=full,
+            pin=head_sha,
+            job_id=job_id,
+            branch=gi.branch,
+            commit_sha=head_sha,
+            parent_sha=parent_sha or "",
+            base_sha=base_sha or "",
+            diff_hash=diff_hash or "",
+            error=str(exc),
+        )
         raise
     except GitHubError as exc:
         if exc.status == 0 or exc.status >= 500:
@@ -1587,24 +1996,12 @@ async def merge_approved_pr(
             )
             outcome.status, outcome.reasons = "uncertain", [str(exc)]
             return outcome
-        with db.session() as s:
-            ir = s.scalars(
-                select(OperationIntent).where(OperationIntent.operation_id == operation_id)
-            ).first()
-            if ir is not None:
-                ir.status, ir.error = "failed", str(exc)[:2000]
-        if claimed_id is not None:
-            approvals.mark_executed(db, claimed_id, error=str(exc))
+        _record_failed_intent(db, operation_id, approval_id=claimed_id, error=str(exc))
         raise
     except PolicyViolation as exc:
-        with db.session() as s:
-            ir = s.scalars(
-                select(OperationIntent).where(OperationIntent.operation_id == operation_id)
-            ).first()
-            if ir is not None:
-                ir.status, ir.error = "failed", str(exc)[:2000]
-        if claimed_id is not None:
-            approvals.mark_executed(db, claimed_id, error=f"refused by policy: {exc}")
+        _record_failed_intent(
+            db, operation_id, approval_id=claimed_id, error=f"refused by policy: {exc}"
+        )
         raise
     except BaseException as exc:
         _record_uncertain_intent(
@@ -1616,27 +2013,6 @@ async def merge_approved_pr(
         outcome.status, outcome.reasons = "uncertain", [str(exc)]
         return outcome
 
-    with db.session() as s:
-        audit_ev = audit.append(s, ACTOR, "repair.merged", gi.full_name, {
-            "job_id": job_id, "pr": gi.pr_number, "merge_sha": merge_sha,
-            "approved": decision.permission == "approval", "approval_id": claimed_id,
-        })
-        ir = s.scalars(
-            select(OperationIntent).where(OperationIntent.operation_id == operation_id)
-        ).first()
-        if ir is not None:
-            ir.status = "succeeded"
-            ir.audit_event_id = audit_ev.id
-            ir.result = {"merge_sha": merge_sha, "pr": gi.pr_number}
-        jr = s.get(RepairJob, job_id)
-        if jr is not None:
-            jr.status = "merged"
-            jr.merge_sha = merge_sha
-            jr.last_operation_id = operation_id
-    if finding_id:
-        _set_finding(db, finding_id, "fixed")
-    if claimed_id is not None:
-        approvals.mark_executed(db, claimed_id, {"merged": True, "merge_sha": merge_sha})
     outcome.status, outcome.merge_sha = "merged", merge_sha
     outcome.operation_id = operation_id
     announce(settings, db, job_id, "merged")

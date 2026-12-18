@@ -72,16 +72,33 @@ class Database:
                 "BEFORE UPDATE ON approvals "
                 "WHEN ("
                 "(OLD.status IN ('executed', 'rejected', 'expired', 'failed') "
-                "AND NEW.status IS NOT OLD.status) OR "
+                "AND (NEW.status IS NOT OLD.status OR NEW.executed_at IS NOT OLD.executed_at "
+                "OR NEW.claimed_at IS NOT OLD.claimed_at)) OR "
                 "(OLD.status = 'uncertain' "
                 "AND NEW.status NOT IN ('uncertain', 'executed', 'failed')) OR "
                 "(OLD.status IN ('approved', 'executing') AND NEW.status = 'pending') OR "
-                "(OLD.status = 'executing' AND NEW.status = 'approved' "
-                "AND NEW.claimed_at IS NOT NULL) OR "
-                "(OLD.status != 'pending' AND NEW.expires_at > OLD.expires_at) OR "
-                "(OLD.decided_by IS NOT NULL AND "
-                "(NEW.decided_by IS NOT OLD.decided_by "
-                "OR NEW.decided_at IS NOT OLD.decided_at))"
+                "(OLD.status = 'executing' AND NEW.status = 'executing' "
+                "AND NEW.claimed_at IS NOT OLD.claimed_at) OR "
+                "(OLD.status = 'executing' AND NEW.status = 'approved' AND ("
+                "NEW.claimed_at IS NOT NULL OR NEW.executed_at IS NOT NULL OR "
+                "datetime(OLD.expires_at) IS NULL OR "
+                "datetime(OLD.expires_at) < datetime('now') OR "
+                "EXISTS (SELECT 1 FROM operation_intents oi "
+                "WHERE oi.approval_id = OLD.id AND oi.status != 'failed') OR "
+                "NOT EXISTS (SELECT 1 FROM operation_intents oi "
+                "WHERE oi.approval_id = OLD.id AND oi.status = 'failed' "
+                "AND oi.kind = OLD.kind AND oi.repository = OLD.repository "
+                "AND oi.branch IS OLD.branch AND oi.commit_sha IS OLD.commit_sha "
+                "AND oi.parent_sha IS OLD.parent_sha AND oi.base_sha IS OLD.base_sha "
+                "AND oi.diff_hash IS OLD.diff_hash "
+                "AND LOWER(COALESCE(oi.error, '')) LIKE 'rate_limited:%')"
+                ")) OR "
+                "(datetime(NEW.expires_at) IS NULL OR "
+                "datetime(NEW.expires_at) > datetime(OLD.expires_at) OR "
+                "(datetime(NEW.expires_at) = datetime(OLD.expires_at) AND "
+                "NEW.expires_at > OLD.expires_at)) OR "
+                "(OLD.decided_by IS NOT NULL AND ("
+                "NEW.decided_by IS NOT OLD.decided_by OR NEW.decided_at IS NOT OLD.decided_at))"
                 ") BEGIN "
                 "SELECT RAISE(ABORT, 'invalid approval lifecycle transition'); "
                 "END",
@@ -129,7 +146,7 @@ class Database:
         try:
             yield session
             session.commit()
-        except Exception:
+        except BaseException:
             session.rollback()
             raise
         finally:

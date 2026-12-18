@@ -14,6 +14,7 @@ from typing import Any, cast
 
 from sqlalchemy import select, update
 from sqlalchemy.engine import CursorResult
+from sqlalchemy.orm import Session
 
 from nexus import audit
 from nexus.core.policy.autonomy import APPROVAL_KINDS, MIN_REASON
@@ -333,67 +334,232 @@ def claim_atomic(
         return to_dict(row)
 
 
+def mark_executed_in_session(
+    s: Session,
+    approval_id: int,
+    result: dict[str, Any] | None = None,
+    error: str | None = None,
+    *,
+    allow_uncertain: bool = False,
+) -> None:
+    """Finalize a claimed/uncertain approval inside an existing SQLAlchemy transaction."""
+    row = s.get(Approval, approval_id)
+    if row is None:
+        return
+    if row.status in ("executed", "rejected", "expired", "failed"):
+        raise ApprovalError(
+            f"approval {approval_id} is terminal ({row.status}) and cannot be overwritten"
+        )
+    if row.status == "uncertain" and not allow_uncertain:
+        raise ApprovalError(
+            f"approval {approval_id} is uncertain and requires reconciliation"
+        )
+    row.status = "failed" if error else "executed"
+    row.executed_at = datetime.now(UTC)
+    row.result, row.error = result or {}, (error or None) and error[:2000]
+    audit.append(
+        s,
+        "autonomy",
+        f"approval.{row.status}",
+        row.repository,
+        {"approval_id": row.id, "kind": row.kind, "error": (error or "")[:300] or None},
+    )
+
+
 def mark_executed(db: Database, approval_id: int, result: dict[str, Any] | None = None,
                   error: str | None = None, *, allow_uncertain: bool = False) -> None:
     with db.session() as s:
-        row = s.get(Approval, approval_id)
-        if row is None:
-            return
-        if row.status in ("executed", "rejected", "expired", "failed"):
-            raise ApprovalError(
-                f"approval {approval_id} is terminal ({row.status}) and cannot be overwritten"
-            )
-        if row.status == "uncertain" and not allow_uncertain:
-            raise ApprovalError(
-                f"approval {approval_id} is uncertain and requires reconciliation"
-            )
-        row.status = "failed" if error else "executed"
-        row.executed_at = datetime.now(UTC)
-        row.result, row.error = result or {}, (error or None) and error[:2000]
-        audit.append(s, "autonomy", f"approval.{row.status}", row.repository,
-                     {"approval_id": row.id, "kind": row.kind,
-                      "error": (error or "")[:300] or None})
+        mark_executed_in_session(
+            s, approval_id, result, error=error, allow_uncertain=allow_uncertain
+        )
+
+
+def mark_uncertain_in_session(
+    s: Session,
+    approval_id: int,
+    result: dict[str, Any] | None = None,
+    *,
+    error: str,
+) -> None:
+    """Freeze an approval as uncertain inside an existing SQLAlchemy transaction."""
+    row = s.get(Approval, approval_id)
+    if row is None:
+        return
+    if row.status in ("executed", "rejected", "expired", "failed"):
+        return
+    row.status = "uncertain"
+    row.executed_at = datetime.now(UTC)
+    row.result, row.error = result or {}, error[:2000]
+    audit.append(
+        s,
+        "autonomy",
+        "approval.uncertain",
+        row.repository,
+        {"approval_id": row.id, "kind": row.kind, "error": error[:300]},
+    )
 
 
 def mark_uncertain(db: Database, approval_id: int, result: dict[str, Any] | None = None,
                    *, error: str) -> None:
     """Freeze an approval whose external effect timed out or is unknown; never auto-reused."""
     with db.session() as s:
-        row = s.get(Approval, approval_id)
-        if row is None:
-            return
-        if row.status in ("executed", "rejected", "expired", "failed"):
-            return
-        row.status = "uncertain"
-        row.executed_at = datetime.now(UTC)
-        row.result, row.error = result or {}, error[:2000]
-        audit.append(s, "autonomy", "approval.uncertain", row.repository,
-                     {"approval_id": row.id, "kind": row.kind,
-                      "error": error[:300]})
+        mark_uncertain_in_session(s, approval_id, result, error=error)
 
 
-def requeue_rate_limited(db: Database, approval_id: int, reason: str) -> None:
-    """Return an explicitly rate-limited claim (no remote effect occurred) to `approved`."""
-    now = datetime.now(UTC)
-    with db.session() as s:
-        row = s.get(Approval, approval_id)
-        if row is None or row.status != "executing":
-            return
-        active_intent = s.scalars(select(OperationIntent).where(
+def requeue_rate_limited_in_session(
+    s: Session,
+    approval_id: int,
+    reason: str,
+    *,
+    kind: str | None = None,
+    repository: str | None = None,
+    pin: str | None = None,
+    subject_id: int | None = None,
+    branch: str | None = None,
+    commit_sha: str | None = None,
+    parent_sha: str | None = None,
+    base_sha: str | None = None,
+    diff_hash: str | None = None,
+    operation_id: str | None = None,
+    now: datetime | None = None,
+) -> str:
+    """Return an explicitly rate-limited claim to `approved` inside an existing transaction.
+
+    Verifies expiry, approval binding, and OperationIntent state (`failed` with `rate_limited:`
+    marker, never `succeeded` / `uncertain` / `reconciliation_required`).
+    """
+    ts = now or datetime.now(UTC)
+    row = s.get(Approval, approval_id)
+    if row is None or row.status != "executing":
+        return row.status if row is not None else "missing"
+
+    if kind is not None and row.kind != kind:
+        raise ApprovalError(f"approval {approval_id} kind mismatch ({row.kind!r} != {kind!r})")
+    if repository is not None and row.repository != repository.strip().lower():
+        raise ApprovalError(f"approval {approval_id} repository mismatch")
+    if pin is not None and row.pin != pin:
+        raise ApprovalError(f"approval {approval_id} pin mismatch")
+    if any(
+        x is not None
+        for x in (subject_id, branch, commit_sha, parent_sha, base_sha, diff_hash)
+    ) and not _bindings_match(
+        row,
+        subject_id=subject_id,
+        branch=branch,
+        commit_sha=commit_sha,
+        parent_sha=parent_sha,
+        base_sha=base_sha,
+        diff_hash=diff_hash,
+    ):
+        raise ApprovalError(f"approval {approval_id} target binding mismatch on requeue")
+
+    if row.expires_at < ts:
+        blocking_intent = s.scalars(select(OperationIntent).where(
             OperationIntent.approval_id == approval_id,
             OperationIntent.status.in_(("succeeded", "uncertain", "reconciliation_required")),
         ).limit(1)).first()
-        if active_intent is not None:
+        if blocking_intent is not None:
             raise ApprovalError(
-                f"approval {approval_id} has {active_intent.status} intent and cannot be requeued"
+                f"approval {approval_id} has {blocking_intent.status} intent "
+                "and cannot expire/requeue"
             )
-        if row.expires_at < now:
-            _expire(s, row)
-            return
-        row.status = "approved"
-        row.claimed_at = None
-        audit.append(s, "autonomy", "approval.rate_limited_requeued", row.repository,
-                     {"approval_id": row.id, "kind": row.kind, "reason": reason[:300]})
+        _expire(s, row)
+        return "expired"
+
+    intents = list(s.scalars(select(OperationIntent).where(
+        OperationIntent.approval_id == approval_id,
+    ).order_by(OperationIntent.id.desc())))
+    if not intents:
+        raise ApprovalError(
+            f"approval {approval_id} has no tracked OperationIntent; refusing blind requeue"
+        )
+    non_failed = [it for it in intents if it.status != "failed"]
+    if operation_id is not None:
+        target_intent = next((it for it in intents if it.operation_id == operation_id), None)
+        if target_intent is None:
+            raise ApprovalError(
+                f"operation_id {operation_id!r} is not bound to approval {approval_id}"
+            )
+        if any(it.operation_id != operation_id and it.status != "failed" for it in intents):
+            raise ApprovalError(
+                f"approval {approval_id} has another active/uncertain OperationIntent"
+            )
+        if target_intent.status in ("succeeded", "uncertain", "reconciliation_required"):
+            raise ApprovalError(
+                f"approval {approval_id} has {target_intent.status} intent and cannot be requeued"
+            )
+        if target_intent.status == "executing":
+            target_intent.status = "failed"
+            target_intent.error = f"rate_limited: {reason}"[:2000]
+        elif not str(target_intent.error or "").lower().startswith("rate_limited:"):
+            raise ApprovalError(
+                f"approval {approval_id} intent failed for non-rate-limit reason; cannot requeue"
+            )
+    else:
+        if non_failed:
+            raise ApprovalError(
+                f"approval {approval_id} has {non_failed[0].status} intent and cannot be requeued"
+            )
+        latest = intents[0]
+        if not str(latest.error or "").lower().startswith("rate_limited:"):
+            raise ApprovalError(
+                f"approval {approval_id} failed for non-rate-limit reason; cannot requeue"
+            )
+
+    s.flush()
+    row.status = "approved"
+    row.claimed_at = None
+    row.executed_at = None
+    audit.append(
+        s,
+        "autonomy",
+        "approval.rate_limited_requeued",
+        row.repository,
+        {
+            "approval_id": row.id,
+            "kind": row.kind,
+            "operation_id": operation_id,
+            "reason": reason[:300],
+        },
+    )
+    return "approved"
+
+
+def requeue_rate_limited(
+    db: Database,
+    approval_id: int,
+    reason: str,
+    *,
+    kind: str | None = None,
+    repository: str | None = None,
+    pin: str | None = None,
+    subject_id: int | None = None,
+    branch: str | None = None,
+    commit_sha: str | None = None,
+    parent_sha: str | None = None,
+    base_sha: str | None = None,
+    diff_hash: str | None = None,
+    operation_id: str | None = None,
+    now: datetime | None = None,
+) -> str:
+    """Return an explicitly rate-limited claim (no remote effect occurred) to `approved`."""
+    with db.session() as s:
+        return requeue_rate_limited_in_session(
+            s,
+            approval_id,
+            reason,
+            kind=kind,
+            repository=repository,
+            pin=pin,
+            subject_id=subject_id,
+            branch=branch,
+            commit_sha=commit_sha,
+            parent_sha=parent_sha,
+            base_sha=base_sha,
+            diff_hash=diff_hash,
+            operation_id=operation_id,
+            now=now,
+        )
 
 
 def list_approvals(db: Database, status: str | None = None,

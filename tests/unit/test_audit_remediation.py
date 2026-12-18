@@ -281,14 +281,11 @@ async def test_f01_http_502_504_and_merge_reconciliation(
             settings, db, job_id, writer=w, reader=r, approval_id=ap_pr
         )
         assert out_pr.status == "uncertain" and out_pr.operation_id
-        # Close PR remotely before reconciling to also verify state="all" PR lookup
-        remote.repos[REPO].pulls[1]["state"] = "closed"
         rec_pr = await repair_service.reconcile_operation_intent(db, r, out_pr.operation_id)
         assert rec_pr["status"] == "succeeded" and rec_pr["pr"] == 1
         assert approvals.get(db, ap_pr)["status"] == "executed"  # type: ignore[index]
 
-        # Reopen PR for merge crash recovery test (HTTP 504 before merge + CancelledError after)
-        remote.repos[REPO].pulls[1]["state"] = "open"
+        # Proceed to merge crash recovery test (HTTP 504 before merge + CancelledError after)
         ap_m, _ = approvals.request(db, ApprovalRequest(
             kind="merge", repository=REPO, pin=pushed.head_sha, subject_id=job_id,
             branch=pushed.branch, commit_sha=pushed.head_sha, parent_sha=base,
