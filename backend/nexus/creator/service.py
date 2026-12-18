@@ -320,6 +320,7 @@ def _record_create_failed(
             if idea is not None and idea.status == "proposed":
                 idea.status = "rejected"
                 idea.error = error[:2000]
+        s.flush()
         if approval_id is not None:
             approvals.mark_executed_in_session(s, approval_id, error=error)
 
@@ -592,6 +593,7 @@ async def create_project(
                     "scaffolded": True,
                     "stage": "succeeded",
                 }
+            s.flush()
             approvals.mark_executed_in_session(
                 s,
                 claimed_approval_id,
@@ -628,7 +630,7 @@ async def create_project(
             _finalize_early_failure(f"rate_limited: {exc}")
         raise
     except PolicyViolation as exc:
-        if repo_create_attempted and op_id is not None:
+        if repo_create_attempted and op_id is not None and full:
             _record_create_uncertain(
                 db,
                 op_id,
@@ -646,7 +648,7 @@ async def create_project(
             _finalize_early_failure(f"refused by policy: {exc}")
         raise
     except CreatorError as exc:
-        if repo_create_attempted and op_id is not None:
+        if repo_create_attempted and op_id is not None and full:
             _record_create_uncertain(
                 db,
                 op_id,
@@ -661,10 +663,11 @@ async def create_project(
                 },
             )
         else:
-            _finalize_early_failure(str(exc), reject_idea=op_id is not None)
+            _finalize_early_failure(str(exc), reject_idea=op_id is not None and bool(full))
         raise
     except GitHubError as exc:
-        if (repo_create_attempted or exc.status == 0 or exc.status >= 500) and op_id is not None:
+        if (repo_create_attempted or exc.status == 0 or exc.status >= 500) and op_id is not None \
+                and full:
             _record_create_uncertain(
                 db,
                 op_id,
@@ -682,7 +685,7 @@ async def create_project(
             _finalize_early_failure(f"GitHub HTTP {exc.status}: {exc}")
         raise
     except BaseException as exc:
-        if op_id is not None and full:
+        if repo_create_attempted and op_id is not None and full:
             _record_create_uncertain(
                 db,
                 op_id,
@@ -698,9 +701,48 @@ async def create_project(
             )
         else:
             _finalize_early_failure(
-                f"interrupted before execution ({exc.__class__.__name__}): {exc}"
+                f"create_repo failed before execution ({exc.__class__.__name__}): {exc}"
             )
         raise
+
+
+def _persisted_create_outcome(
+    db: Database,
+    *,
+    operation_id: str,
+    approval_id: int,
+    full_name: str,
+    reason: str,
+) -> dict[str, Any]:
+    """Build an outcome whose top-level status reflects the persisted OperationIntent/Approval."""
+    with db.session() as s:
+        ir = s.scalars(
+            select(OperationIntent).where(OperationIntent.operation_id == operation_id)
+        ).first()
+        ap = s.get(Approval, approval_id)
+        intent_status = ir.status if ir is not None else None
+        ap_status = ap.status if ap is not None else None
+        commit_sha = ir.commit_sha if ir is not None else None
+        repo_name = (ir.repository if ir is not None and ir.repository else full_name) or full_name
+
+    if intent_status in ("uncertain", "reconciliation_required") or ap_status == "uncertain":
+        status = "uncertain"
+    elif intent_status == "failed" or ap_status == "failed":
+        status = "failed"
+    elif intent_status == "succeeded" and ap_status == "executed":
+        status = "created"
+    else:
+        status = "uncertain"
+    return {
+        "status": status,
+        "operation_id": operation_id,
+        "approval_id": approval_id,
+        "repository": repo_name,
+        "intent_status": intent_status,
+        "approval_status": ap_status,
+        **({"commit_sha": commit_sha} if commit_sha else {}),
+        "reasons": [reason],
+    }
 
 
 async def create_approved_project(
@@ -799,21 +841,14 @@ async def create_approved_project(
             operation_id=operation_id,
         )
     except RateLimitExhausted as exc:
-        with db.session() as s:
-            ir = s.scalars(
-                select(OperationIntent).where(OperationIntent.operation_id == operation_id)
-            ).first()
-            became_uncertain = ir is not None and ir.status == "uncertain"
-        if became_uncertain:
-            return {
-                "status": "uncertain",
-                "operation_id": operation_id,
-                "approval_id": approval_id,
-                "repository": full,
-                "reasons": [str(exc)],
-            }
+        out = _persisted_create_outcome(
+            db, operation_id=operation_id, approval_id=approval_id,
+            full_name=full, reason=str(exc),
+        )
+        if out["status"] == "uncertain":
+            return out
         raise
-    except (asyncio.CancelledError, KeyboardInterrupt, PolicyViolation, CreatorError):
+    except (asyncio.CancelledError, KeyboardInterrupt, PolicyViolation, CreatorError) as exc:
         with db.session() as s:
             ir_chk = s.scalars(
                 select(OperationIntent).where(OperationIntent.operation_id == operation_id)
@@ -824,32 +859,37 @@ async def create_approved_project(
                 db,
                 operation_id,
                 approval_id=approval_id,
-                error="create_repo aborted cleanly before remote write",
+                error=f"create_repo aborted before remote write ({exc.__class__.__name__})",
             )
         raise
     except GitHubError as exc:
-        with db.session() as s:
-            ir = s.scalars(
-                select(OperationIntent).where(OperationIntent.operation_id == operation_id)
-            ).first()
-            is_uncertain = ir is not None and ir.status in ("uncertain", "reconciliation_required")
-        if is_uncertain or exc.status == 0 or exc.status >= 500:
-            return {
-                "status": "uncertain",
-                "operation_id": operation_id,
-                "approval_id": approval_id,
-                "repository": full,
-                "reasons": [str(exc)],
-            }
+        out = _persisted_create_outcome(
+            db, operation_id=operation_id, approval_id=approval_id,
+            full_name=full, reason=str(exc),
+        )
+        if out["status"] == "uncertain":
+            return out
         raise
     except Exception as exc:
-        return {
-            "status": "uncertain",
-            "operation_id": operation_id,
-            "approval_id": approval_id,
-            "repository": full,
-            "reasons": [f"interrupted create_repo ({exc.__class__.__name__}): {exc}"],
-        }
+        with db.session() as s:
+            ir_chk = s.scalars(
+                select(OperationIntent).where(OperationIntent.operation_id == operation_id)
+            ).first()
+            still_executing = ir_chk is not None and ir_chk.status == "executing"
+        if still_executing:
+            _record_create_failed(
+                db,
+                operation_id,
+                approval_id=approval_id,
+                error=f"create_repo failed before execution ({exc.__class__.__name__}): {exc}",
+            )
+        return _persisted_create_outcome(
+            db,
+            operation_id=operation_id,
+            approval_id=approval_id,
+            full_name=full,
+            reason=f"{exc.__class__.__name__}: {exc}",
+        )
 
     commit_sha: str | None = None
     with db.session() as s:

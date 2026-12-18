@@ -275,8 +275,21 @@ async def test_writer_refuses_pr_without_matching_approval(tmp_path: Path,
         approvals.decide(db, approval_id, "approve", "test", "reviewed it")
         with pytest.raises(PolicyViolation, match="approval"):
             await w.open_pull_request(FIXTURE, "nexus/fix/a", "main", "t", "b", pin="wrong-sha")
+        # Merely 'approved' without an atomic claim & OperationIntent must still fail closed.
+        with pytest.raises(PolicyViolation, match="approval"):
+            await w.open_pull_request(FIXTURE, "nexus/fix/a", "main", "t", "b",
+                                      pin=c.sha, head_sha=c.sha)
+        claimed = approvals.claim_atomic(
+            db, approval_id, kind="open_pr", repository=FIXTURE,
+            pin=c.sha, branch="nexus/fix/a", commit_sha=c.sha,
+            intent_operation_id="op-writer-pr-approval-test",
+        )
+        assert claimed is not None and claimed["id"] == approval_id
+        with pytest.raises(PolicyViolation, match="approval"):
+            await w.open_pull_request(FIXTURE, "nexus/fix/a", "main", "t", "b",
+                                      pin="wrong-sha", claimed_approval_id=claimed["id"])
         await w.open_pull_request(FIXTURE, "nexus/fix/a", "main", "t", "b",
-                                  pin=c.sha, head_sha=c.sha)
+                                  pin=c.sha, head_sha=c.sha, claimed_approval_id=claimed["id"])
         with pytest.raises(PolicyViolation, match="approval"):
             await w.merge_pull_request(FIXTURE, 1, c.sha, "merge")
 

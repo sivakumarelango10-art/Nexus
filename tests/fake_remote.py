@@ -8,6 +8,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass, field
+from pathlib import PurePosixPath
 from typing import Any
 from urllib.parse import unquote
 
@@ -26,6 +27,7 @@ class Repo:
     refs: dict[str, str] = field(default_factory=dict)
     commits: dict[str, dict[str, Any]] = field(default_factory=dict)
     trees: dict[str, dict[str, str]] = field(default_factory=dict)
+    tree_entries: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     pulls: dict[int, dict[str, Any]] = field(default_factory=dict)
     workflows: int = 0
     check_runs: list[dict[str, Any]] = field(default_factory=list)
@@ -158,19 +160,44 @@ class FakeRemote:
                 "message": c.get("message", ""),
             })
         if method == "GET" and (g := re.match(r"^/git/trees/(\w+)$", rest)):
-            files = repo.trees[g.group(1)]
+            tsha = g.group(1)
+            if tsha in repo.tree_entries:
+                return httpx.Response(200, json={
+                    "sha": tsha,
+                    "truncated": False,
+                    "tree": repo.tree_entries[tsha],
+                })
+            if tsha not in repo.trees:
+                return httpx.Response(404, json={"message": "Not Found"})
+            files = repo.trees[tsha]
+            dirs: set[str] = set()
+            for p in files:
+                parent = PurePosixPath(p).parent
+                while str(parent) not in ("", "."):
+                    dirs.add(str(parent))
+                    parent = parent.parent
+            entries: list[dict[str, Any]] = [
+                {
+                    "path": d,
+                    "mode": "040000",
+                    "type": "tree",
+                    "sha": _sha("dir", d),
+                }
+                for d in sorted(dirs)
+            ]
+            entries.extend(
+                {
+                    "path": p,
+                    "mode": "100644",
+                    "type": "blob",
+                    "sha": _sha("blob", txt),
+                }
+                for p, txt in sorted(files.items())
+            )
             return httpx.Response(200, json={
-                "sha": g.group(1),
+                "sha": tsha,
                 "truncated": False,
-                "tree": [
-                    {
-                        "path": p,
-                        "mode": "100644",
-                        "type": "blob",
-                        "sha": _sha("blob", txt),
-                    }
-                    for p, txt in sorted(files.items())
-                ],
+                "tree": entries,
             })
         if method == "POST" and rest == "/git/blobs":
             content = base64.b64decode(body["content"]).decode()

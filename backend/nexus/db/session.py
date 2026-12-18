@@ -10,6 +10,11 @@ from sqlalchemy import Engine, create_engine, event, inspect, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from nexus.db.models import Base
+from nexus.db.validators import (
+    sql_nonempty_text_expr,
+    sql_valid_actor_expr,
+    sql_valid_timestamp_expr,
+)
 
 
 def _sqlite_path(url: str) -> Path | None:
@@ -47,7 +52,50 @@ class Database:
             "WHERE branch IS NOT NULL AND status IN "
             "('pending', 'executing', 'uncertain', 'reconciliation_required')",
         )
+        val_decided_by_new = sql_valid_actor_expr("NEW.decided_by")
+        val_decided_by_old = sql_valid_actor_expr("OLD.decided_by")
+        val_decided_at_new = sql_valid_timestamp_expr("NEW.decided_at")
+        val_decided_at_old = sql_valid_timestamp_expr("OLD.decided_at")
+        val_expires_at_new = sql_valid_timestamp_expr("NEW.expires_at")
+        val_expires_at_old = sql_valid_timestamp_expr("OLD.expires_at")
+        val_claimed_at_new = sql_valid_timestamp_expr("NEW.claimed_at")
+        val_claimed_at_old = sql_valid_timestamp_expr("OLD.claimed_at")
+        val_executed_at_new = sql_valid_timestamp_expr("NEW.executed_at")
+        val_reason_new = sql_nonempty_text_expr("NEW.reason")
+        val_error_new = sql_nonempty_text_expr("NEW.error")
+        val_op_id_new = sql_valid_actor_expr("NEW.operation_id")
+        val_repo_new = sql_valid_actor_expr("NEW.repository")
+
         triggers: tuple[tuple[str, str], ...] = (
+            (
+                "trg_approvals_insert_guard",
+                "CREATE TRIGGER trg_approvals_insert_guard "
+                "BEFORE INSERT ON approvals "
+                "WHEN ("
+                "NEW.kind NOT IN ('open_pr', 'merge', 'create_repo') OR "
+                "NEW.status NOT IN ('pending', 'approved', 'executing', 'executed', "
+                "'rejected', 'expired', 'failed', 'uncertain') OR "
+                f"NOT {val_expires_at_new} OR "
+                "(NEW.status = 'pending' AND ("
+                "NEW.decided_by IS NOT NULL OR NEW.decided_at IS NOT NULL "
+                "OR NEW.claimed_at IS NOT NULL OR NEW.executed_at IS NOT NULL)) OR "
+                "(NEW.status IN ('approved', 'rejected') AND ("
+                f"NOT {val_decided_by_new} OR NOT {val_decided_at_new} "
+                f"OR NOT {val_reason_new} "
+                "OR NEW.claimed_at IS NOT NULL OR NEW.executed_at IS NOT NULL)) OR "
+                "(NEW.status = 'executing' AND ("
+                f"NOT {val_decided_by_new} OR NOT {val_decided_at_new} "
+                f"OR NOT {val_reason_new} "
+                f"OR NOT {val_claimed_at_new} OR NEW.executed_at IS NOT NULL)) OR "
+                "(NEW.status IN ('executed', 'failed', 'uncertain') AND ("
+                f"NOT {val_decided_by_new} OR NOT {val_decided_at_new} "
+                f"OR NOT {val_reason_new} "
+                f"OR NOT {val_executed_at_new})) OR "
+                f"(NEW.status = 'failed' AND NOT {val_error_new})"
+                ") BEGIN "
+                "SELECT RAISE(ABORT, 'invalid approval initial state'); "
+                "END",
+            ),
             (
                 "trg_approvals_immutable_pins",
                 "CREATE TRIGGER trg_approvals_immutable_pins "
@@ -68,7 +116,7 @@ class Database:
             ),
             (
                 "trg_approvals_immutable_lifecycle",
-                "CREATE TRIGGER trg_approvals_immutable_lifecycle "
+                "CREATE TRIGGER trg_approvals_immutable_lifecycle "  # noqa: S608
                 "BEFORE UPDATE ON approvals "
                 "WHEN ("
                 "(NEW.status NOT IN ('pending', 'approved', 'executing', 'executed', "
@@ -83,14 +131,22 @@ class Database:
                 "OR NEW.claimed_at IS NOT OLD.claimed_at "
                 "OR NEW.decided_by IS NOT OLD.decided_by "
                 "OR NEW.decided_at IS NOT OLD.decided_at "
-                "OR (NEW.status IN ('executed', 'failed') AND NEW.executed_at IS NULL))) OR "
+                f"OR (NEW.status = 'failed' AND (NOT {val_executed_at_new} "
+                f"OR NOT {val_error_new})) "
+                f"OR (NEW.status = 'executed' AND (NOT {val_executed_at_new} "
+                "OR (EXISTS (SELECT 1 FROM operation_intents oi WHERE oi.approval_id = OLD.id) "
+                "AND (EXISTS (SELECT 1 FROM operation_intents oi WHERE oi.approval_id = OLD.id "
+                "AND oi.status IN ("
+                "'pending', 'executing', 'uncertain', 'reconciliation_required')) "
+                "OR NOT EXISTS (SELECT 1 FROM operation_intents oi WHERE oi.approval_id = OLD.id "
+                "AND oi.status = 'succeeded'))))))) OR "
                 "(OLD.status = 'pending' AND ("
                 "NEW.status NOT IN ('pending', 'approved', 'rejected', 'expired') OR "
+                "OLD.claimed_at IS NOT NULL OR OLD.executed_at IS NOT NULL OR "
                 "(NEW.status IN ('approved', 'rejected') AND ("
-                "NEW.decided_by IS NULL "
-                "OR length(trim(NEW.decided_by, ' ' || char(9) || char(10) || char(13))) = 0 "
-                "OR datetime(NEW.decided_at) IS NULL OR NEW.claimed_at IS NOT NULL "
-                "OR NEW.executed_at IS NOT NULL)) OR "
+                f"NOT {val_decided_by_new} OR NOT {val_decided_at_new} "
+                f"OR NOT {val_reason_new} "
+                "OR NEW.claimed_at IS NOT NULL OR NEW.executed_at IS NOT NULL)) OR "
                 "(NEW.status = 'expired' AND ("
                 "NEW.claimed_at IS NOT NULL OR NEW.executed_at IS NOT NULL)) OR "
                 "(NEW.status = 'pending' AND ("
@@ -100,17 +156,15 @@ class Database:
                 "(OLD.status = 'approved' AND ("
                 "NEW.status NOT IN ('approved', 'executing', 'failed', 'expired') OR "
                 "(NEW.status = 'executing' AND ("
-                "OLD.decided_by IS NULL "
-                "OR length(trim(OLD.decided_by, ' ' || char(9) || char(10) || char(13))) = 0 "
-                "OR datetime(OLD.decided_at) IS NULL OR NEW.claimed_at IS NULL "
-                "OR NEW.executed_at IS NOT NULL OR datetime(OLD.expires_at) IS NULL "
-                "OR datetime(OLD.expires_at) < datetime('now'))) OR "
+                f"NOT {val_decided_by_old} OR NOT {val_decided_at_old} "
+                f"OR NOT {val_claimed_at_new} OR NEW.executed_at IS NOT NULL "
+                f"OR NOT {val_expires_at_old} OR datetime(OLD.expires_at) < datetime('now') "
+                "OR EXISTS (SELECT 1 FROM operation_intents oi "
+                "WHERE oi.approval_id = OLD.id AND oi.status IN "
+                "('pending', 'succeeded', 'uncertain', 'reconciliation_required')))) OR "
                 "(NEW.status = 'failed' AND ("
-                "OLD.decided_by IS NULL "
-                "OR length(trim(OLD.decided_by, ' ' || char(9) || char(10) || char(13))) = 0 "
-                "OR datetime(OLD.decided_at) IS NULL OR NEW.executed_at IS NULL "
-                "OR NEW.error IS NULL "
-                "OR length(trim(NEW.error, ' ' || char(9) || char(10) || char(13))) = 0)) OR "
+                f"NOT {val_decided_by_old} OR NOT {val_decided_at_old} "
+                f"OR NOT {val_executed_at_new} OR NOT {val_error_new})) OR "
                 "(NEW.status = 'expired' AND ("
                 "NEW.claimed_at IS NOT NULL OR NEW.executed_at IS NOT NULL)) OR "
                 "(NEW.status = 'approved' AND ("
@@ -119,23 +173,39 @@ class Database:
                 "(OLD.status = 'executing' AND ("
                 "NEW.status NOT IN ("
                 "'executing', 'executed', 'failed', 'uncertain', 'expired', 'approved') OR "
+                f"NOT {val_decided_by_old} OR NOT {val_decided_at_old} OR "
                 "(NEW.status = 'executing' AND ("
-                "OLD.claimed_at IS NULL OR NEW.claimed_at IS NOT OLD.claimed_at "
+                f"NOT {val_claimed_at_old} OR NEW.claimed_at IS NOT OLD.claimed_at "
                 "OR NEW.executed_at IS NOT NULL)) OR "
-                "(NEW.status IN ('executed', 'failed') AND ("
-                "NEW.claimed_at IS NOT OLD.claimed_at OR NEW.executed_at IS NULL)) OR "
+                "(NEW.status = 'executed' AND ("
+                f"NOT {val_claimed_at_old} OR NEW.claimed_at IS NOT OLD.claimed_at "
+                f"OR NOT {val_executed_at_new} "
+                "OR EXISTS (SELECT 1 FROM operation_intents oi "
+                "WHERE oi.approval_id = OLD.id "
+                "AND oi.status IN ('uncertain', 'reconciliation_required')) "
+                "OR (EXISTS (SELECT 1 FROM operation_intents oi "
+                "WHERE oi.approval_id = OLD.id) "
+                "AND NOT EXISTS (SELECT 1 FROM operation_intents oi "
+                "WHERE oi.approval_id = OLD.id "
+                "AND oi.status IN ('executing', 'succeeded'))))) OR "
+                "(NEW.status = 'failed' AND ("
+                f"NOT {val_claimed_at_old} OR NEW.claimed_at IS NOT OLD.claimed_at "
+                f"OR NOT {val_executed_at_new} OR NOT {val_error_new} "
+                "OR EXISTS (SELECT 1 FROM operation_intents oi "
+                "WHERE oi.approval_id = OLD.id AND oi.status = 'succeeded'))) OR "
                 "(NEW.status = 'uncertain' AND ("
-                "OLD.claimed_at IS NULL OR NEW.claimed_at IS NOT OLD.claimed_at)) OR "
+                f"NOT {val_claimed_at_old} OR NEW.claimed_at IS NOT OLD.claimed_at "
+                f"OR (NEW.executed_at IS NOT NULL AND NOT {val_executed_at_new}))) OR "
                 "(NEW.status = 'expired' AND ("
-                "(datetime(OLD.expires_at) IS NOT NULL "
-                "AND datetime(OLD.expires_at) >= datetime('now')) "
+                f"NOT {val_claimed_at_old} OR "
+                f"({val_expires_at_old} AND datetime(OLD.expires_at) >= datetime('now')) "
                 "OR NEW.claimed_at IS NOT OLD.claimed_at OR NEW.executed_at IS NOT NULL "
                 "OR EXISTS (SELECT 1 FROM operation_intents oi "
                 "WHERE oi.approval_id = OLD.id "
                 "AND oi.status IN ('succeeded', 'uncertain', 'reconciliation_required')))) OR "
                 "(NEW.status = 'approved' AND ("
                 "NEW.claimed_at IS NOT NULL OR NEW.executed_at IS NOT NULL OR "
-                "datetime(OLD.expires_at) IS NULL OR "
+                f"NOT {val_expires_at_old} OR "
                 "datetime(OLD.expires_at) < datetime('now') OR "
                 "EXISTS (SELECT 1 FROM operation_intents oi "
                 "WHERE oi.approval_id = OLD.id AND oi.status != 'failed') OR "
@@ -147,7 +217,7 @@ class Database:
                 "AND oi.diff_hash IS OLD.diff_hash "
                 "AND LOWER(COALESCE(oi.error, '')) LIKE 'rate_limited:%')"
                 ")))) OR "
-                "(datetime(NEW.expires_at) IS NULL OR "
+                f"(NOT {val_expires_at_new} OR "
                 "datetime(NEW.expires_at) > datetime(OLD.expires_at) OR "
                 "(datetime(NEW.expires_at) = datetime(OLD.expires_at) AND "
                 "NEW.expires_at > OLD.expires_at)) OR "
@@ -163,6 +233,55 @@ class Database:
                 "BEFORE DELETE ON approvals "
                 "BEGIN "
                 "SELECT RAISE(ABORT, 'approval history cannot be deleted'); "
+                "END",
+            ),
+            (
+                "trg_operation_intents_insert_guard",
+                "CREATE TRIGGER trg_operation_intents_insert_guard "  # noqa: S608
+                "BEFORE INSERT ON operation_intents "
+                "WHEN ("
+                "NEW.kind NOT IN ('branch_push', 'open_pr', 'merge', 'create_repo') OR "
+                "NEW.status NOT IN ('pending', 'executing', 'succeeded', 'failed', "
+                "'uncertain', 'reconciliation_required') OR "
+                f"NOT {val_op_id_new} OR NOT {val_repo_new} OR "
+                "(NEW.approval_id IS NOT NULL AND NOT EXISTS ("
+                "SELECT 1 FROM approvals a WHERE a.id = NEW.approval_id "
+                "AND a.kind = NEW.kind "
+                "AND LOWER(a.repository) = LOWER(NEW.repository) "
+                "AND (NEW.kind = 'create_repo' OR ("
+                "a.subject_id IS NEW.job_id "
+                "AND a.branch IS NEW.branch "
+                "AND a.commit_sha IS NEW.commit_sha "
+                "AND a.parent_sha IS NEW.parent_sha "
+                "AND a.base_sha IS NEW.base_sha "
+                "AND a.diff_hash IS NEW.diff_hash)))) OR "
+                "(NEW.approval_id IS NOT NULL AND NEW.status IN ('pending', 'executing') "
+                "AND NOT EXISTS ("
+                "SELECT 1 FROM approvals a WHERE a.id = NEW.approval_id "
+                "AND a.status IN ('approved', 'executing')))"
+                ") BEGIN "
+                "SELECT RAISE(ABORT, 'invalid operation intent association'); "
+                "END",
+            ),
+            (
+                "trg_operation_intents_immutable_bindings",
+                "CREATE TRIGGER trg_operation_intents_immutable_bindings "
+                "BEFORE UPDATE ON operation_intents "
+                "WHEN ("
+                "NEW.operation_id IS NOT OLD.operation_id OR "
+                "NEW.kind IS NOT OLD.kind OR "
+                "NEW.repository IS NOT OLD.repository OR "
+                "(OLD.approval_id IS NOT NULL AND NEW.approval_id IS NOT OLD.approval_id) OR "
+                "(OLD.job_id IS NOT NULL AND NEW.job_id IS NOT OLD.job_id) OR "
+                "(OLD.branch IS NOT NULL AND NEW.branch IS NOT OLD.branch) OR "
+                "(OLD.base_sha IS NOT NULL AND NEW.base_sha IS NOT OLD.base_sha) OR "
+                "(OLD.parent_sha IS NOT NULL AND NEW.parent_sha IS NOT OLD.parent_sha) OR "
+                "(OLD.diff_hash IS NOT NULL AND NEW.diff_hash IS NOT OLD.diff_hash) OR "
+                "(OLD.commit_sha IS NOT NULL AND NEW.commit_sha IS NOT OLD.commit_sha) OR "
+                "NEW.status NOT IN ('pending', 'executing', 'succeeded', 'failed', "
+                "'uncertain', 'reconciliation_required')"
+                ") BEGIN "
+                "SELECT RAISE(ABORT, 'operation intent bindings are immutable'); "
                 "END",
             ),
         )

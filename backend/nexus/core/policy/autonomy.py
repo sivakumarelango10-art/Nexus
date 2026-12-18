@@ -44,6 +44,11 @@ from nexus.db.models import (
     SystemState,
 )
 from nexus.db.session import Database
+from nexus.db.validators import (
+    is_valid_actor_identifier,
+    is_valid_canonical_timestamp,
+    parse_canonical_timestamp,
+)
 
 MODES: dict[int, str] = {1: "observe", 2: "analyze", 3: "assist", 4: "controlled", 5: "full"}
 MODE_SUMMARY: dict[int, str] = {
@@ -559,19 +564,43 @@ class AutonomyPolicy:
                     Approval.pin == pin,
                     Approval.status == "executing",
                     Approval.decided_by.is_not(None),
-                    func.length(func.trim(Approval.decided_by, " \t\n\r")) > 0,
+                    func.length(func.trim(Approval.decided_by, " \t\n\r\x0b\x0c")) > 0,
                     Approval.decided_at.is_not(None),
                 )).first()
-                if row is None or row.claimed_at is None:
+                if row is None or not is_valid_actor_identifier(row.decided_by) \
+                        or not is_valid_canonical_timestamp(row.decided_at) \
+                        or not is_valid_canonical_timestamp(row.claimed_at):
                     return None
-                intent = s.scalars(select(OperationIntent).where(
+                intents = list(s.scalars(select(OperationIntent).where(
                     OperationIntent.approval_id == row.id,
-                    OperationIntent.kind == kind,
-                ).order_by(OperationIntent.id.desc())).first()
-                if intent is not None and intent.status != "executing":
+                ).order_by(OperationIntent.id.desc())))
+                if any(
+                    it.status in ("pending", "succeeded", "uncertain", "reconciliation_required")
+                    for it in intents
+                ):
                     return None
-                if kind == "create_repo" and intent is None:
+                executing_intents = [it for it in intents if it.status == "executing"]
+                if len(executing_intents) != 1:
                     return None
+                intent = executing_intents[0]
+                if intent.kind != kind or intent.repository.strip().lower() != full_name.lower():
+                    return None
+                if kind in ("open_pr", "merge"):
+                    if intent.job_id != row.subject_id:
+                        return None
+                    intent_checks = (
+                        (intent.branch, row.branch),
+                        (intent.commit_sha, row.commit_sha),
+                        (intent.parent_sha, row.parent_sha),
+                        (intent.base_sha, row.base_sha),
+                        (intent.diff_hash, row.diff_hash),
+                    )
+                    if any(exp != act for exp, act in intent_checks):
+                        return None
+                elif kind == "create_repo":
+                    payload = dict(intent.payload or {})
+                    if payload.get("idea_id") != row.subject_id or payload.get("name") != pin:
+                        return None
             else:
                 row = s.scalars(select(Approval).where(
                     Approval.kind == kind,
@@ -579,10 +608,16 @@ class AutonomyPolicy:
                     Approval.pin == pin,
                     Approval.status == "approved",
                     Approval.decided_by.is_not(None),
-                    func.length(func.trim(Approval.decided_by, " \t\n\r")) > 0,
+                    func.length(func.trim(Approval.decided_by, " \t\n\r\x0b\x0c")) > 0,
                     Approval.decided_at.is_not(None),
                 ).order_by(Approval.id.desc())).first()
-            if row is None or row.expires_at < now:
+                if row is not None and (
+                    not is_valid_actor_identifier(row.decided_by)
+                    or not is_valid_canonical_timestamp(row.decided_at)
+                ):
+                    return None
+            expires = parse_canonical_timestamp(row.expires_at) if row is not None else None
+            if row is None or expires is None or expires < now:
                 return None
             checks = (
                 (row.branch, branch),
@@ -612,6 +647,7 @@ class AutonomyPolicy:
         base_sha: str | None = None,
         diff_hash: str | None = None,
         claimed_approval_id: int | None = None,
+        require_claimed_approval: bool = False,
     ) -> OperationDecision:
         """Raise PolicyViolation unless `op` may run now on `full_name` (with an approval pinned
         to `pin` and bound metadata where the policy asks for one)."""
@@ -622,13 +658,25 @@ class AutonomyPolicy:
         if decision.permission == "deny":
             raise PolicyViolation(f"{op} on {full_name} is not permitted: "
                                   + "; ".join(decision.reasons[-2:]))
-        if decision.permission == "approval" and self.approved(
+        if decision.permission == "approval":
+            if require_claimed_approval and claimed_approval_id is None:
+                raise PolicyViolation(
+                    f"{op} on {full_name} requires an atomically claimed approval "
+                    "and active OperationIntent"
+                )
+            if self.approved(
+                op, full_name, pin, branch=branch, commit_sha=commit_sha,
+                parent_sha=parent_sha, base_sha=base_sha, diff_hash=diff_hash,
+                claimed_approval_id=claimed_approval_id,
+            ) is None:
+                raise PolicyViolation(f"{op} on {full_name} needs a person's approval "
+                                      "(none approved for this exact change)")
+        elif claimed_approval_id is not None and self.approved(
             op, full_name, pin, branch=branch, commit_sha=commit_sha,
             parent_sha=parent_sha, base_sha=base_sha, diff_hash=diff_hash,
             claimed_approval_id=claimed_approval_id,
         ) is None:
-            raise PolicyViolation(f"{op} on {full_name} needs a person's approval "
-                                  "(none approved for this exact change)")
+            raise PolicyViolation(f"{op} claim #{claimed_approval_id} on {full_name} is invalid")
         return decision
 
     def prs_today(self, full_name: str) -> int:

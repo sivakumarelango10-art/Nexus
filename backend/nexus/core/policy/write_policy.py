@@ -69,6 +69,7 @@ class WritePolicy:
         base_sha: str | None = None,
         diff_hash: str | None = None,
         claimed_approval_id: int | None = None,
+        require_claimed_approval: bool = False,
     ) -> OperationDecision:
         """Autonomy mode / repository policy / approval check for one side effect."""
         self.check_stop()
@@ -82,6 +83,7 @@ class WritePolicy:
             base_sha=base_sha,
             diff_hash=diff_hash,
             claimed_approval_id=claimed_approval_id,
+            require_claimed_approval=require_claimed_approval,
         )
 
     def check_stop(self) -> None:
@@ -210,6 +212,7 @@ class WritePolicy:
         base_sha: str | None = None,
         diff_hash: str | None = None,
         claimed_approval_id: int | None = None,
+        require_claimed_approval: bool = False,
     ) -> None:
         """Merging needs contribution authorization plus the autonomy policy: automatic only where
         the mode and hard rules allow it, otherwise an approval pinned to this exact head SHA."""
@@ -224,4 +227,5 @@ class WritePolicy:
             base_sha=base_sha,
             diff_hash=diff_hash,
             claimed_approval_id=claimed_approval_id,
+            require_claimed_approval=require_claimed_approval,
         )

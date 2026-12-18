@@ -20,6 +20,12 @@ from nexus import audit
 from nexus.core.policy.autonomy import APPROVAL_KINDS, MIN_REASON
 from nexus.db.models import Approval, OperationIntent, RepairJob, ScanFinding
 from nexus.db.session import Database
+from nexus.db.validators import (
+    is_nonempty_text,
+    is_valid_actor_identifier,
+    is_valid_canonical_timestamp,
+    parse_canonical_timestamp,
+)
 
 DEFAULT_TTL_DAYS = 7
 REJECTION_MEMORY_DAYS = 30
@@ -150,10 +156,12 @@ def decide(db: Database, approval_id: int, decision: str, actor: str,
     """Approve or reject a pending approval. A reason is required either way."""
     if decision not in DECISIONS:
         raise ApprovalError("decision must be approve or reject")
-    actor_clean = (actor or "").strip()
-    if not actor_clean:
-        raise ApprovalError("a deciding actor is required")
-    why = (reason or "").strip()
+    if not is_valid_actor_identifier(actor):
+        raise ApprovalError("a valid deciding actor without control whitespace is required")
+    actor_clean = actor.strip()
+    if not is_nonempty_text(reason):
+        raise ApprovalError(f"a reason of at least {MIN_REASON} characters is required")
+    why = reason.strip()
     if len(why) < MIN_REASON:
         raise ApprovalError(f"a reason of at least {MIN_REASON} characters is required")
     now = datetime.now(UTC)
@@ -246,7 +254,7 @@ def claim_atomic(
         Approval.pin == pin,
         Approval.status == "approved",
         Approval.decided_by.is_not(None),
-        func.length(func.trim(Approval.decided_by, " \t\n\r")) > 0,
+        func.length(func.trim(Approval.decided_by, " \t\n\r\x0b\x0c")) > 0,
         Approval.decided_at.is_not(None),
         Approval.expires_at >= ts,
     ]
@@ -300,15 +308,27 @@ def claim_atomic(
                 ).order_by(Approval.id.desc())
             ).first()
         )
-        if row is None or not _bindings_match(
-            row,
-            subject_id=subject_id,
-            branch=branch,
-            commit_sha=commit_sha,
-            parent_sha=parent_sha,
-            base_sha=base_sha,
-            diff_hash=diff_hash,
-        ):
+        if row is None or not is_valid_actor_identifier(row.decided_by) \
+                or not is_valid_canonical_timestamp(row.decided_at) \
+                or parse_canonical_timestamp(row.expires_at) is None \
+                or not _bindings_match(
+                    row,
+                    subject_id=subject_id,
+                    branch=branch,
+                    commit_sha=commit_sha,
+                    parent_sha=parent_sha,
+                    base_sha=base_sha,
+                    diff_hash=diff_hash,
+                ):
+            s.rollback()
+            return None
+        existing_blocking = s.scalars(select(OperationIntent).where(
+            OperationIntent.approval_id == row.id,
+            OperationIntent.status.in_(
+                ("pending", "executing", "succeeded", "uncertain", "reconciliation_required")
+            ),
+        ).limit(1)).first()
+        if existing_blocking is not None:
             s.rollback()
             return None
         if intent_operation_id is not None:
@@ -360,25 +380,54 @@ def mark_executed_in_session(
         raise ApprovalError(
             f"approval {approval_id} is pending and has not been decided/claimed"
         )
-    if row.status == "approved" and not (error and error.strip()):
+    if error is not None and not is_nonempty_text(error):
+        raise ApprovalError("failure error description must be non-empty valid text")
+    has_error = bool(error and error.strip())
+    if row.status == "approved" and not has_error:
         raise ApprovalError(
             f"approval {approval_id} must be atomically claimed before marking executed"
         )
-    if row.status == "executing" and row.claimed_at is None:
-        raise ApprovalError(f"approval {approval_id} is missing claimed_at timestamp")
+    if row.status == "executing" and not is_valid_canonical_timestamp(row.claimed_at):
+        raise ApprovalError(f"approval {approval_id} has missing or invalid claimed_at timestamp")
+    if not is_valid_actor_identifier(row.decided_by) or not is_valid_canonical_timestamp(
+        row.decided_at
+    ):
+        raise ApprovalError(f"approval {approval_id} has invalid decision metadata")
     if row.status == "uncertain" and not allow_uncertain:
         raise ApprovalError(
             f"approval {approval_id} is uncertain and requires reconciliation"
         )
-    row.status = "failed" if error else "executed"
+    intents = list(s.scalars(
+        select(OperationIntent).where(OperationIntent.approval_id == approval_id)
+    ))
+    if intents:
+        if any(
+            it.kind != row.kind or it.repository.strip().lower() != row.repository.strip().lower()
+            for it in intents
+        ):
+            raise ApprovalError(f"approval {approval_id} has mismatched OperationIntent target")
+        if any(it.status in ("pending", "uncertain", "reconciliation_required") for it in intents):
+            raise ApprovalError(
+                f"approval {approval_id} has unresolved OperationIntent; reconcile first"
+            )
+        if not has_error and not any(it.status in ("executing", "succeeded") for it in intents):
+            raise ApprovalError(
+                f"approval {approval_id} has no executing/succeeded OperationIntent for execution"
+            )
+        if has_error and any(it.status == "succeeded" for it in intents):
+            raise ApprovalError(
+                f"approval {approval_id} cannot be marked failed when an OperationIntent succeeded"
+            )
+    err_clean = error.strip()[:2000] if (error and has_error) else None
+    row.status = "failed" if has_error else "executed"
     row.executed_at = datetime.now(UTC)
-    row.result, row.error = result or {}, (error or None) and error[:2000]
+    row.result, row.error = result or {}, err_clean
     audit.append(
         s,
         "autonomy",
         f"approval.{row.status}",
         row.repository,
-        {"approval_id": row.id, "kind": row.kind, "error": (error or "")[:300] or None},
+        {"approval_id": row.id, "kind": row.kind, "error": (err_clean or "")[:300] or None},
     )
 
 

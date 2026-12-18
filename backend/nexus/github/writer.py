@@ -160,7 +160,11 @@ class GitHubWriter:
                     "creating a repository requires an atomically claimed approval"
                 )
             self.policy.check_operation(
-                "create_repo", full_name, name, claimed_approval_id=claimed_approval_id
+                "create_repo",
+                full_name,
+                name,
+                claimed_approval_id=claimed_approval_id,
+                require_claimed_approval=True,
             )
         data = await self._call("POST", "/user/repos", {
             "name": name, "description": description[:300], "private": True,
@@ -319,6 +323,7 @@ class GitHubWriter:
             base_sha=base_sha,
             diff_hash=diff_hash,
             claimed_approval_id=claimed_approval_id,
+            require_claimed_approval=True,
         )
         self.policy.check_pr_budget()
         pr = await self._call("POST", f"{self._repo(full_name)}/pulls", {
@@ -364,6 +369,7 @@ class GitHubWriter:
             base_sha=base_sha,
             diff_hash=diff_hash,
             claimed_approval_id=claimed_approval_id,
+            require_claimed_approval=True,
         )
         data = await self._call("PUT", f"{self._repo(full_name)}/pulls/{number}/merge", {
             "merge_method": "squash", "sha": expected_head_sha, "commit_title": title[:240]})

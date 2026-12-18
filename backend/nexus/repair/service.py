@@ -11,7 +11,7 @@ import shutil
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import quote
 
@@ -730,6 +730,7 @@ def _record_failed_intent(
         if ir is not None:
             ir.status = "failed"
             ir.error = error[:2000]
+        s.flush()
         if approval_id is not None:
             approvals.mark_executed_in_session(s, approval_id, error=error)
 
@@ -1165,6 +1166,7 @@ async def reconcile_operation_intent(
                 "operation_id": operation_id, "kind": "merge",
                 "outcome": "merged", "merge_sha": merge_sha,
             })
+            s.flush()
             if snapshot["approval_id"] is not None:
                 approvals.mark_executed_in_session(
                     s, int(snapshot["approval_id"]),
@@ -1193,6 +1195,7 @@ async def reconcile_operation_intent(
         audit.append(s, ACTOR, "contribution.reconciled", full, {
             "operation_id": operation_id, "kind": "merge", "outcome": "not_merged",
         })
+        s.flush()
         if snapshot["approval_id"] is not None:
             approvals.mark_executed_in_session(
                 s, int(snapshot["approval_id"]),
@@ -1354,6 +1357,7 @@ async def _reconcile_create_repo(
                 row.reconciled_at = now
                 row.error = error_msg[:2000]
                 row.result = {"reconciled": outcome_label, **details}
+            s.flush()
             if snapshot["approval_id"] is not None:
                 approvals.mark_executed_in_session(
                     s, int(snapshot["approval_id"]),
@@ -1496,21 +1500,151 @@ async def _reconcile_create_repo(
     )
     if (
         not isinstance(tree_data, dict)
-        or tree_data.get("truncated") is True
+        or tree_data.get("truncated") is not False
         or not isinstance(tree_data.get("tree"), list)
+        or not tree_data["tree"]
     ):
         return _record_manual("missing_commit_tree", {"live_sha": live_sha, "tree_sha": tree_sha})
-    remote_blob_paths = {
-        str(entry.get("path"))
-        for entry in tree_data["tree"]
-        if isinstance(entry, dict) and entry.get("type") == "blob" and entry.get("path")
-    }
-    expected_paths = {str(p) for p in file_hashes}
-    unexpected_files = sorted(remote_blob_paths - expected_paths)
+    if not isinstance(file_hashes, dict) or not file_hashes:
+        return _record_manual("missing_commit_tree", {"live_sha": live_sha, "tree_sha": tree_sha})
+    if "sha" in tree_data and str(tree_data.get("sha") or "") != tree_sha:
+        return _record_manual("missing_commit_tree", {
+            "live_sha": live_sha,
+            "tree_sha": tree_sha,
+            "returned_tree_sha": str(tree_data.get("sha") or ""),
+        })
+
+    expected_hashes = {str(p): str(sha) for p, sha in file_hashes.items()}
+    expected_dirs: set[str] = set()
+    for exp_path in expected_hashes:
+        if (
+            not exp_path
+            or exp_path.startswith("/")
+            or exp_path.endswith("/")
+            or "\\" in exp_path
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in exp_path)
+        ):
+            return _record_manual("invalid_expected_manifest", {"path": exp_path})
+        exp_parts = PurePosixPath(exp_path).parts
+        if any(part in ("", ".", "..") for part in exp_parts) or "/".join(exp_parts) != exp_path:
+            return _record_manual("invalid_expected_manifest", {"path": exp_path})
+        if exp_parts[-1] == ".gitmodules":
+            return _record_manual("unexpected_submodule_or_gitlink", {
+                "live_sha": live_sha,
+                "path": exp_path,
+            })
+        for idx in range(1, len(exp_parts)):
+            expected_dirs.add("/".join(exp_parts[:idx]))
+
+    seen_paths: set[str] = set()
+    seen_blobs: set[str] = set()
+    seen_dirs: set[str] = set()
+    submodules: list[dict[str, Any]] = []
+    unexpected_modes: list[dict[str, Any]] = []
+    unexpected_types: list[dict[str, Any]] = []
+    unexpected_files: list[str] = []
+    unexpected_dirs: list[str] = []
+
+    for entry in tree_data["tree"]:
+        if not isinstance(entry, dict):
+            return _record_manual(
+                "invalid_tree_entry", {"live_sha": live_sha, "tree_sha": tree_sha}
+            )
+        raw_path = entry.get("path")
+        raw_type = entry.get("type")
+        raw_mode = entry.get("mode")
+        raw_sha = entry.get("sha")
+        if (
+            not isinstance(raw_path, str)
+            or not raw_path
+            or not isinstance(raw_type, str)
+            or not raw_type
+            or not isinstance(raw_mode, str)
+            or not raw_mode
+            or not isinstance(raw_sha, str)
+            or not raw_sha.strip()
+        ):
+            return _record_manual("invalid_tree_entry", {
+                "live_sha": live_sha,
+                "path": raw_path,
+                "type": raw_type,
+                "mode": raw_mode,
+            })
+        if (
+            raw_path.startswith("/")
+            or raw_path.endswith("/")
+            or "\\" in raw_path
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path)
+        ):
+            return _record_manual("invalid_tree_entry", {"live_sha": live_sha, "path": raw_path})
+        posix_parts = PurePosixPath(raw_path).parts
+        if (
+            any(part in ("", ".", "..") for part in posix_parts)
+            or "/".join(posix_parts) != raw_path
+        ):
+            return _record_manual("invalid_tree_entry", {"live_sha": live_sha, "path": raw_path})
+        if raw_path in seen_paths:
+            return _record_manual("duplicate_tree_entry", {"live_sha": live_sha, "path": raw_path})
+        seen_paths.add(raw_path)
+
+        if raw_type == "commit" or raw_mode == "160000" or posix_parts[-1] == ".gitmodules":
+            submodules.append({"path": raw_path, "type": raw_type, "mode": raw_mode})
+            continue
+
+        if raw_type == "blob":
+            if raw_mode != "100644":
+                unexpected_modes.append({"path": raw_path, "type": raw_type, "mode": raw_mode})
+            elif raw_path not in expected_hashes:
+                unexpected_files.append(raw_path)
+            else:
+                seen_blobs.add(raw_path)
+        elif raw_type == "tree":
+            if raw_mode != "040000":
+                unexpected_modes.append({"path": raw_path, "type": raw_type, "mode": raw_mode})
+            elif raw_path not in expected_dirs:
+                unexpected_dirs.append(raw_path)
+            else:
+                seen_dirs.add(raw_path)
+        else:
+            unexpected_types.append({"path": raw_path, "type": raw_type, "mode": raw_mode})
+
+    if submodules:
+        return _record_manual("unexpected_submodule_or_gitlink", {
+            "live_sha": live_sha,
+            **submodules[0],
+        })
+    if unexpected_types:
+        return _record_manual("unexpected_tree_entry_type", {
+            "live_sha": live_sha,
+            **unexpected_types[0],
+        })
+    if unexpected_modes:
+        return _record_manual("unexpected_tree_entry_mode", {
+            "live_sha": live_sha,
+            **unexpected_modes[0],
+        })
     if unexpected_files:
         return _record_manual("unexpected_files_on_repo", {
             "live_sha": live_sha,
-            "unexpected_files": unexpected_files[:10],
+            "unexpected_files": sorted(unexpected_files)[:10],
+        })
+    if unexpected_dirs:
+        return _record_manual("unexpected_remote_directory", {
+            "live_sha": live_sha,
+            "unexpected_directories": sorted(unexpected_dirs)[:10],
+        })
+
+    missing_files = sorted(set(expected_hashes) - seen_blobs)
+    if missing_files:
+        return _record_manual("missing_expected_files", {
+            "live_sha": live_sha,
+            "missing_files": missing_files[:10],
+        })
+    missing_dirs = sorted(expected_dirs - seen_dirs)
+    if missing_dirs:
+        return _record_manual("missing_expected_directories", {
+            "live_sha": live_sha,
+            "missing_directories": missing_dirs[:10],
         })
 
     with db.session() as s:
@@ -1546,6 +1680,7 @@ async def _reconcile_create_repo(
                 "scaffolded": True,
                 "reconciled": "matched_scaffold",
             }
+        s.flush()
         if snapshot["approval_id"] is not None:
             approvals.mark_executed_in_session(
                 s,
@@ -1696,6 +1831,7 @@ async def _reconcile_open_pr(
             audit.append(s, ACTOR, "contribution.reconciled", full, {
                 "operation_id": operation_id, "kind": "open_pr", "outcome": "absent",
             })
+            s.flush()
             if snapshot["approval_id"] is not None:
                 approvals.mark_executed_in_session(
                     s, int(snapshot["approval_id"]),
@@ -1764,6 +1900,7 @@ async def _reconcile_open_pr(
                 "operation_id": operation_id, "kind": "open_pr",
                 "outcome": "closed_merged", "pr": pr_num, "merge_sha": merge_sha,
             })
+            s.flush()
             if snapshot["approval_id"] is not None:
                 approvals.mark_executed_in_session(
                     s, int(snapshot["approval_id"]),
@@ -1795,6 +1932,7 @@ async def _reconcile_open_pr(
                 "operation_id": operation_id, "kind": "open_pr",
                 "outcome": "pr_closed_unmerged", "pr": pr_num,
             })
+            s.flush()
             if snapshot["approval_id"] is not None:
                 approvals.mark_executed_in_session(
                     s, int(snapshot["approval_id"]),
@@ -1826,6 +1964,7 @@ async def _reconcile_open_pr(
             "operation_id": operation_id, "kind": "open_pr",
             "outcome": "open", "pr": pr_num,
         })
+        s.flush()
         if snapshot["approval_id"] is not None:
             approvals.mark_executed_in_session(
                 s, int(snapshot["approval_id"]),
@@ -1985,6 +2124,7 @@ async def open_approved_pr(
                 jr.pr_number = pr_num
                 jr.pr_url = pr_url
                 jr.last_operation_id = operation_id
+            s.flush()
             if claimed_id is not None:
                 approvals.mark_executed_in_session(
                     s, claimed_id, {"number": pr_num, "html_url": pr_url}
@@ -2366,6 +2506,7 @@ async def merge_approved_pr(
                 f_row = s.get(ScanFinding, finding_id)
                 if f_row is not None:
                     f_row.status = "fixed"
+            s.flush()
             if claimed_id is not None:
                 approvals.mark_executed_in_session(
                     s, claimed_id, {"merged": True, "merge_sha": merge_sha}
