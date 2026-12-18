@@ -11,16 +11,21 @@ CANONICAL_TIMESTAMP_RE = re.compile(
     r"(?:(Z)|([+-])(\d{2}):(\d{2}))?$"
 )
 
-# ASCII whitespace + delimiter/NBSP trimmed in SQLite, paired with explicit control-char rejection.
-SQL_WHITESPACE_CHARS = (
-    "' ' || char(9) || char(10) || char(11) || char(12) || char(13) || "
-    "char(28) || char(29) || char(30) || char(31) || char(160)"
+# Complete Unicode str.isspace() + Z* separator set (ASCII controls + C1 NEL + Zs/Zl/Zp).
+UNICODE_WHITESPACE_CODEPOINTS: tuple[int, ...] = (
+    9, 10, 11, 12, 13, 28, 29, 30, 31, 32,
+    133, 160, 5760,
+    8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202,
+    8232, 8233, 8239, 8287, 12288,
 )
-_DISALLOWED_UNICODE_SPACE = frozenset({
-    "\u00a0", "\u1680", "\u2000", "\u2001", "\u2002", "\u2003", "\u2004", "\u2005",
-    "\u2006", "\u2007", "\u2008", "\u2009", "\u200a", "\u2028", "\u2029", "\u202f",
-    "\u205f", "\u3000", "\u0085",
-})
+UNICODE_WHITESPACE_STR = "".join(chr(cp) for cp in UNICODE_WHITESPACE_CODEPOINTS)
+SQL_WHITESPACE_CHARS = " || ".join(f"char({cp})" for cp in UNICODE_WHITESPACE_CODEPOINTS)
+_DISALLOWED_UNICODE_SPACE = frozenset(
+    chr(cp) for cp in UNICODE_WHITESPACE_CODEPOINTS if cp >= 0x80
+)
+_SQL_UNICODE_SPACE_EXPR = " || ".join(
+    f"char({cp})" for cp in UNICODE_WHITESPACE_CODEPOINTS if cp >= 0x80
+)
 
 
 def parse_canonical_timestamp(value: object) -> datetime | None:
@@ -118,10 +123,10 @@ def sql_valid_timestamp_expr(col: str) -> str:
 
 
 def sql_valid_actor_expr(col: str) -> str:
-    """Reject NULL, empty, untrimmed/whitespace-only, NBSP, NUL, DEL, and C0 control chars."""
+    """Reject NULL, empty, untrimmed/whitespace-only, NUL, DEL, C0 controls, and Unicode space."""
     has_ctrl = (
-        f"({col} GLOB '*[' || char(1) || '-' || char(31) || char(127) || char(160) || ']*' "
-        f"OR instr({col}, char(0)) > 0)"
+        f"({col} GLOB '*[' || char(1) || '-' || char(31) || char(127) || "
+        f"{_SQL_UNICODE_SPACE_EXPR} || ']*' OR instr({col}, char(0)) > 0)"
     )
     return (
         f"(typeof({col}) = 'text' "
@@ -132,7 +137,7 @@ def sql_valid_actor_expr(col: str) -> str:
 
 
 def sql_nonempty_text_expr(col: str) -> str:
-    """Reject NULL, empty, whitespace-only (incl. VT/FF/CR/LF/TAB), and NUL/VT/FF/DEL in SQLite."""
+    """Reject NULL, empty, whitespace-only (ASCII + Unicode separators), and NUL/VT/FF/DEL."""
     has_bad_ctrl = (
         f"({col} GLOB '*[' || char(11) || char(12) || char(127) || ']*' "
         f"OR instr({col}, char(0)) > 0)"

@@ -21,6 +21,7 @@ from nexus.core.policy.autonomy import APPROVAL_KINDS, MIN_REASON
 from nexus.db.models import Approval, OperationIntent, RepairJob, ScanFinding
 from nexus.db.session import Database
 from nexus.db.validators import (
+    UNICODE_WHITESPACE_STR,
     is_nonempty_text,
     is_valid_actor_identifier,
     is_valid_canonical_timestamp,
@@ -254,7 +255,7 @@ def claim_atomic(
         Approval.pin == pin,
         Approval.status == "approved",
         Approval.decided_by.is_not(None),
-        func.length(func.trim(Approval.decided_by, " \t\n\r\x0b\x0c")) > 0,
+        func.length(func.trim(Approval.decided_by, UNICODE_WHITESPACE_STR)) > 0,
         Approval.decided_at.is_not(None),
         Approval.expires_at >= ts,
     ]
@@ -410,10 +411,32 @@ def mark_executed_in_session(
             raise ApprovalError(
                 f"approval {approval_id} has unresolved OperationIntent; reconcile first"
             )
-        if not has_error and not any(it.status in ("executing", "succeeded") for it in intents):
-            raise ApprovalError(
-                f"approval {approval_id} has no executing/succeeded OperationIntent for execution"
-            )
+        if not has_error:
+            for it in intents:
+                if it.status == "failed":
+                    is_superseded_rl = (
+                        (it.error or "").strip().lower().startswith("rate_limited:")
+                        and any(
+                            other.id > it.id and other.status == "succeeded"
+                            for other in intents
+                        )
+                    )
+                    if not is_superseded_rl:
+                        raise ApprovalError(
+                            f"approval {approval_id} has conflicting failed OperationIntent"
+                        )
+            active_exec = [it for it in intents if it.status == "executing"]
+            if active_exec and any(
+                other.id != active_exec[0].id and other.status in ("executing", "succeeded")
+                for other in intents
+            ):
+                raise ApprovalError(
+                    f"approval {approval_id} has conflicting executing OperationIntent rows"
+                )
+            if not any(it.status in ("executing", "succeeded") for it in intents):
+                raise ApprovalError(
+                    f"approval {approval_id} has no executing/succeeded OperationIntent"
+                )
         if has_error and any(it.status == "succeeded" for it in intents):
             raise ApprovalError(
                 f"approval {approval_id} cannot be marked failed when an OperationIntent succeeded"

@@ -45,6 +45,7 @@ from nexus.db.models import (
 )
 from nexus.db.session import Database
 from nexus.db.validators import (
+    UNICODE_WHITESPACE_STR,
     is_valid_actor_identifier,
     is_valid_canonical_timestamp,
     parse_canonical_timestamp,
@@ -564,7 +565,7 @@ class AutonomyPolicy:
                     Approval.pin == pin,
                     Approval.status == "executing",
                     Approval.decided_by.is_not(None),
-                    func.length(func.trim(Approval.decided_by, " \t\n\r\x0b\x0c")) > 0,
+                    func.length(func.trim(Approval.decided_by, UNICODE_WHITESPACE_STR)) > 0,
                     Approval.decided_at.is_not(None),
                 )).first()
                 if row is None or not is_valid_actor_identifier(row.decided_by) \
@@ -608,7 +609,7 @@ class AutonomyPolicy:
                     Approval.pin == pin,
                     Approval.status == "approved",
                     Approval.decided_by.is_not(None),
-                    func.length(func.trim(Approval.decided_by, " \t\n\r\x0b\x0c")) > 0,
+                    func.length(func.trim(Approval.decided_by, UNICODE_WHITESPACE_STR)) > 0,
                     Approval.decided_at.is_not(None),
                 ).order_by(Approval.id.desc())).first()
                 if row is not None and (

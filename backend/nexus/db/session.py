@@ -62,9 +62,30 @@ class Database:
         val_claimed_at_old = sql_valid_timestamp_expr("OLD.claimed_at")
         val_executed_at_new = sql_valid_timestamp_expr("NEW.executed_at")
         val_reason_new = sql_nonempty_text_expr("NEW.reason")
+        val_reason_old = sql_nonempty_text_expr("OLD.reason")
         val_error_new = sql_nonempty_text_expr("NEW.error")
         val_op_id_new = sql_valid_actor_expr("NEW.operation_id")
         val_repo_new = sql_valid_actor_expr("NEW.repository")
+
+        superseded_rl_sql = (
+            "(oi.status = 'failed' "
+            "AND LOWER(COALESCE(oi.error, '')) LIKE 'rate_limited:%' "
+            "AND EXISTS (SELECT 1 FROM operation_intents oi2 "
+            "WHERE oi2.approval_id = OLD.id AND oi2.id > oi.id "
+            "AND oi2.status = 'succeeded'))"
+        )
+        conflicting_exec_sibling_sql = (
+            "oi.status IN ('pending', 'uncertain', 'reconciliation_required') "  # noqa: S608
+            f"OR (oi.status = 'failed' AND NOT {superseded_rl_sql}) "
+            "OR (oi.status = 'executing' AND EXISTS ("
+            "SELECT 1 FROM operation_intents oi2 "
+            "WHERE oi2.approval_id = OLD.id AND oi2.id != oi.id "
+            "AND oi2.status IN ('executing', 'succeeded')))"
+        )
+        conflicting_uncertain_sibling_sql = (
+            "oi.status IN ('pending', 'executing', 'uncertain', 'reconciliation_required') "
+            f"OR (oi.status = 'failed' AND NOT {superseded_rl_sql})"
+        )
 
         triggers: tuple[tuple[str, str], ...] = (
             (
@@ -78,6 +99,7 @@ class Database:
                 f"NOT {val_expires_at_new} OR "
                 "(NEW.status = 'pending' AND ("
                 "NEW.decided_by IS NOT NULL OR NEW.decided_at IS NOT NULL "
+                "OR NEW.reason IS NOT NULL "
                 "OR NEW.claimed_at IS NOT NULL OR NEW.executed_at IS NOT NULL)) OR "
                 "(NEW.status IN ('approved', 'rejected') AND ("
                 f"NOT {val_decided_by_new} OR NOT {val_decided_at_new} "
@@ -125,19 +147,20 @@ class Database:
                 "AND (NEW.status IS NOT OLD.status OR NEW.executed_at IS NOT OLD.executed_at "
                 "OR NEW.claimed_at IS NOT OLD.claimed_at "
                 "OR NEW.decided_by IS NOT OLD.decided_by "
-                "OR NEW.decided_at IS NOT OLD.decided_at)) OR "
+                "OR NEW.decided_at IS NOT OLD.decided_at "
+                "OR NEW.reason IS NOT OLD.reason)) OR "
                 "(OLD.status = 'uncertain' "
                 "AND (NEW.status NOT IN ('uncertain', 'executed', 'failed') "
                 "OR NEW.claimed_at IS NOT OLD.claimed_at "
                 "OR NEW.decided_by IS NOT OLD.decided_by "
                 "OR NEW.decided_at IS NOT OLD.decided_at "
+                "OR NEW.reason IS NOT OLD.reason "
                 f"OR (NEW.status = 'failed' AND (NOT {val_executed_at_new} "
                 f"OR NOT {val_error_new})) "
                 f"OR (NEW.status = 'executed' AND (NOT {val_executed_at_new} "
                 "OR (EXISTS (SELECT 1 FROM operation_intents oi WHERE oi.approval_id = OLD.id) "
                 "AND (EXISTS (SELECT 1 FROM operation_intents oi WHERE oi.approval_id = OLD.id "
-                "AND oi.status IN ("
-                "'pending', 'executing', 'uncertain', 'reconciliation_required')) "
+                f"AND ({conflicting_uncertain_sibling_sql})) "
                 "OR NOT EXISTS (SELECT 1 FROM operation_intents oi WHERE oi.approval_id = OLD.id "
                 "AND oi.status = 'succeeded'))))))) OR "
                 "(OLD.status = 'pending' AND ("
@@ -148,15 +171,18 @@ class Database:
                 f"OR NOT {val_reason_new} "
                 "OR NEW.claimed_at IS NOT NULL OR NEW.executed_at IS NOT NULL)) OR "
                 "(NEW.status = 'expired' AND ("
-                "NEW.claimed_at IS NOT NULL OR NEW.executed_at IS NOT NULL)) OR "
+                "NEW.claimed_at IS NOT NULL OR NEW.executed_at IS NOT NULL "
+                "OR NEW.reason IS NOT NULL)) OR "
                 "(NEW.status = 'pending' AND ("
                 "NEW.claimed_at IS NOT NULL OR NEW.executed_at IS NOT NULL "
-                "OR NEW.decided_by IS NOT NULL OR NEW.decided_at IS NOT NULL))"
+                "OR NEW.decided_by IS NOT NULL OR NEW.decided_at IS NOT NULL "
+                "OR NEW.reason IS NOT NULL))"
                 ")) OR "
                 "(OLD.status = 'approved' AND ("
                 "NEW.status NOT IN ('approved', 'executing', 'failed', 'expired') OR "
                 "(NEW.status = 'executing' AND ("
                 f"NOT {val_decided_by_old} OR NOT {val_decided_at_old} "
+                f"OR NOT {val_reason_old} "
                 f"OR NOT {val_claimed_at_new} OR NEW.executed_at IS NOT NULL "
                 f"OR NOT {val_expires_at_old} OR datetime(OLD.expires_at) < datetime('now') "
                 "OR EXISTS (SELECT 1 FROM operation_intents oi "
@@ -182,7 +208,7 @@ class Database:
                 f"OR NOT {val_executed_at_new} "
                 "OR EXISTS (SELECT 1 FROM operation_intents oi "
                 "WHERE oi.approval_id = OLD.id "
-                "AND oi.status IN ('uncertain', 'reconciliation_required')) "
+                f"AND ({conflicting_exec_sibling_sql})) "
                 "OR (EXISTS (SELECT 1 FROM operation_intents oi "
                 "WHERE oi.approval_id = OLD.id) "
                 "AND NOT EXISTS (SELECT 1 FROM operation_intents oi "
@@ -221,8 +247,10 @@ class Database:
                 "datetime(NEW.expires_at) > datetime(OLD.expires_at) OR "
                 "(datetime(NEW.expires_at) = datetime(OLD.expires_at) AND "
                 "NEW.expires_at > OLD.expires_at)) OR "
-                "((OLD.decided_by IS NOT NULL OR OLD.decided_at IS NOT NULL) AND ("
-                "NEW.decided_by IS NOT OLD.decided_by OR NEW.decided_at IS NOT OLD.decided_at))"
+                "((OLD.decided_by IS NOT NULL OR OLD.decided_at IS NOT NULL "
+                "OR OLD.reason IS NOT NULL) AND ("
+                "NEW.decided_by IS NOT OLD.decided_by OR NEW.decided_at IS NOT OLD.decided_at "
+                "OR NEW.reason IS NOT OLD.reason))"
                 ") BEGIN "
                 "SELECT RAISE(ABORT, 'invalid approval lifecycle transition'); "
                 "END",
