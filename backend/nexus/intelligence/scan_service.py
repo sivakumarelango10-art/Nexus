@@ -181,7 +181,12 @@ def analyze_tree(settings: Settings, root: Path, deep: bool,
                     step_log.append({"name": st.name, "skipped": "scanner tool unavailable",
                                      "analysis": st.analysis})
                     continue
-                valid_out, parse_err, masked = validate_step_output(result, st.script)
+                valid_out, parse_err, masked = validate_step_output(
+                    result,
+                    st.script,
+                    underlying_script=st.underlying_script,
+                    analysis=st.analysis,
+                )
                 entry: dict[str, object] = {
                     **result.summary(),
                     "analysis": st.analysis,

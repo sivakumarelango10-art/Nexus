@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from nexus.intelligence.coverage import CATEGORY_OF
+from nexus.intelligence.scanners import has_masked_exit_command
 
 VALID_CHECK_STATUSES = frozenset({"passed", "failed", "timed_out", "error", "not_applicable"})
 DB_SIGNALS = frozenset({"prisma", "postgres", "postgresql", "mysql", "mongodb", "redis", "sqlite"})
@@ -301,22 +302,36 @@ def build_verification_evidence(
     step_by_name: dict[str, dict[str, Any]] = {
         str(s.get("name")): dict(s) for s in step_list if s.get("name")
     }
-    if "secrets:." not in step_by_name:
-        meta = dict(secret_scan_meta or {})
+    if "secrets:." not in step_by_name and isinstance(secret_scan_meta, dict) \
+            and "exit_code" in secret_scan_meta:
+        meta = dict(secret_scan_meta)
         step_by_name["secrets:."] = {
             "name": "secrets:.",
-            "tool": "nexus-secrets",
+            "tool": str(meta.get("tool") or "nexus-secrets"),
             "tool_version": str(meta.get("tool_version") or "builtin"),
-            "exit_code": meta.get("exit_code", 0),
+            "exit_code": meta["exit_code"],
             "timed_out": bool(meta.get("timed_out", False)),
-            "output_valid": meta.get("output_valid", True),
-            "started_at": meta.get("started_at") or now_iso,
-            "completed_at": meta.get("completed_at") or now_iso,
+            "output_valid": bool(meta.get("output_valid", False)),
+            "started_at": meta.get("started_at"),
+            "completed_at": meta.get("completed_at"),
             "duration_s": float(meta.get("duration_s") or 0.0),
             "image": str(meta.get("image") or "host-read-only"),
             "output_summary": str(meta.get("output_summary") or "secret scan completed"),
             "analysis": True,
         }
+
+    # Check package.json scripts declared in profile for exit-masking constructs.
+    masked_script_checks: set[str] = set()
+    for node in (profile.get("node") or []) if isinstance(profile, dict) else ():
+        if not isinstance(node, dict):
+            continue
+        label = str(node.get("path") or ".")
+        scripts_raw = node.get("scripts")
+        scripts: dict[str, Any] = scripts_raw if isinstance(scripts_raw, dict) else {}
+        for step_prefix, script_key in (("node-test", "test"), ("node-build", "build")):
+            raw_cmd = str(scripts.get(script_key) or "")
+            if raw_cmd and has_masked_exit_command(raw_cmd, allow_standalone=False):
+                masked_script_checks.add(f"{step_prefix}:{label}")
 
     req_names = set(check_profile.required_names)
     records: list[VerificationCheckRecord] = []
@@ -366,6 +381,13 @@ def build_verification_evidence(
                 error="missing required check",
             ))
             continue
+        if st.get("name") in masked_script_checks:
+            st = {
+                **st,
+                "command_flags_masked": True,
+                "output_valid": False,
+                "parse_error": "package.json script uses masked exit status",
+            }
         records.append(_step_to_check_record(
             st, required=spec.required, base_sha=base_sha, diff_hash=diff_hash,
         ))

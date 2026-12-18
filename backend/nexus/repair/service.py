@@ -458,8 +458,8 @@ def has_unresolved_uncertain_operations(
         return s.scalars(q.limit(1)).first() is not None
 
 
-def _ensure_no_uncertain(db: Database, full_name: str, job_id: int | None = None) -> None:
-    if has_unresolved_uncertain_operations(db, full_name, job_id):
+def _ensure_no_uncertain(db: Database, full_name: str, _job_id: int | None = None) -> None:
+    if has_unresolved_uncertain_operations(db, full_name, job_id=None):
         raise RepairError(
             f"unresolved uncertain/executing remote operation exists for {full_name}; "
             "reconcile before any further remote write"
@@ -726,7 +726,7 @@ async def push_feature_branch(
     job, repo, finding = _job_context(db, job_id)
     full = repo.full_name
     base = repo.default_branch or "main"
-    _ensure_no_uncertain(db, full, job_id)
+    _ensure_no_uncertain(db, full)
 
     if job.status != "proposed" or not job.patch or not job.diff_hash or not job.base_sha:
         raise RepairError(
@@ -840,6 +840,13 @@ async def push_feature_branch(
                 intent_row.error = str(exc)[:2000]
         raise
     except BaseException as exc:
+        if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt)):
+            _record_uncertain_intent(
+                db, operation_id, job_id=job_id, approval_id=None, full_name=full,
+                error=f"interrupted branch_push ({exc.__class__.__name__}): {exc}",
+                status="uncertain",
+            )
+            raise
         remote_sha = await _safe_ref_sha(reader, full, branch)
         if remote_sha is not None or not isinstance(exc, PolicyViolation):
             _record_uncertain_intent(
@@ -959,6 +966,17 @@ async def reconcile_operation_intent(
             f"/repos/{quote(owner)}/{quote(name)}/git/commits/{quote(live_sha)}", allow=(404,)
         )
         parents = [str(p.get("sha") or "") for p in (commit_data or {}).get("parents") or []]
+        commit_msg = str((commit_data or {}).get("message") or "")
+        job_patch: dict[str, str | None] | None = None
+        policy_snap_saved: dict[str, Any] | None = None
+        if snapshot["job_id"] is not None:
+            with db.session() as s:
+                jr_pre = s.get(RepairJob, snapshot["job_id"])
+                if jr_pre is not None and isinstance(jr_pre.patch, dict):
+                    job_patch = dict(jr_pre.patch)
+                ir_pre = s.get(OperationIntent, snapshot["id"])
+                if ir_pre is not None and ir_pre.policy_snapshot:
+                    policy_snap_saved = dict(ir_pre.policy_snapshot)
         if isinstance(commit_data, dict) and live_sha == snapshot["base_sha"]:
             # Branch exists only at base_sha without our commit -> needs human inspection.
             new_status = "reconciliation_required"
@@ -966,13 +984,39 @@ async def reconcile_operation_intent(
         elif (
             isinstance(commit_data, dict)
             and snapshot["parent_sha"] in parents
-            and (
-                not commit_data.get("message")
-                or f"NEXUS-Job: {snapshot['job_id']}" in str(commit_data.get("message", ""))
-            )
+            and snapshot["job_id"] is not None
+            and f"NEXUS-Job: {snapshot['job_id']}" in commit_msg
+            and (not snapshot["diff_hash"] or "NEXUS-Diff:" not in commit_msg
+                 or f"NEXUS-Diff: {snapshot['diff_hash']}" in commit_msg)
         ):
-            new_status = "succeeded"
-            outcome_label = "matched_commit"
+            content_matches = True
+            if job_patch:
+                for rel_path, expected_text in job_patch.items():
+                    file_resp = await reader.get_json(
+                        f"/repos/{quote(owner)}/{quote(name)}/contents/{quote(rel_path)}",
+                        params={"ref": live_sha},
+                        allow=(404,),
+                    )
+                    if expected_text is None:
+                        if file_resp is not None:
+                            content_matches = False
+                            break
+                    elif not isinstance(file_resp, dict) or file_resp.get("encoding") != "base64":
+                        content_matches = False
+                        break
+                    else:
+                        remote_text = normalise(
+                            base64.b64decode(str(file_resp.get("content", ""))).decode("utf-8")
+                        )
+                        if remote_text != normalise(str(expected_text)):
+                            content_matches = False
+                            break
+            if content_matches:
+                new_status = "succeeded"
+                outcome_label = "matched_commit"
+            else:
+                new_status = "reconciliation_required"
+                outcome_label = "foreign_commit_on_branch"
         else:
             new_status = "reconciliation_required"
             outcome_label = "foreign_commit_on_branch"
@@ -998,6 +1042,8 @@ async def reconcile_operation_intent(
                     job_row.commit_parent_sha = snapshot["parent_sha"]
                     job_row.pushed_at = now
                     job_row.push_audit_id = audit_ev.id
+                    if policy_snap_saved and not job_row.branch_push_policy_snapshot:
+                        job_row.branch_push_policy_snapshot = policy_snap_saved
                 if row is not None:
                     row.audit_event_id = audit_ev.id
             audit.append(s, ACTOR, "contribution.reconciled", full, {
@@ -1011,7 +1057,7 @@ async def reconcile_operation_intent(
         branch = str(snapshot["branch"] or "")
         pulls = await reader.get_json(
             f"/repos/{quote(owner)}/{quote(name)}/pulls",
-            params={"head": f"{owner}:{branch}", "state": "open"},
+            params={"head": f"{owner}:{branch}", "state": "all"},
             allow=(404,),
         )
         matched = next(
@@ -1050,9 +1096,21 @@ async def reconcile_operation_intent(
                 row.status = "failed"
                 row.reconciled_at = now
                 row.result = {"reconciled": "pr_absent"}
+            if snapshot["job_id"] is not None:
+                job_row = s.get(RepairJob, snapshot["job_id"])
+                if job_row is not None and job_row.status == "uncertain" \
+                        and job_row.branch and job_row.head_sha:
+                    job_row.status = "branch_pushed"
             audit.append(s, ACTOR, "contribution.reconciled", full, {
                 "operation_id": operation_id, "kind": "open_pr", "outcome": "absent",
             })
+        if snapshot["approval_id"] is not None:
+            approvals.mark_executed(
+                db, int(snapshot["approval_id"]),
+                {"reconciled": "pr_absent"},
+                error="reconciled: remote pull request absent",
+                allow_uncertain=True,
+            )
         return {"operation_id": operation_id, "status": "failed", "outcome": "pr_absent"}
 
     # merge reconciliation
@@ -1099,9 +1157,21 @@ async def reconcile_operation_intent(
         if row is not None:
             row.status = "failed"
             row.reconciled_at = now
+            row.result = {"reconciled": "not_merged"}
+        if job_id is not None:
+            jr = s.get(RepairJob, job_id)
+            if jr is not None and jr.status == "uncertain" and jr.pr_number:
+                jr.status = "pr_opened"
         audit.append(s, ACTOR, "contribution.reconciled", full, {
             "operation_id": operation_id, "kind": "merge", "outcome": "not_merged",
         })
+    if snapshot["approval_id"] is not None:
+        approvals.mark_executed(
+            db, int(snapshot["approval_id"]),
+            {"reconciled": "not_merged"},
+            error="reconciled: pull request not merged",
+            allow_uncertain=True,
+        )
     return {"operation_id": operation_id, "status": "failed", "outcome": "not_merged"}
 
 
@@ -1121,7 +1191,7 @@ async def open_approved_pr(
 
     job, repo, finding = _job_context(db, job_id)
     full, base = repo.full_name, repo.default_branch or "main"
-    _ensure_no_uncertain(db, full, job_id)
+    _ensure_no_uncertain(db, full)
 
     if job.status not in ("branch_pushed", "awaiting_approval") or not job.branch \
             or not job.head_sha or not job.diff_hash or not job.base_sha:
@@ -1163,6 +1233,7 @@ async def open_approved_pr(
     claimed_id: int | None = None
     claimed_pin = job.head_sha
     parent_sha = job.commit_parent_sha or job.base_sha
+    operation_id = uuid.uuid4().hex
     if decision.permission == "approval" or approval_id is not None:
         claimed = approvals.claim_atomic(
             db,
@@ -1176,6 +1247,8 @@ async def open_approved_pr(
             parent_sha=parent_sha,
             base_sha=job.base_sha,
             diff_hash=job.diff_hash,
+            intent_operation_id=operation_id,
+            intent_job_id=job_id,
         )
         if claimed is None:
             raise PolicyViolation(
@@ -1184,25 +1257,24 @@ async def open_approved_pr(
             )
         claimed_id = int(claimed["id"])
         claimed_pin = str(claimed["pin"])
-
-    operation_id = uuid.uuid4().hex
-    with db.session() as s:
-        s.add(OperationIntent(
-            operation_id=operation_id,
-            kind="open_pr",
-            status="executing",
-            repository=full.lower(),
-            job_id=job_id,
-            approval_id=claimed_id,
-            branch=job.branch,
-            base_sha=job.base_sha,
-            parent_sha=parent_sha,
-            commit_sha=job.head_sha,
-            diff_hash=job.diff_hash,
-        ))
-        jr = s.get(RepairJob, job_id)
-        if jr is not None:
-            jr.last_operation_id = operation_id
+    else:
+        with db.session() as s:
+            s.add(OperationIntent(
+                operation_id=operation_id,
+                kind="open_pr",
+                status="executing",
+                repository=full.lower(),
+                job_id=job_id,
+                approval_id=None,
+                branch=job.branch,
+                base_sha=job.base_sha,
+                parent_sha=parent_sha,
+                commit_sha=job.head_sha,
+                diff_hash=job.diff_hash,
+            ))
+            jr = s.get(RepairJob, job_id)
+            if jr is not None:
+                jr.last_operation_id = operation_id
 
     rule = finding.rule if finding else "finding"
     tool = finding.tool if finding else "nexus"
@@ -1242,10 +1314,10 @@ async def open_approved_pr(
             approvals.requeue_rate_limited(db, claimed_id, str(exc))
         raise
     except GitHubError as exc:
-        if exc.status == 0:
+        if exc.status == 0 or exc.status >= 500:
             _record_uncertain_intent(
                 db, operation_id, job_id=job_id, approval_id=claimed_id, full_name=full,
-                error=f"uncertain open_pr after timeout: {exc}",
+                error=f"uncertain open_pr after HTTP {exc.status}: {exc}",
             )
             outcome.status, outcome.reasons = "uncertain", [str(exc)]
             return outcome
@@ -1268,6 +1340,15 @@ async def open_approved_pr(
         if claimed_id is not None:
             approvals.mark_executed(db, claimed_id, error=f"refused by policy: {exc}")
         raise
+    except BaseException as exc:
+        _record_uncertain_intent(
+            db, operation_id, job_id=job_id, approval_id=claimed_id, full_name=full,
+            error=f"interrupted open_pr ({exc.__class__.__name__}): {exc}",
+        )
+        if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt)):
+            raise
+        outcome.status, outcome.reasons = "uncertain", [str(exc)]
+        return outcome
 
     pr_num = int(pr["number"])
     pr_url = str(pr["html_url"])
@@ -1404,7 +1485,7 @@ async def merge_approved_pr(
                     )[0])
         finding_id, pr_url, prev_gate = job.finding_id, job.pr_url, dict(job.gate or {})
 
-    _ensure_no_uncertain(db, full, job_id)
+    _ensure_no_uncertain(db, full)
     decision = policy.autonomy.decide_merge(full, risk_tier)
     outcome = RepairOutcome(job_id, "pr_opened", risk_tier, pr_url=pr_url,
                             branch=gi_parts[3], head_sha=gi_parts[4])
@@ -1443,35 +1524,38 @@ async def merge_approved_pr(
         return outcome
 
     claimed_id: int | None = None
+    operation_id = uuid.uuid4().hex
+    outcome.operation_id = operation_id
     if decision.permission == "approval":
         claimed = approvals.claim_atomic(
             db, approval_id, kind="merge", repository=full, pin=head_sha,
             subject_id=job_id, branch=gi.branch, commit_sha=head_sha,
             parent_sha=parent_sha, base_sha=base_sha, diff_hash=diff_hash,
+            intent_operation_id=operation_id,
+            intent_job_id=job_id,
         )
         if claimed is None:
             outcome.reasons = ["merge approval was already claimed, expired, or mismatched"]
             return outcome
         claimed_id = int(claimed["id"])
-
-    operation_id = uuid.uuid4().hex
-    with db.session() as s:
-        s.add(OperationIntent(
-            operation_id=operation_id,
-            kind="merge",
-            status="executing",
-            repository=full.lower(),
-            job_id=job_id,
-            approval_id=claimed_id,
-            branch=gi.branch,
-            base_sha=base_sha,
-            parent_sha=parent_sha,
-            commit_sha=head_sha,
-            diff_hash=diff_hash,
-        ))
-        jr = s.get(RepairJob, job_id)
-        if jr is not None:
-            jr.last_operation_id = operation_id
+    else:
+        with db.session() as s:
+            s.add(OperationIntent(
+                operation_id=operation_id,
+                kind="merge",
+                status="executing",
+                repository=full.lower(),
+                job_id=job_id,
+                approval_id=None,
+                branch=gi.branch,
+                base_sha=base_sha,
+                parent_sha=parent_sha,
+                commit_sha=head_sha,
+                diff_hash=diff_hash,
+            ))
+            jr = s.get(RepairJob, job_id)
+            if jr is not None:
+                jr.last_operation_id = operation_id
 
     try:
         merge_sha = await writer.merge_pull_request(
@@ -1496,10 +1580,10 @@ async def merge_approved_pr(
             approvals.requeue_rate_limited(db, claimed_id, str(exc))
         raise
     except GitHubError as exc:
-        if exc.status == 0:
+        if exc.status == 0 or exc.status >= 500:
             _record_uncertain_intent(
                 db, operation_id, job_id=job_id, approval_id=claimed_id, full_name=full,
-                error=f"uncertain merge after timeout: {exc}",
+                error=f"uncertain merge after HTTP {exc.status}: {exc}",
             )
             outcome.status, outcome.reasons = "uncertain", [str(exc)]
             return outcome
@@ -1522,6 +1606,15 @@ async def merge_approved_pr(
         if claimed_id is not None:
             approvals.mark_executed(db, claimed_id, error=f"refused by policy: {exc}")
         raise
+    except BaseException as exc:
+        _record_uncertain_intent(
+            db, operation_id, job_id=job_id, approval_id=claimed_id, full_name=full,
+            error=f"interrupted merge ({exc.__class__.__name__}): {exc}",
+        )
+        if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt)):
+            raise
+        outcome.status, outcome.reasons = "uncertain", [str(exc)]
+        return outcome
 
     with db.session() as s:
         audit_ev = audit.append(s, ACTOR, "repair.merged", gi.full_name, {

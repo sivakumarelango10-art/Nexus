@@ -41,6 +41,7 @@ class ScanStep:
     # output that means the scanner's own tool is missing: the step is logged as skipped (not
     # run), never parsed into findings against the repository
     unavailable: str | None = None
+    underlying_script: str = ""
 
 
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
@@ -138,13 +139,44 @@ _RUFF_PROBABLE = {"F821", "F822", "F823", "F632", "F701", "F702", "F704", "F706"
 
 _JSON_LIST_TOOLS = frozenset({"ruff", "eslint"})
 _JSON_DICT_TOOLS = frozenset({"bandit", "pip-audit", "npm-audit"})
+_MASKED_EXIT_RE = re.compile(
+    r"(?:^|[\s;|&(])--exit-zero(?:$|[\s;|&)])"
+    r"|\|\|\s*(?:true|:|exit\s+0)(?:$|[\s;|&)])"
+    r"|(?:^|[;&\n])\s*(?:true|:|exit\s+0|set\s+\+e)\s*(?:$|[;&\n])"
+)
 
 
-def validate_step_output(step: StepResult, script: str = "") -> tuple[bool, str | None, bool]:
+def has_masked_exit_command(cmd: str, *, allow_standalone: bool = True) -> bool:
+    """Return True if `cmd` masks non-zero exit status (e.g. --exit-zero, ||true, ; true)."""
+    text = (cmd or "").strip()
+    if not text:
+        return False
+    if not allow_standalone and text in ("true", ":", "exit 0"):
+        return True
+    if text in ("true", ":", "exit 0"):
+        return False
+    return bool(_MASKED_EXIT_RE.search(text))
+
+
+def validate_step_output(
+    step: StepResult,
+    script: str = "",
+    *,
+    underlying_script: str = "",
+    analysis: bool = True,
+) -> tuple[bool, str | None, bool]:
     """Check whether a step produced structurally valid, unmasked verification output."""
-    masked = "--exit-zero" in script or "|| true" in script
+    allow_standalone = not analysis
+    masked = has_masked_exit_command(script, allow_standalone=allow_standalone) or (
+        bool(underlying_script)
+        and has_masked_exit_command(underlying_script, allow_standalone=False)
+    )
     if masked:
-        return False, "step command uses masked exit status (--exit-zero / || true)", True
+        return (
+            False,
+            "step command uses masked exit status (--exit-zero / || true / ; true / || :)",
+            True,
+        )
     if getattr(step, "cancelled", False):
         return False, "step cancelled", False
     if step.timed_out:
@@ -389,12 +421,14 @@ def node_steps(project: NodeProject, deep: bool) -> list[ScanStep]:
     if project.test_runner:
         steps.append(ScanStep(f"node-test:{label}", NODE_IMAGE,
                               f"{_in(d)} && {_run_script(project, 'test')} 2>&1",
-                              network=False, parser=parse_node_test, group=group))
+                              network=False, parser=parse_node_test, group=group,
+                              underlying_script=str(project.scripts.get("test") or "")))
     if deep and "build" in project.scripts:
         steps.append(ScanStep(f"node-build:{label}", NODE_IMAGE,
                               f"{_in(d)} && {_run_script(project, 'build')} 2>&1",
                               network=False, parser=parse_node_build, timeout_s=1200,
-                              group=group))
+                              group=group,
+                              underlying_script=str(project.scripts.get("build") or "")))
     return steps
 
 

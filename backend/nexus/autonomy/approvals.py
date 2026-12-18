@@ -12,12 +12,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import select, update
 from sqlalchemy.engine import CursorResult
 
 from nexus import audit
 from nexus.core.policy.autonomy import APPROVAL_KINDS, MIN_REASON
-from nexus.db.models import Approval, RepairJob, ScanFinding
+from nexus.db.models import Approval, OperationIntent, RepairJob, ScanFinding
 from nexus.db.session import Database
 
 DEFAULT_TTL_DAYS = 7
@@ -70,6 +70,7 @@ def _bindings_match(
     base_sha: str | None = None,
     diff_hash: str | None = None,
 ) -> bool:
+    """Require symmetric exact matches whenever either DB row or caller binds a field."""
     checks = (
         (row.subject_id, subject_id),
         (row.branch, branch),
@@ -78,13 +79,17 @@ def _bindings_match(
         (row.base_sha, base_sha),
         (row.diff_hash, diff_hash),
     )
-    return all(expected is None or actual == expected for expected, actual in checks)
+    return all(
+        (expected is None and actual is None)
+        or (expected is not None and actual is not None and expected == actual)
+        for expected, actual in checks
+    )
 
 
 def request(db: Database, req: ApprovalRequest, requested_by: str,
             ttl_days: int = DEFAULT_TTL_DAYS) -> tuple[int, bool]:
     """Record a pending approval; returns (id, created). An identical active request
-    is reused, while conflicting binding metadata on an active pin is rejected."""
+    is reused, conflicting active bindings or executed/uncertain replays are rejected."""
     if req.kind not in APPROVAL_KINDS:
         raise ApprovalError(f"unknown approval kind {req.kind!r}")
     repo = req.repository.lower()
@@ -107,6 +112,21 @@ def request(db: Database, req: ApprovalRequest, requested_by: str,
                     "has different target bindings"
                 )
             return existing.id, False
+        prior = s.scalars(
+            select(Approval)
+            .where(
+                Approval.kind == req.kind,
+                Approval.repository == repo,
+                Approval.pin == req.pin,
+                Approval.status.in_(("executed", "uncertain")),
+            )
+            .order_by(Approval.id.desc())
+        ).first()
+        if prior is not None:
+            raise ApprovalError(
+                f"approval {prior.id} for {req.kind} {repo} pin {req.pin[:12]} "
+                f"is already {prior.status} and cannot be replayed"
+            )
         row = Approval(kind=req.kind, repository=repo, subject_id=req.subject_id,
                        subject_key=req.subject_key, pin=req.pin,
                        branch=req.branch, commit_sha=req.commit_sha,
@@ -197,13 +217,22 @@ def claim_atomic(
     base_sha: str | None = None,
     diff_hash: str | None = None,
     now: datetime | None = None,
+    intent_operation_id: str | None = None,
+    intent_job_id: int | None = None,
+    intent_policy_snapshot: dict[str, Any] | None = None,
+    intent_payload: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Atomically claim one approved, unexpired approval (`approved -> executing`).
 
     Returns the claimed approval dict for the single winner, or None if already claimed,
-    expired, missing, or mismatched on any pinned binding field.
+    expired, missing, or mismatched on any pinned binding field. When ``intent_operation_id``
+    is provided, records the executing ``OperationIntent`` in the same transaction.
     """
     if not pin:
+        return None
+    if kind in ("open_pr", "merge") and subject_id is not None and (
+        not branch or not commit_sha or not parent_sha or not base_sha or not diff_hash
+    ):
         return None
     ts = now or datetime.now(UTC)
     repo = repository.strip().lower()
@@ -224,8 +253,7 @@ def claim_atomic(
         (Approval.base_sha, base_sha),
         (Approval.diff_hash, diff_hash),
     ):
-        if val is not None:
-            conds.append(or_(col.is_(None), col == val))
+        conds.append(col.is_(None) if val is None else col == val)
 
     with db.session() as s:
         if approval_id is None:
@@ -276,9 +304,31 @@ def claim_atomic(
         ):
             s.rollback()
             return None
+        if intent_operation_id is not None:
+            job_id = intent_job_id if intent_job_id is not None else subject_id
+            s.add(OperationIntent(
+                operation_id=intent_operation_id,
+                kind=kind,
+                status="executing",
+                repository=repo,
+                job_id=job_id,
+                approval_id=row.id,
+                branch=branch,
+                base_sha=base_sha,
+                parent_sha=parent_sha,
+                commit_sha=commit_sha,
+                diff_hash=diff_hash,
+                policy_snapshot=intent_policy_snapshot or {},
+                payload=intent_payload or {},
+            ))
+            if job_id is not None and kind in ("open_pr", "merge"):
+                jr = s.get(RepairJob, job_id)
+                if jr is not None:
+                    jr.last_operation_id = intent_operation_id
         audit.append(s, "autonomy", "approval.claimed", repo, {
             "approval_id": row.id, "kind": row.kind, "pin": row.pin[:16],
             "branch": row.branch, "commit_sha": (row.commit_sha or "")[:12] or None,
+            "operation_id": intent_operation_id,
         })
         return to_dict(row)
 
@@ -289,6 +339,10 @@ def mark_executed(db: Database, approval_id: int, result: dict[str, Any] | None 
         row = s.get(Approval, approval_id)
         if row is None:
             return
+        if row.status in ("executed", "rejected", "expired", "failed"):
+            raise ApprovalError(
+                f"approval {approval_id} is terminal ({row.status}) and cannot be overwritten"
+            )
         if row.status == "uncertain" and not allow_uncertain:
             raise ApprovalError(
                 f"approval {approval_id} is uncertain and requires reconciliation"
@@ -308,6 +362,8 @@ def mark_uncertain(db: Database, approval_id: int, result: dict[str, Any] | None
         row = s.get(Approval, approval_id)
         if row is None:
             return
+        if row.status in ("executed", "rejected", "expired", "failed"):
+            return
         row.status = "uncertain"
         row.executed_at = datetime.now(UTC)
         row.result, row.error = result or {}, error[:2000]
@@ -318,9 +374,21 @@ def mark_uncertain(db: Database, approval_id: int, result: dict[str, Any] | None
 
 def requeue_rate_limited(db: Database, approval_id: int, reason: str) -> None:
     """Return an explicitly rate-limited claim (no remote effect occurred) to `approved`."""
+    now = datetime.now(UTC)
     with db.session() as s:
         row = s.get(Approval, approval_id)
         if row is None or row.status != "executing":
+            return
+        active_intent = s.scalars(select(OperationIntent).where(
+            OperationIntent.approval_id == approval_id,
+            OperationIntent.status.in_(("succeeded", "uncertain", "reconciliation_required")),
+        ).limit(1)).first()
+        if active_intent is not None:
+            raise ApprovalError(
+                f"approval {approval_id} has {active_intent.status} intent and cannot be requeued"
+            )
+        if row.expires_at < now:
+            _expire(s, row)
             return
         row.status = "approved"
         row.claimed_at = None

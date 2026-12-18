@@ -581,7 +581,11 @@ class AutonomyPolicy:
                 (row.base_sha, base_sha),
                 (row.diff_hash, diff_hash),
             )
-            if any(expected is not None and actual != expected for expected, actual in checks):
+            if any(
+                (expected is not None and actual != expected)
+                or (actual is not None and expected != actual)
+                for expected, actual in checks
+            ):
                 return None
             s.expunge(row)
             return row

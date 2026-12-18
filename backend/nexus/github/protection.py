@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -12,7 +13,7 @@ from sqlalchemy import func, select
 from nexus.config import Settings
 from nexus.db.models import AuditLog, RepositoryPolicy
 from nexus.db.session import Database
-from nexus.github.client import GitHubClient, GitHubError
+from nexus.github.client import GitHubClient, GitHubError, RateLimitExhausted
 
 
 class ProtectionError(RuntimeError):
@@ -54,13 +55,13 @@ def _has_audited_unprotected_waiver(db: Database, full_name: str) -> bool:
                 func.lower(AuditLog.target) == key,
             )
             .order_by(AuditLog.id.desc())
-            .limit(10)
+            .limit(20)
         ).all()
     for entry in audit_row:
         changes = dict((entry.details or {}).get("changes") or {})
-        val = changes.get("allow_unprotected_default_branch")
-        if isinstance(val, list) and len(val) == 2 and val[1] is True:
-            return True
+        if "allow_unprotected_default_branch" in changes:
+            val = changes["allow_unprotected_default_branch"]
+            return isinstance(val, list) and len(val) == 2 and val[1] is True
     return False
 
 
@@ -69,21 +70,40 @@ def _rules_protect_branch(rules: list[dict[str, Any]]) -> bool:
     return any(str(rule.get("type") or "").lower() in protective for rule in rules)
 
 
-def _rulesets_active_for_default(rulesets: list[dict[str, Any]], default_branch: str) -> bool:
+def _ref_matches_pattern(pattern: str, ref: str, default_branch: str) -> bool:
+    pat = str(pattern or "").strip()
+    if not pat:
+        return False
+    if pat in ("~DEFAULT_BRANCH", "~ALL", ref, default_branch):
+        return True
+    if any(ch in pat for ch in ("*", "?", "[")):
+        return fnmatch.fnmatchcase(ref, pat) or fnmatch.fnmatchcase(default_branch, pat)
+    return False
+
+
+def _ruleset_targets_default(rs: dict[str, Any], default_branch: str) -> bool:
+    if str(rs.get("enforcement") or "").lower() != "active":
+        return False
     ref = f"refs/heads/{default_branch}"
+    cond = rs.get("conditions") or {}
+    ref_name = cond.get("ref_name") if isinstance(cond, dict) else None
+    include = ref_name.get("include") if isinstance(ref_name, dict) else []
+    exclude = ref_name.get("exclude") if isinstance(ref_name, dict) else []
+    if isinstance(exclude, list) and any(
+        _ref_matches_pattern(str(pat), ref, default_branch) for pat in exclude
+    ):
+        return False
+    return isinstance(include, list) and any(
+        _ref_matches_pattern(str(pat), ref, default_branch) for pat in include
+    )
+
+
+def _rulesets_active_for_default(rulesets: list[dict[str, Any]], default_branch: str) -> bool:
     for rs in rulesets:
-        if str(rs.get("enforcement") or "").lower() != "active":
+        if not isinstance(rs, dict) or not _ruleset_targets_default(rs, default_branch):
             continue
-        cond = rs.get("conditions") or {}
-        ref_name = cond.get("ref_name") if isinstance(cond, dict) else None
-        include = ref_name.get("include") if isinstance(ref_name, dict) else []
-        exclude = ref_name.get("exclude") if isinstance(ref_name, dict) else []
-        if isinstance(exclude, list) and ref in exclude:
-            continue
-        if isinstance(include, list) and any(
-            pat in ("~DEFAULT_BRANCH", "~ALL", ref, f"refs/heads/{default_branch}")
-            for pat in include
-        ):
+        rules = rs.get("rules")
+        if isinstance(rules, list) and _rules_protect_branch(rules):
             return True
     return False
 
@@ -99,6 +119,10 @@ async def _fetch_optional(
     try:
         data = await client.get_json(path)
         return 200, data, ""
+    except RateLimitExhausted as exc:
+        raise ProtectionError(
+            f"GitHub API rate limit while querying {path}: {exc}"
+        ) from exc
     except GitHubError as exc:
         if exc.status in (403, 404):
             return exc.status, None, str(exc)
@@ -208,7 +232,7 @@ async def verify_live_protection(
             reason=f"remote target branch {target_branch!r} already exists",
         )
 
-    tr_status, tr_data, _ = await _fetch_optional(
+    tr_status, tr_data, tr_msg = await _fetch_optional(
         client, f"{repo_path}/rules/branches/{q_target}"
     )
     target_rules = tr_data if tr_status == 200 and isinstance(tr_data, list) else []
@@ -220,18 +244,37 @@ async def verify_live_protection(
             reason=f"target branch {target_branch!r} is blocked by a repository ruleset",
         )
 
-    # Live branch protection + rulesets inspection (never trust cached DB flag).
+    # Live branch protection + rulesets (incl. org parents) inspection (never cached DB flag).
     prot_status, prot_data, prot_msg = await _fetch_optional(
         client, f"{repo_path}/branches/{q_def}/protection"
     )
     br_status, br_data, br_msg = await _fetch_optional(
         client, f"{repo_path}/rules/branches/{q_def}"
     )
-    rs_status, rs_data, rs_msg = await _fetch_optional(client, f"{repo_path}/rulesets")
+    rs_status, rs_data, rs_msg = await _fetch_optional(
+        client, f"{repo_path}/rulesets?includes_parents=true"
+    )
 
     classic = prot_data if prot_status == 200 and isinstance(prot_data, dict) else None
     branch_rules = br_data if br_status == 200 and isinstance(br_data, list) else []
-    repo_rulesets = rs_data if rs_status == 200 and isinstance(rs_data, list) else []
+    raw_rulesets = rs_data if rs_status == 200 and isinstance(rs_data, list) else []
+    repo_rulesets: list[dict[str, Any]] = []
+    detail_forbidden_msg = ""
+    for rs in raw_rulesets:
+        if not isinstance(rs, dict):
+            continue
+        item = dict(rs)
+        if _ruleset_targets_default(item, default_branch) and not isinstance(
+            item.get("rules"), list
+        ) and item.get("id") is not None:
+            ds_status, ds_data, ds_msg = await _fetch_optional(
+                client, f"{repo_path}/rulesets/{item['id']}"
+            )
+            if ds_status == 200 and isinstance(ds_data, dict):
+                item = ds_data
+            elif ds_status == 403 and not detail_forbidden_msg:
+                detail_forbidden_msg = ds_msg or "HTTP 403 querying ruleset details"
+        repo_rulesets.append(item)
 
     if classic is not None:
         allow_fp = classic.get("allow_force_pushes")
@@ -259,7 +302,7 @@ async def verify_live_protection(
 
     if req_prot and not default_protected:
         # Private repos on lower GitHub plans often return 403 on protection/rulesets.
-        forbidden = [s for s in (prot_status, br_status, rs_status) if s == 403]
+        forbidden = [s for s in (prot_status, br_status, rs_status, tr_status) if s == 403]
         waiver_ok = (
             bool(repo.get("private"))
             and _has_audited_unprotected_waiver(db, key)
@@ -274,8 +317,10 @@ async def verify_live_protection(
                 waiver_used=True,
                 reason="explicit audited waiver allows unprotected private default branch",
             )
-        if forbidden:
-            detail = prot_msg or br_msg or rs_msg or "HTTP 403"
+        if forbidden or detail_forbidden_msg:
+            detail = (
+                prot_msg or br_msg or rs_msg or detail_forbidden_msg or tr_msg or "HTTP 403"
+            )
             return ProtectionReport(
                 False, "protection_inaccessible", key, checked_at,
                 default_branch=default_branch, default_head_sha=default_head_sha,

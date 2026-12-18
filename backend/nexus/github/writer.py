@@ -133,6 +133,8 @@ class GitHubWriter:
     # ------------------------------------------------------------------ repositories
     async def create_private_repository(self, name: str, description: str, *,
                                         claimed_approval_id: int | None = None) -> dict[str, Any]:
+        self.policy.check_stop()
+        self.policy.require_audit_intact()
         self.policy.check_new_repo(name, private=True)
         full_name = f"{self.policy.settings.github_owner}/{name}"
         daily_log = name.lower() == self.policy.settings.daily_commit_repo.lower()
@@ -168,7 +170,7 @@ class GitHubWriter:
             return  # the daily log; paths are checked in commit_files
         self.policy.check_branch(branch, default_branch)
         if not fresh:
-            self.policy.check_contribution_repo(full_name)
+            self.policy.check_branch_push_repo(full_name)
 
     async def create_feature_branch(self, full_name: str, branch: str, from_sha: str,
                                     default_branch: str, *, pin: str | None = None,
@@ -190,6 +192,7 @@ class GitHubWriter:
     async def create_branch(self, full_name: str, branch: str, from_sha: str,
                             default_branch: str, pin: str | None = None) -> None:
         self.policy.check_stop()
+        self.policy.require_audit_intact()
         self.policy.check_repo(full_name)
         self.policy.check_branch(branch, default_branch)
         self.policy.check_operation("branch_push", full_name, pin)
@@ -205,14 +208,14 @@ class GitHubWriter:
                            expected_head: str, files: dict[str, str | None],
                            message: str) -> CommitResult:
         """Commit text files (None = delete) on top of `expected_head`; refuses if it moved."""
+        self.policy.require_audit_intact()
         self._check_write(full_name, branch, default_branch)
         if not files:
             raise PolicyViolation("empty commit refused")
         for path in files:
             if path.startswith("/") or ".." in path.split("/") or path.startswith(".git/"):
                 raise PolicyViolation(f"refused path {path!r}")
-        daily = branch == default_branch and self._is_daily_log(full_name) \
-            and full_name.lower() not in self._created
+        daily = branch == default_branch and self._is_daily_log(full_name)
         if daily:
             for path, content in files.items():
                 if content is None or not DAILY_LOG_PATH.match(path):
@@ -260,6 +263,7 @@ class GitHubWriter:
 
     async def delete_branch(self, full_name: str, branch: str, default_branch: str, *,
                             authorized: bool = False) -> None:
+        self.policy.require_audit_intact()
         self.policy.check_delete_branch(full_name, branch, default_branch, authorized=authorized)
         await self._call("DELETE",
                          f"{self._repo(full_name)}/git/refs/heads/{quote(branch, safe='/')}",
@@ -310,9 +314,11 @@ class GitHubWriter:
         return pr
 
     async def comment(self, full_name: str, number: int, body: str) -> None:
+        self.policy.require_audit_intact()
         self.policy.check_contribution_repo(full_name)
         await self._call("POST", f"{self._repo(full_name)}/issues/{number}/comments",
                          {"body": body[:60_000]})
+        self._audit("github.comment", full_name, {"number": number, "length": len(body)})
 
     async def merge_pull_request(
         self,

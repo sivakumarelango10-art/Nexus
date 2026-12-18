@@ -38,7 +38,7 @@ class Database:
         """Create additive partial unique indexes and immutability triggers."""
         if self.engine.dialect.name != "sqlite":
             return
-        statements = (
+        index_statements = (
             "CREATE UNIQUE INDEX IF NOT EXISTS ix_approvals_active_pin "
             "ON approvals (kind, repository, pin) "
             "WHERE status IN ('pending', 'approved', 'executing')",
@@ -46,25 +46,58 @@ class Database:
             "ON operation_intents (kind, repository, branch) "
             "WHERE branch IS NOT NULL AND status IN "
             "('pending', 'executing', 'uncertain', 'reconciliation_required')",
-            "CREATE TRIGGER IF NOT EXISTS trg_approvals_immutable_pins "
-            "BEFORE UPDATE ON approvals "
-            "WHEN OLD.status != 'pending' AND ("
-            "NEW.kind != OLD.kind OR "
-            "NEW.repository != OLD.repository OR "
-            "IFNULL(NEW.subject_id, -1) != IFNULL(OLD.subject_id, -1) OR "
-            "NEW.pin != OLD.pin OR "
-            "IFNULL(NEW.branch, '') != IFNULL(OLD.branch, '') OR "
-            "IFNULL(NEW.commit_sha, '') != IFNULL(OLD.commit_sha, '') OR "
-            "IFNULL(NEW.parent_sha, '') != IFNULL(OLD.parent_sha, '') OR "
-            "IFNULL(NEW.base_sha, '') != IFNULL(OLD.base_sha, '') OR "
-            "IFNULL(NEW.diff_hash, '') != IFNULL(OLD.diff_hash, '')"
-            ") BEGIN "
-            "SELECT RAISE(ABORT, 'approval bindings are immutable after authorization'); "
-            "END",
+        )
+        triggers: tuple[tuple[str, str], ...] = (
+            (
+                "trg_approvals_immutable_pins",
+                "CREATE TRIGGER trg_approvals_immutable_pins "
+                "BEFORE UPDATE ON approvals "
+                "WHEN ("
+                "NEW.kind IS NOT OLD.kind OR "
+                "NEW.repository IS NOT OLD.repository OR "
+                "NEW.subject_id IS NOT OLD.subject_id OR "
+                "NEW.pin IS NOT OLD.pin OR "
+                "NEW.branch IS NOT OLD.branch OR "
+                "NEW.commit_sha IS NOT OLD.commit_sha OR "
+                "NEW.parent_sha IS NOT OLD.parent_sha OR "
+                "NEW.base_sha IS NOT OLD.base_sha OR "
+                "NEW.diff_hash IS NOT OLD.diff_hash"
+                ") BEGIN "
+                "SELECT RAISE(ABORT, 'approval bindings are immutable'); "
+                "END",
+            ),
+            (
+                "trg_approvals_immutable_lifecycle",
+                "CREATE TRIGGER trg_approvals_immutable_lifecycle "
+                "BEFORE UPDATE ON approvals "
+                "WHEN ("
+                "(OLD.status IN ('executed', 'rejected', 'expired', 'failed') "
+                "AND NEW.status IS NOT OLD.status) OR "
+                "(OLD.status = 'uncertain' "
+                "AND NEW.status NOT IN ('uncertain', 'executed', 'failed')) OR "
+                "(OLD.status IN ('approved', 'executing') AND NEW.status = 'pending') OR "
+                "(OLD.status = 'executing' AND NEW.status = 'approved' "
+                "AND NEW.claimed_at IS NOT NULL) OR "
+                "(OLD.status != 'pending' AND NEW.expires_at > OLD.expires_at) OR "
+                "(OLD.decided_by IS NOT NULL AND "
+                "(NEW.decided_by IS NOT OLD.decided_by "
+                "OR NEW.decided_at IS NOT OLD.decided_at))"
+                ") BEGIN "
+                "SELECT RAISE(ABORT, 'invalid approval lifecycle transition'); "
+                "END",
+            ),
         )
         with self.engine.begin() as conn:
-            for stmt in statements:
+            for stmt in index_statements:
                 conn.execute(text(stmt))
+            for name, ddl in triggers:
+                existing_sql = conn.execute(
+                    text("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=:n"),
+                    {"n": name},
+                ).scalar()
+                if existing_sql != ddl:
+                    conn.execute(text(f"DROP TRIGGER IF EXISTS {name}"))
+                    conn.execute(text(ddl))
 
     def _add_missing_columns(self) -> None:
         """Additive-only schema upgrade: create nullable columns added after a table existed.
