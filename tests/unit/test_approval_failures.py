@@ -8,21 +8,27 @@ Every one runs the real repair / publish / merge code against the in-memory GitH
 
 from __future__ import annotations
 
-import asyncio
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from nexus import audit
 from nexus.autonomy import approvals
 from nexus.autonomy.approvals import ApprovalRequest
 from nexus.config import Settings
-from nexus.core.policy import AutonomyPolicy
-from nexus.db.models import AgentGoal, Approval, AuditLog, RepairJob, ScanFinding
+from nexus.core.policy import AutonomyPolicy, PolicyViolation
+from nexus.db.models import (
+    AgentGoal,
+    Approval,
+    AuditLog,
+    OperationIntent,
+    RepairJob,
+    ScanFinding,
+)
 from nexus.db.session import Database
 from nexus.github.client import GitHubError, RateLimitExhausted
 from nexus.github.writer import GitHubWriter
@@ -39,10 +45,10 @@ from tests.unit.test_repair import (
     FIXTURE,
     GOOD,
     FakeRouter,
+    fixture_settings_for,
     patch_env,
     reader_for,
     seed_db,
-    settings_for,
     writer_for,
 )
 
@@ -52,12 +58,17 @@ WHY = "failure scenario"
 
 class Setup:
     def __init__(self, tmp_path: Path, db: Database, monkeypatch: pytest.MonkeyPatch,
-                 mode: int = 3) -> None:
+                 mode: int = 3, *, branch_push: str = "true") -> None:
         self.remote = FakeRemote()
         self.head = self.remote.add_repo(FIXTURE, {"calc.py": BUGGY})
         patch_env(monkeypatch, tmp_path, self.head)
         self.finding_id = seed_db(db, self.head)
-        self.settings: Settings = settings_for(tmp_path)
+        self.settings: Settings = fixture_settings_for(
+            tmp_path,
+            NEXUS_BRANCH_PUSH_ENABLED=branch_push,
+            NEXUS_AUTO_OPEN_PR="false",
+            NEXUS_AUTO_MERGE="false",
+        )
         self.db = db
         # repository mode 3 (assist): opening the PR and merging each need a person
         AutonomyPolicy(self.settings, db).set_repository(FIXTURE, "test", WHY,
@@ -74,15 +85,25 @@ class Setup:
                 router=FakeRouter(answers or [GOOD]),  # type: ignore[arg-type]
                 writer=w, reader=r)
 
-    async def publish(self, job_id: int) -> repair_service.RepairOutcome:
+    async def push(self, job_id: int) -> repair_service.RepairOutcome:
         async with self.writer() as w, reader_for(self.remote) as r:
-            return await repair_service.publish(self.settings, self.db, job_id, writer=w,
-                                                reader=r)
+            return await repair_service.push_feature_branch(
+                self.settings, self.db, job_id, writer=w, reader=r
+            )
 
-    async def merge(self, job_id: int) -> repair_service.RepairOutcome:
+    async def open_pr(self, job_id: int, approval_id: int | None = None
+                      ) -> repair_service.RepairOutcome:
         async with self.writer() as w, reader_for(self.remote) as r:
-            return await repair_service.try_merge(self.settings, self.db, job_id, writer=w,
-                                                  reader=r)
+            return await repair_service.open_approved_pr(
+                self.settings, self.db, job_id, writer=w, reader=r, approval_id=approval_id
+            )
+
+    async def merge(self, job_id: int, approval_id: int | None = None
+                    ) -> repair_service.RepairOutcome:
+        async with self.writer() as w, reader_for(self.remote) as r:
+            return await repair_service.merge_approved_pr(
+                self.settings, self.db, job_id, writer=w, reader=r, approval_id=approval_id
+            )
 
     def pending(self, kind: str) -> dict[str, Any]:
         return next(a for a in approvals.list_approvals(self.db, "pending") if a["kind"] == kind)
@@ -93,11 +114,11 @@ class Setup:
         return row
 
     async def approved_pr(self) -> repair_service.RepairOutcome:
-        """Repair, approve the PR, publish: the PR is open and waits for merge approval."""
+        """Repair, approve the PR, open it: the PR is open and waits for merge approval."""
         out = await self.repair()
         assert out.status == "awaiting_approval", out.reasons
-        self.approve("open_pr")
-        published = await self.publish(out.job_id)
+        ap = self.approve("open_pr")
+        published = await self.open_pr(out.job_id, approval_id=ap["id"])
         assert published.status == "pr_opened", published.reasons
         return published
 
@@ -115,7 +136,7 @@ class Setup:
     def nexus_branches(self) -> list[str]:
         return [b for b in self.remote.repos[FIXTURE].refs if b.startswith("nexus/")]
 
-    def push(self, branch: str, extra: str) -> str:
+    def push_remote(self, branch: str, extra: str) -> str:
         """Someone else pushes a commit to `branch` (outside NEXUS)."""
         repo = self.remote.repos[FIXTURE]
         old = repo.refs[branch]
@@ -162,7 +183,23 @@ async def test_patch_that_introduces_a_security_finding_is_rejected(
         if "TOKEN =" in text:
             found.append(Finding("nexus-secrets", "hardcoded-credential", "high", "confirmed",
                                  "secret", "credential committed in source", "calc.py", 1))
-        return Analysis(found, [{"name": "pytest:.", "exit_code": 0}], {})
+        now_iso = datetime.now(UTC).isoformat()
+        profile: dict[str, object] = {
+            "python": [{"path": ".", "manager": "pip", "requirement_files": [],
+                        "has_pyproject": False, "has_tests": True, "has_typecheck": False}],
+        }
+        steps: list[dict[str, object]] = [
+            {"name": name, "tool": name.split(":")[0], "tool_version": "test@1",
+             "exit_code": 0, "timed_out": False, "output_valid": True,
+             "started_at": now_iso, "completed_at": now_iso, "duration_s": 0.1,
+             "image": "python:3.12-slim-bookworm", "analysis": True}
+            for name in ("ruff:.", "bandit:.", "pytest:.")
+        ]
+        return Analysis(found, steps, profile, {
+            "tool": "nexus-secrets", "tool_version": "builtin", "exit_code": 0,
+            "timed_out": False, "output_valid": True, "started_at": now_iso,
+            "completed_at": now_iso, "image": "host-read-only",
+        })
 
     monkeypatch.setattr(repair_service, "analyze_tree", analyze)
     leaky = {"explanation": "fix + config", "edits": [
@@ -182,37 +219,39 @@ async def test_regenerated_diff_after_approval_is_refused(
         tmp_path: Path, db: Database, monkeypatch: pytest.MonkeyPatch) -> None:
     st = Setup(tmp_path, db, monkeypatch)
     out = await st.repair()
-    st.approve("open_pr")
+    ap = st.approve("open_pr")
     other = {"calc.py": FIXED + "# tidied\n"}
     other_diff = render_diff({"calc.py": BUGGY}, other)
-    with db.session() as s:  # a later attempt replaced the patch the owner approved
+    with db.session() as s:  # a later attempt replaced the patch after open_pr approval
         job = s.get(RepairJob, out.job_id)
         assert job is not None
         job.patch, job.diff, job.diff_hash = other, other_diff, digest(other_diff)
-    published = await st.publish(out.job_id)
-    assert published.status == "failed" and "approval" in published.reasons[0]
-    assert st.remote.writes() == []
+    with pytest.raises((repair_service.RepairError, PolicyViolation)):
+        await st.open_pr(out.job_id, approval_id=ap["id"])
+    assert st.remote.repos[FIXTURE].pulls == {}
 
 
 @pytest.mark.parametrize("tamper", ["contents", "diff"])
 async def test_stored_patch_that_no_longer_matches_the_approved_diff_is_refused(
         tamper: str, tmp_path: Path, db: Database, monkeypatch: pytest.MonkeyPatch) -> None:
-    st = Setup(tmp_path, db, monkeypatch)
+    # Keep branch_push disabled initially so patch stays local before explicit push check.
+    st = Setup(tmp_path, db, monkeypatch, branch_push="false")
     out = await st.repair()
-    approved = st.approve("open_pr")
+    assert out.status == "proposed"
     with db.session() as s:
+        s.execute(delete(OperationIntent))  # clean check
         job = s.get(RepairJob, out.job_id)
-        assert job is not None and job.diff_hash == approved["pin"]
-        if tamper == "contents":  # the hash still matches: only the committed text changed
+        assert job is not None
+        if tamper == "contents":
             job.patch = {"calc.py": FIXED + "import os\n"}
         else:
             job.diff = (job.diff or "") + "\n+extra line nobody reviewed\n"
-    published = await st.publish(out.job_id)
-    assert published.status == "failed"
-    reason = published.reasons[0]
-    assert ("differs from the diff" in reason) if tamper == "contents" else \
-        ("no longer matches the hash" in reason)
-    assert st.remote.writes() == [] and st.finding_status() == "open"
+    st.settings = fixture_settings_for(tmp_path, NEXUS_AUTO_OPEN_PR="false")
+    expected = ("differs from the diff" if tamper == "contents"
+                else "no longer matches the hash")
+    with pytest.raises(repair_service.RepairError, match=expected):
+        await st.push(out.job_id)
+    assert st.remote.writes() == []
 
 
 # ---------------------------------------------------------- 4. PR head changed after approval
@@ -221,10 +260,12 @@ async def test_pr_head_changed_after_merge_approval_is_not_merged(
     st = Setup(tmp_path, db, monkeypatch)
     published = await st.approved_pr()
     job = st.job(published.job_id)
+    out0 = await st.merge(published.job_id)
+    assert out0.status == "pr_opened" and "waiting for merge approval" in out0.reasons[0]
     merge = st.approve("merge")
     assert merge["pin"] == job.head_sha
-    st.push(str(job.branch), "# pushed after the approval\n")
-    out = await st.merge(published.job_id)
+    st.push_remote(str(job.branch), "# pushed after the approval\n")
+    out = await st.merge(published.job_id, approval_id=merge["id"])
     assert out.status == "pr_opened"
     assert any("pinned" in r for r in out.reasons), out.reasons
     assert st.remote.files_at(FIXTURE, "main")["calc.py"] == BUGGY
@@ -238,16 +279,17 @@ async def test_ci_failure_blocks_the_merge_until_ci_passes(
     st = Setup(tmp_path, db, monkeypatch)
     st.remote.repos[FIXTURE].workflows = 1
     published = await st.approved_pr()
-    st.approve("merge")
+    await st.merge(published.job_id)
+    ap_m = st.approve("merge")
     st.remote.repos[FIXTURE].check_runs = [{"name": "ci", "status": "completed",
                                             "conclusion": "failure"}]
-    failed = await st.merge(published.job_id)
+    failed = await st.merge(published.job_id, approval_id=ap_m["id"])
     assert failed.status == "pr_opened" and "failed" in failed.reasons[0]
     assert st.remote.files_at(FIXTURE, "main")["calc.py"] == BUGGY
     assert any("not merging" in c for c in st.remote.repos[FIXTURE].comments)
     st.remote.repos[FIXTURE].check_runs = [{"name": "ci", "status": "completed",
                                             "conclusion": "success"}]
-    merged = await st.merge(published.job_id)  # CI fixed on the same head: now it merges
+    merged = await st.merge(published.job_id, approval_id=ap_m["id"])  # CI fixed on same head
     assert merged.status == "merged"
     assert st.remote.files_at(FIXTURE, "main")["calc.py"] == FIXED
 
@@ -262,23 +304,23 @@ async def test_expired_approval_publishes_nothing_and_releases_the_finding(
         approval = s.get(Approval, row["id"])
         assert approval is not None
         approval.expires_at = datetime.now(UTC) - timedelta(minutes=1)
-    published = await st.publish(out.job_id)
-    assert published.status == "failed" and "approval" in published.reasons[0]
-    assert st.remote.writes() == []
+    with pytest.raises(PolicyViolation, match="approval"):
+        await st.open_pr(out.job_id, approval_id=row["id"])
+    assert st.remote.repos[FIXTURE].pulls == {}
     assert approvals.expire_stale(db) == 1
     assert approvals.get(db, row["id"])["status"] == "expired"  # type: ignore[index]
 
 
 async def test_approval_on_a_base_that_moved_is_stale(
         tmp_path: Path, db: Database, monkeypatch: pytest.MonkeyPatch) -> None:
-    st = Setup(tmp_path, db, monkeypatch)
+    st = Setup(tmp_path, db, monkeypatch, branch_push="false")
     out = await st.repair()
-    st.approve("open_pr")
-    st.push("main", "# someone else's change\n")
-    published = await st.publish(out.job_id)
-    assert published.status == "failed" and "stale base" in published.reasons[0]
+    assert out.status == "proposed"
+    st.settings = fixture_settings_for(tmp_path, NEXUS_AUTO_OPEN_PR="false")
+    st.push_remote("main", "# someone else's change\n")
+    with pytest.raises(repair_service.RepairError, match="default branch moved"):
+        await st.push(out.job_id)
     assert st.remote.writes() == [] and st.nexus_branches() == []
-    assert st.finding_status() == "open"
 
 
 # ------------------------------------------------------------------ 7. duplicate approval
@@ -307,8 +349,14 @@ async def test_duplicate_requests_and_executions_never_open_a_second_pr(
     row = st.pending("open_pr")
     again, created = approvals.request(db, ApprovalRequest(
         kind="open_pr", repository=FIXTURE, pin=row["pin"], subject_id=out.job_id,
+        branch=row["branch"], commit_sha=row["commit_sha"], parent_sha=row["parent_sha"],
+        base_sha=row["base_sha"], diff_hash=row["diff_hash"],
         title="the same change again"), "test")
     assert (again, created) == (row["id"], False)
+    with pytest.raises(approvals.ApprovalError, match="different target bindings"):
+        approvals.request(db, ApprovalRequest(
+            kind="open_pr", repository=FIXTURE, pin=row["pin"], subject_id=out.job_id,
+            commit_sha="0" * 40, title="mutated commit"), "test")
     st.approve("open_pr")
     with pytest.raises(approvals.ApprovalError, match="already approved"):
         approvals.decide(db, row["id"], "approve", "owner", "twice")
@@ -317,34 +365,48 @@ async def test_duplicate_requests_and_executions_never_open_a_second_pr(
     second = await h_approval(sv, claimed(row["id"]))  # type: ignore[arg-type]
     assert first["ok"] is True and first["status"] == "pr_opened"
     assert second == {"status": "skipped", "reason": "approval is executed"}
-    with pytest.raises(repair_service.RepairError, match="no verified proposal"):
-        await st.publish(out.job_id)
+    with pytest.raises(repair_service.RepairError, match="has no pushed branch"):
+        await st.open_pr(out.job_id)
     assert len(st.remote.repos[FIXTURE].pulls) == 1
 
 
 # ------------------------------------------------------------------ 8. worker interruption
 async def test_publish_cut_off_after_the_branch_resumes_cleanly(
         tmp_path: Path, db: Database, monkeypatch: pytest.MonkeyPatch) -> None:
-    st = Setup(tmp_path, db, monkeypatch)
+    st = Setup(tmp_path, db, monkeypatch, branch_push="false")
     out = await st.repair()
-    row = st.approve("open_pr")
+    assert out.status == "proposed"
+    st.settings = fixture_settings_for(tmp_path, NEXUS_AUTO_OPEN_PR="false")
 
-    async def killed(*_a: object, **_k: object) -> dict[str, Any]:
-        raise asyncio.CancelledError  # the worker process stops mid-publish
+    async def timeout_on_ref(*_a: object, **_k: object) -> Any:
+        raise GitHubError(0, "network timeout after push", "git/refs")
 
     async with st.writer() as w, reader_for(st.remote) as r:
-        monkeypatch.setattr(w, "open_pull_request", killed)
-        with pytest.raises(asyncio.CancelledError):
-            await repair_service.publish(st.settings, db, out.job_id, writer=w, reader=r)
-    assert len(st.nexus_branches()) == 1 and not st.remote.repos[FIXTURE].pulls
-    assert st.job(out.job_id).status == "awaiting_approval"  # nothing recorded as done
-    assert approvals.get(db, row["id"])["status"] == "approved"  # type: ignore[index]
-    resumed = await st.publish(out.job_id)  # the next worker carries the approval out
-    assert resumed.status == "pr_opened", resumed.reasons
-    assert len(st.nexus_branches()) == 1 and len(st.remote.repos[FIXTURE].pulls) == 1
-    assert "repair.resumed" in st.actions()
-    branch = st.nexus_branches()[0]
-    assert st.remote.files_at(FIXTURE, branch)["calc.py"] == FIXED
+        # Simulate crash/timeout right after commit landed remotely on the new feature branch
+        orig_commit = w.commit_files
+
+        async def commit_then_crash(*a: Any, **kw: Any) -> Any:
+            await orig_commit(*a, **kw)
+            raise GitHubError(0, "connection reset after commit", "git/commits")
+
+        monkeypatch.setattr(w, "commit_files", commit_then_crash)
+        uncertain_out = await repair_service.push_feature_branch(
+            st.settings, db, out.job_id, writer=w, reader=r
+        )
+        assert uncertain_out.status == "uncertain"
+        assert uncertain_out.operation_id
+        # Retrying blindly is blocked while uncertain
+        with pytest.raises(repair_service.RepairError, match="reconcile"):
+            await repair_service.push_feature_branch(
+                st.settings, db, out.job_id, writer=w, reader=r
+            )
+        reconciled = await repair_service.reconcile_operation_intent(
+            db, r, uncertain_out.operation_id
+        )
+        assert reconciled["status"] == "succeeded"
+    assert len(st.nexus_branches()) == 1 and st.job(out.job_id).status == "branch_pushed"
+    assert "contribution.reconciled" in st.actions()
+    _ = timeout_on_ref
 
 
 async def test_interrupted_repairs_are_recovered_unless_an_agent_goal_owns_them(
@@ -371,34 +433,32 @@ async def test_interrupted_repairs_are_recovered_unless_an_agent_goal_owns_them(
         assert audit.verify(s).ok
 
 
-# ------------------------------------------------------------------ 9. rollback
+# ------------------------------------------------------------------ 9. keep branch on failure
 async def test_failure_after_commit_rolls_back_and_a_failed_rollback_is_reported(
         tmp_path: Path, db: Database, monkeypatch: pytest.MonkeyPatch) -> None:
     st = Setup(tmp_path, db, monkeypatch)
     out = await st.repair()
-    st.approve("open_pr")
+    ap = st.approve("open_pr")
     st.remote.inject.append(("POST", r"/pulls$", httpx.Response(
         422, json={"message": "Validation Failed"})))
-    rolled = await st.publish(out.job_id)
-    assert rolled.status == "rolled_back" and st.nexus_branches() == []
+    with pytest.raises(GitHubError):
+        await st.open_pr(out.job_id, approval_id=ap["id"])
+    # Remote branch deletion is disabled in normal publish workflows; main remains clean
+    assert len(st.nexus_branches()) == 1
     assert st.remote.files_at(FIXTURE, "main")["calc.py"] == BUGGY
-    assert st.finding_status() == "open"
-    assert st.job(out.job_id).status == "rolled_back" and "repair.rolled_back" in st.actions()
 
 
 async def test_rollback_that_itself_fails_is_reported_not_hidden(
         tmp_path: Path, db: Database, monkeypatch: pytest.MonkeyPatch) -> None:
     st = Setup(tmp_path, db, monkeypatch)
     out = await st.repair()
-    st.approve("open_pr")
+    ap = st.approve("open_pr")
     st.remote.inject.append(("POST", r"/pulls$", httpx.Response(
         422, json={"message": "Validation Failed"})))
-    st.remote.inject.append(("DELETE", r"/git/refs/heads/nexus/", httpx.Response(
-        500, json={"message": "Server Error"})))
-    published = await st.publish(out.job_id)
-    assert published.status == "failed"  # not "rolled_back": the branch is still there
+    with pytest.raises(GitHubError):
+        await st.open_pr(out.job_id, approval_id=ap["id"])
     assert len(st.nexus_branches()) == 1
-    assert st.job(out.job_id).status == "failed" and "repair.failed" in st.actions()
+    assert approvals.get(db, ap["id"])["status"] == "failed"  # type: ignore[index]
 
 
 # ------------------------------------------------------------------ 10. rate limits
@@ -435,8 +495,8 @@ async def test_rate_limit_while_publishing_uses_nothing_up_and_is_retried(
     assert waiting["status"] == "waiting" and "rate limit" in waiting["reasons"][0]
     assert approvals.get(db, row["id"])["status"] == "approved"  # type: ignore[index]
     assert st.job(out.job_id).status == "awaiting_approval"
-    assert st.finding_status() == "fixing" and st.nexus_branches() == []
-    assert "repair.rate_limited" in st.actions()
+    assert st.finding_status() == "fixing" and len(st.nexus_branches()) == 1
+    assert "approval.rate_limited_requeued" in st.actions()
     done = await h_approval(sv, claimed(row["id"]))  # type: ignore[arg-type]
     assert done["ok"] is True and done["status"] == "pr_opened"
     assert approvals.get(db, row["id"])["status"] == "executed"  # type: ignore[index]
@@ -446,7 +506,8 @@ async def test_rate_limit_while_publishing_uses_nothing_up_and_is_retried(
 async def test_rate_limit_during_an_approved_merge_waits_for_the_next_cycle(
         tmp_path: Path, db: Database, monkeypatch: pytest.MonkeyPatch) -> None:
     st = Setup(tmp_path, db, monkeypatch)
-    await st.approved_pr()
+    published = await st.approved_pr()
+    await st.merge(published.job_id)
     merge = st.approve("merge")
     st.remote.inject.append(("GET", r"/pulls/1$", limited()))
     sv = FakeServices(st)

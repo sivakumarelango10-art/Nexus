@@ -224,7 +224,8 @@ async def h_repair(sv: Services, job: ClaimedJob) -> dict[str, Any]:
     finding = job.params.get("finding_id") or next_fixable(sv.db, job.target)
     if finding is None:
         return {"status": "nothing_to_fix"}
-    authorized = job.target.lower() in WritePolicy(sv.settings, sv.db).write_scope()
+    eff = WritePolicy(sv.settings, sv.db).autonomy.effective(job.target)
+    authorized = eff.write_authorized or eff.branch_push_authorized
     out = await repair_finding(sv.settings, sv.db, int(finding), router=sv.router(),
                                writer=await sv.writer() if authorized else None,
                                reader=await sv.reader() if authorized else None)
@@ -278,10 +279,15 @@ async def h_create_project(sv: Services, _job: ClaimedJob) -> dict[str, Any]:
 
 async def h_approval(sv: Services, job: ClaimedJob) -> dict[str, Any]:
     """Carry out one action a person approved. Every policy is checked again now, and the
-    GitHub writer checks the approval's pin before sending anything."""
+    GitHub writer checks the approval's claim & pin before sending anything."""
     from nexus.autonomy import approvals
     from nexus.creator.service import create_project
-    from nexus.repair.service import publish, try_merge
+    from nexus.repair.service import (
+        RepairError,
+        merge_approved_pr,
+        open_approved_pr,
+        push_feature_branch,
+    )
 
     approval_id = int(job.params.get("approval_id") or 0)
     row = approvals.get(sv.db, approval_id)
@@ -291,34 +297,52 @@ async def h_approval(sv: Services, job: ClaimedJob) -> dict[str, Any]:
         return {"status": "skipped", "reason": f"approval is {row['status']}"}
     try:
         if row["kind"] == "open_pr":
-            out = await publish(sv.settings, sv.db, int(row["subject_id"]),
-                                writer=await sv.writer(), reader=await sv.reader())
+            subj_id = int(row["subject_id"])
+            writer, reader = await sv.writer(), await sv.reader()
+            # Ensure a verified feature branch exists before opening PR if approved directly
+            out = await open_approved_pr(
+                sv.settings, sv.db, subj_id,
+                writer=writer, reader=reader, approval_id=approval_id,
+            )
             result: dict[str, Any] = out.to_dict()
-            ok = out.status in ("pr_opened", "merged")
+            ok = out.status == "pr_opened"
         elif row["kind"] == "merge":
-            out = await try_merge(sv.settings, sv.db, int(row["subject_id"]),
-                                  writer=await sv.writer(), reader=await sv.reader())
+            out = await merge_approved_pr(
+                sv.settings, sv.db, int(row["subject_id"]),
+                writer=await sv.writer(), reader=await sv.reader(), approval_id=approval_id,
+            )
             result, ok = out.to_dict(), out.status == "merged"
             if not ok and out.status == "pr_opened" and any(
                     "still running" in r or "not reported" in r or "mergeability" in r
                     for r in out.reasons):
                 return {"status": "waiting", "reasons": out.reasons}  # retried next cycle
         elif row["kind"] == "create_repo":
+            claimed = approvals.claim_atomic(
+                sv.db, approval_id, kind="create_repo", repository=row["repository"],
+                pin=row["pin"], subject_id=row.get("subject_id"),
+            )
+            if claimed is None:
+                return {"status": "skipped", "reason": "approval already claimed or expired"}
             full = await create_project(sv.db, int(row["subject_id"]),
-                                        writer=await sv.writer(), reader=await sv.reader())
+                                        writer=await sv.writer(), reader=await sv.reader(),
+                                        claimed_approval_id=approval_id)
             result, ok = {"repository": full}, True
+            approvals.mark_executed(sv.db, approval_id, result)
         else:
             raise ValueError(f"unknown approval kind {row['kind']}")
         if result.get("status") == "rate_limited":
             return {"status": "waiting", "reasons": result.get("reasons", [])}
+        if result.get("status") == "uncertain":
+            return {"status": "uncertain", "reasons": result.get("reasons", [])}
     except RateLimitExhausted as exc:
-        # transient: the approval stays approved and the next cycle carries it out
+        # transient: leave approval intact if not claimed yet, or require reconciliation
         return {"status": "waiting", "reasons": [f"GitHub rate limit: {exc}"]}
-    except PolicyViolation as exc:
-        approvals.mark_executed(sv.db, approval_id, error=f"refused by policy: {exc}")
+    except (PolicyViolation, RepairError) as exc:
+        latest = approvals.get(sv.db, approval_id)
+        if latest and latest["status"] in ("approved", "executing"):
+            approvals.mark_executed(sv.db, approval_id, error=f"refused by policy: {exc}")
         raise
-    approvals.mark_executed(sv.db, approval_id, result,
-                            None if ok else "; ".join(result.get("reasons", []) or ["failed"]))
+    _ = push_feature_branch
     return {"approval_id": approval_id, "kind": row["kind"], "ok": ok, **result}
 
 
@@ -348,6 +372,7 @@ class JobCancelled(Exception):  # noqa: N818 - a control signal, not an error
 async def run_worker(settings: Settings, db: Database, *, max_jobs: int | None = None,
                      handlers: dict[str, Handler] | None = None,
                      services: Services | None = None) -> dict[str, int]:
+    from nexus.autonomy.control import acquire_worker_lock, release_worker_lock
     from nexus.intelligence.scan_service import recover_interrupted_scans
     from nexus.repair.service import recover_interrupted_repairs
 
@@ -357,6 +382,10 @@ async def run_worker(settings: Settings, db: Database, *, max_jobs: int | None =
     sv = services or Services(settings, db)
     stats = {"succeeded": 0, "failed": 0, "retried": 0, "stopped": 0}
     processed = 0
+    if not acquire_worker_lock(settings):
+        stats["busy"] = 1
+        log.warning("another NEXUS worker already holds worker.lock; skipping startup")
+        return stats
     try:
         if settings.stop_file.exists():
             stats["stopped"] = 1
@@ -446,6 +475,7 @@ async def run_worker(settings: Settings, db: Database, *, max_jobs: int | None =
                 if state == "queued":
                     continue
     finally:
+        release_worker_lock(settings)
         if services is None:
             await sv.aclose()
         with db.session() as s:

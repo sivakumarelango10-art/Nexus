@@ -218,6 +218,8 @@ def _default_writer(credential: GitHubCredential, settings: Settings, db: Databa
 
 async def _commit_day(db: Database, settings: Settings, day: date, now: datetime,
                       credential: GitHubCredential, writer: Any) -> dict[str, Any]:
+    if settings.stop_file.exists():
+        raise RuntimeError("emergency stop is active")
     full_name = settings.daily_commit_full_name
     async with writer:
         repo = await writer.repository(full_name)
@@ -226,6 +228,13 @@ async def _commit_day(db: Database, settings: Settings, day: date, now: datetime
             repo = await writer.create_private_repository(
                 settings.daily_commit_repo,
                 "NEXUS daily log: one report per day, committed when there was no other commit.")
+        if repo.get("private") is not True:
+            raise RuntimeError(
+                f"{full_name} must be private before committing daily log; refusing public write"
+            )
+        owner = str((repo.get("owner") or {}).get("login") or settings.github_owner)
+        if owner.lower() != settings.github_owner.lower():
+            raise RuntimeError(f"{full_name} owner {owner!r} does not match configured owner")
         branch = str(repo.get("default_branch") or "main")
         head = await writer.ref_sha(full_name, branch)
         if head is None:

@@ -49,6 +49,8 @@ class PythonProject:
     requirement_files: list[str] = field(default_factory=list)
     has_pyproject: bool = False
     has_tests: bool = False
+    has_typecheck: bool = False
+    typecheck_tool: str | None = None
 
 
 @dataclass
@@ -182,8 +184,21 @@ def build_profile(root: Path) -> TechProfile:
                 proj.manager = "poetry"
             elif (root / directory / "uv.lock").exists():
                 proj.manager = "uv"
+            if "[tool.pyright" in text:
+                proj.has_typecheck = True
+                proj.typecheck_tool = "pyright"
+            elif "[tool.mypy" in text:
+                proj.has_typecheck = True
+                proj.typecheck_tool = "mypy"
     for proj in py_dirs.values():
         prefix = f"{proj.path}/" if proj.path else ""
+        if not proj.has_typecheck:
+            if f"{prefix}pyrightconfig.json" in names:
+                proj.has_typecheck = True
+                proj.typecheck_tool = "pyright"
+            elif f"{prefix}mypy.ini" in names or f"{prefix}.mypy.ini" in names:
+                proj.has_typecheck = True
+                proj.typecheck_tool = "mypy"
         proj.has_tests = any(
             q.startswith(prefix) and (Path(q).name.startswith("test_") or Path(q).name.endswith(
                 "_test.py")) and q.endswith(".py")

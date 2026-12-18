@@ -58,7 +58,10 @@ class FakeGitHub:
         if path == f"/repos/{REPO}" and method == "GET":
             if not self.repo_exists:
                 return httpx.Response(404, json={"message": "Not Found"})
-            return httpx.Response(200, json={"full_name": REPO, "default_branch": "main"})
+            return httpx.Response(200, json={
+                "full_name": REPO, "default_branch": "main", "private": True,
+                "owner": {"login": OWNER},
+            })
         if path == "/user/repos":
             if self.fail_create:
                 return httpx.Response(500, json={"message": "boom"})

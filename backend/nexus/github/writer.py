@@ -131,13 +131,18 @@ class GitHubWriter:
             raise
 
     # ------------------------------------------------------------------ repositories
-    async def create_private_repository(self, name: str, description: str) -> dict[str, Any]:
+    async def create_private_repository(self, name: str, description: str, *,
+                                        claimed_approval_id: int | None = None) -> dict[str, Any]:
         self.policy.check_new_repo(name, private=True)
         full_name = f"{self.policy.settings.github_owner}/{name}"
         daily_log = name.lower() == self.policy.settings.daily_commit_repo.lower()
-        if name != self.policy.settings.fixture_repo and not daily_log:
+        fixture_active = (self.policy.settings.fixture_mode_enabled
+                          and name.lower() == self.policy.settings.fixture_repo.lower())
+        if not fixture_active and not daily_log:
             # a new repository always needs a person's approval pinned to this exact name
-            self.policy.check_operation("create_repo", full_name, name)
+            self.policy.check_operation(
+                "create_repo", full_name, name, claimed_approval_id=claimed_approval_id
+            )
         data = await self._call("POST", "/user/repos", {
             "name": name, "description": description[:300], "private": True,
             "auto_init": True, "has_wiki": False})
@@ -145,33 +150,53 @@ class GitHubWriter:
                 self.policy.settings.github_owner.lower():
             raise PolicyViolation("repository was created under an unexpected owner")
         self._created.add(full_name.lower())
-        action = "github.fixture_created" if name == self.policy.settings.fixture_repo \
+        action = "github.fixture_created" if fixture_active \
             else "github.daily_log_created" if daily_log else "github.repo_created"
         self._audit(action, full_name, {"private": True})
         return data
 
     # ------------------------------------------------------------------ branches & commits
     def _check_write(self, full_name: str, branch: str, default_branch: str) -> None:
+        self.policy.check_stop()
         fresh = full_name.lower() in self._created
         if fresh and branch == default_branch:
-            self.policy.check_stop()  # initial content of a repo this writer just created
-            return
-        if branch == default_branch and full_name.lower() == \
-                self.policy.settings.fixture_full_name.lower():
-            self.policy.check_stop()  # sandbox fixture: seeding test defects is its purpose
-            return
+            return  # initial content of a repo this writer just created
+        if (self.policy.settings.fixture_mode_enabled and branch == default_branch
+                and full_name.lower() == self.policy.settings.fixture_full_name.lower()):
+            return  # opt-in sandbox fixture: seeding test defects is its purpose
         if branch == default_branch and self._is_daily_log(full_name):
-            self.policy.check_stop()  # the daily log; paths are checked in commit_files
-            return
-        if not fresh:
-            self.policy.check_repo(full_name)
+            return  # the daily log; paths are checked in commit_files
         self.policy.check_branch(branch, default_branch)
+        if not fresh:
+            self.policy.check_contribution_repo(full_name)
+
+    async def create_feature_branch(self, full_name: str, branch: str, from_sha: str,
+                                    default_branch: str, *, pin: str | None = None,
+                                    operation_id: str | None = None) -> None:
+        """Create an isolated `nexus/{fix,chore,improve}/*` branch if it does not already exist."""
+        self.policy.check_stop()
+        self.policy.require_audit_intact()
+        self.policy.check_branch_push_repo(full_name)
+        self.policy.check_branch(branch, default_branch)
+        existing = await self.ref_sha(full_name, branch)
+        if existing is not None:
+            raise PolicyViolation(
+                f"remote branch {branch!r} already exists on {full_name}; refusing to overwrite")
+        await self._call("POST", f"{self._repo(full_name)}/git/refs",
+                         {"ref": f"refs/heads/{branch}", "sha": from_sha})
+        self._audit("github.branch_created", full_name, {
+            "branch": branch, "from": from_sha, "operation_id": operation_id, "pin": pin})
 
     async def create_branch(self, full_name: str, branch: str, from_sha: str,
                             default_branch: str, pin: str | None = None) -> None:
+        self.policy.check_stop()
         self.policy.check_repo(full_name)
         self.policy.check_branch(branch, default_branch)
-        self.policy.check_operation("open_pr", full_name, pin)
+        self.policy.check_operation("branch_push", full_name, pin)
+        existing = await self.ref_sha(full_name, branch)
+        if existing is not None:
+            raise PolicyViolation(
+                f"remote branch {branch!r} already exists on {full_name}; refusing to overwrite")
         await self._call("POST", f"{self._repo(full_name)}/git/refs",
                          {"ref": f"refs/heads/{branch}", "sha": from_sha})
         self._audit("github.branch_created", full_name, {"branch": branch, "from": from_sha})
@@ -222,50 +247,106 @@ class GitHubWriter:
                                 {"base_tree": base_commit["tree"]["sha"], "tree": entries})
         commit = await self._call("POST", f"{repo}/git/commits", {
             "message": message, "tree": tree["sha"], "parents": [expected_head]})
+        self.policy.check_stop()
         await self._call("PATCH", f"{repo}/git/refs/heads/{quote(branch, safe='/')}",
                          {"sha": commit["sha"], "force": False})
         self._audit("github.commit", full_name, {"branch": branch, "sha": commit["sha"],
+                                                 "parent": expected_head,
                                                  "files": sorted(files)})
         return CommitResult(str(commit["sha"]), str(tree["sha"]), len(files))
 
     def _is_daily_log(self, full_name: str) -> bool:
         return full_name.lower() == self.policy.settings.daily_commit_full_name.lower()
 
-    async def delete_branch(self, full_name: str, branch: str, default_branch: str) -> None:
-        self.policy.check_branch(branch, default_branch)  # nexus/* only, never the default
+    async def delete_branch(self, full_name: str, branch: str, default_branch: str, *,
+                            authorized: bool = False) -> None:
+        self.policy.check_delete_branch(full_name, branch, default_branch, authorized=authorized)
         await self._call("DELETE",
                          f"{self._repo(full_name)}/git/refs/heads/{quote(branch, safe='/')}",
                          ok=(204, 200, 422))
         self._audit("github.branch_deleted", full_name, {"branch": branch})
 
     # ------------------------------------------------------------------ pull requests
-    async def open_pull_request(self, full_name: str, head: str, base: str, title: str,
-                                body: str, pin: str | None = None) -> dict[str, Any]:
-        """`pin` is the diff hash of the verified patch: where the autonomy policy asks for a
-        person's approval, one pinned to exactly this patch must exist."""
-        self.policy.check_repo(full_name)
+    async def open_pull_request(
+        self,
+        full_name: str,
+        head: str,
+        base: str,
+        title: str,
+        body: str,
+        pin: str | None = None,
+        *,
+        head_sha: str | None = None,
+        parent_sha: str | None = None,
+        base_sha: str | None = None,
+        diff_hash: str | None = None,
+        claimed_approval_id: int | None = None,
+    ) -> dict[str, Any]:
+        """`pin` binds to the verified commit/diff; where policy requires approval, one
+        pinned to this exact change must exist."""
+        self.policy.check_stop()
+        self.policy.require_audit_intact()
+        self.policy.check_contribution_repo(full_name)
         self.policy.check_branch(head, base)
-        self.policy.check_operation("open_pr", full_name, pin)
+        self.policy.check_operation(
+            "open_pr",
+            full_name,
+            pin,
+            branch=head,
+            commit_sha=head_sha,
+            parent_sha=parent_sha,
+            base_sha=base_sha,
+            diff_hash=diff_hash,
+            claimed_approval_id=claimed_approval_id,
+        )
         self.policy.check_pr_budget()
         pr = await self._call("POST", f"{self._repo(full_name)}/pulls", {
             "title": title[:240], "head": head, "base": base, "body": body[:60_000],
             "draft": False, "maintainer_can_modify": False})
-        self._audit("github.pr_opened", full_name, {"number": pr["number"], "head": head})
+        self._audit("github.pr_opened", full_name, {
+            "number": pr["number"], "head": head, "head_sha": head_sha,
+            "diff_hash": diff_hash, "pin": pin,
+            "approval_id": claimed_approval_id})
         return pr
 
     async def comment(self, full_name: str, number: int, body: str) -> None:
-        self.policy.check_repo(full_name)
+        self.policy.check_contribution_repo(full_name)
         await self._call("POST", f"{self._repo(full_name)}/issues/{number}/comments",
                          {"body": body[:60_000]})
 
-    async def merge_pull_request(self, full_name: str, number: int, expected_head_sha: str,
-                                 title: str) -> str:
+    async def merge_pull_request(
+        self,
+        full_name: str,
+        number: int,
+        expected_head_sha: str,
+        title: str,
+        *,
+        force: bool = False,
+        branch: str | None = None,
+        parent_sha: str | None = None,
+        base_sha: str | None = None,
+        diff_hash: str | None = None,
+        claimed_approval_id: int | None = None,
+    ) -> str:
         """Squash-merge, pinned to the verified head SHA (GitHub refuses if it changed)."""
-        self.policy.check_merge_allowed(full_name, expected_head_sha)
+        if force:
+            raise PolicyViolation("force merging / history rewriting is prohibited")
+        self.policy.check_stop()
+        self.policy.require_audit_intact()
+        self.policy.check_merge_allowed(
+            full_name,
+            expected_head_sha,
+            branch=branch,
+            parent_sha=parent_sha,
+            base_sha=base_sha,
+            diff_hash=diff_hash,
+            claimed_approval_id=claimed_approval_id,
+        )
         data = await self._call("PUT", f"{self._repo(full_name)}/pulls/{number}/merge", {
             "merge_method": "squash", "sha": expected_head_sha, "commit_title": title[:240]})
         if not data.get("merged"):
             raise GitHubError(409, str(data.get("message", "not merged")), "merge")
-        self._audit("github.pr_merged", full_name, {"number": number, "sha": data.get("sha"),
-                                                    "head": expected_head_sha})
+        self._audit("github.pr_merged", full_name, {
+            "number": number, "sha": data.get("sha"),
+            "head": expected_head_sha, "approval_id": claimed_approval_id})
         return str(data["sha"])

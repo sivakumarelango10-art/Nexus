@@ -9,7 +9,7 @@ import re
 import threading
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -39,6 +39,7 @@ from nexus.intelligence.scanners import (
     node_steps,
     python_steps,
     static_node_findings,
+    validate_step_output,
 )
 from nexus.intelligence.secrets_scan import load_fingerprint_key, scan_secrets
 from nexus.workspace.clones import CloneError, ensure_clone
@@ -78,6 +79,7 @@ class Analysis:
     findings: list[Finding]
     steps: list[dict[str, object]]
     profile: dict[str, object]
+    secret_scan_meta: dict[str, object] = field(default_factory=dict)
 
     @property
     def coverage(self) -> float:
@@ -123,7 +125,20 @@ def analyze_tree(settings: Settings, root: Path, deep: bool,
     if _cancelled(cancel_event, should_cancel):
         raise ScanCancelled("cancelled before profiling")
     profile = build_profile(root)
+    sec_started = datetime.now(UTC).isoformat()
     findings = list(scan_secrets(root, key=load_fingerprint_key(settings.data_dir)))
+    sec_completed = datetime.now(UTC).isoformat()
+    sec_meta: dict[str, object] = {
+        "tool": "nexus-secrets",
+        "tool_version": "builtin",
+        "exit_code": 0,
+        "timed_out": False,
+        "output_valid": True,
+        "started_at": sec_started,
+        "completed_at": sec_completed,
+        "image": "host-read-only",
+        "output_summary": f"secret scan findings={len(findings)}",
+    }
     for node in profile.node:
         findings += static_node_findings(node)
     step_log: list[dict[str, object]] = []
@@ -151,9 +166,11 @@ def analyze_tree(settings: Settings, root: Path, deep: bool,
                     raise ScanCancelled(f"cancelled before {st.name}")
                 if on_phase:
                     on_phase("installing" if not st.analysis else "scanning")
+                started_at = datetime.now(UTC).isoformat()
                 result, cache_note = _run_step(
                     session, st, root, cache, repository,
                     cancel_event=cancel_event, should_cancel=should_cancel)
+                completed_at = datetime.now(UTC).isoformat()
                 if (getattr(result, "cancelled", False)
                         or getattr(result, "exit_code", None) == 130
                         or _cancelled(cancel_event, should_cancel)):
@@ -164,7 +181,21 @@ def analyze_tree(settings: Settings, root: Path, deep: bool,
                     step_log.append({"name": st.name, "skipped": "scanner tool unavailable",
                                      "analysis": st.analysis})
                     continue
-                entry: dict[str, object] = {**result.summary(), "analysis": st.analysis}
+                valid_out, parse_err, masked = validate_step_output(result, st.script)
+                entry: dict[str, object] = {
+                    **result.summary(),
+                    "analysis": st.analysis,
+                    "image": st.image,
+                    "tool": st.name.split(":", 1)[0],
+                    "tool_version": f"{st.name.split(':', 1)[0]}@{st.image}",
+                    "output_valid": valid_out,
+                    "started_at": started_at,
+                    "completed_at": completed_at,
+                }
+                if parse_err:
+                    entry["parse_error"] = parse_err
+                if masked:
+                    entry["command_flags_masked"] = True
                 if cache_note:
                     entry["cache"] = cache_note
                 step_log.append(entry)
@@ -174,7 +205,7 @@ def analyze_tree(settings: Settings, root: Path, deep: bool,
                     findings += st.parser(result, project)
                 if st.required and not result.ok:
                     failed_groups.add(st.group)
-    return Analysis(dedupe(findings), step_log, profile.to_dict())
+    return Analysis(dedupe(findings), step_log, profile.to_dict(), sec_meta)
 
 
 def _run_step(session: SandboxSession, st: ScanStep, root: Path,

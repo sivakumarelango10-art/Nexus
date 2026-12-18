@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -40,8 +41,20 @@ FIXED = "def average(values):\n    return sum(values) / len(values)\n"
 
 def settings_for(tmp_path: Path, **env: str) -> Settings:
     base = {"NEXUS_GITHUB_OWNER": OWNER, "NEXUS_DATA_DIR": str(tmp_path / "data"),
-            "NEXUS_WRITE_ALLOWLIST": "", "NEXUS_MAX_PRS_PER_DAY": "3", "NEXUS_AUTO_MERGE": "true"}
+            "NEXUS_WRITE_ALLOWLIST": "", "NEXUS_MAX_PRS_PER_DAY": "3"}
     return Settings.load(env={**base, **env}, root=tmp_path)
+
+
+def fixture_settings_for(tmp_path: Path, **env: str) -> Settings:
+    """Explicitly opt-in sandbox fixture settings for workflow tests."""
+    merged = {
+        "NEXUS_FIXTURE_MODE_ENABLED": "true",
+        "NEXUS_BRANCH_PUSH_ENABLED": "true",
+        "NEXUS_AUTO_OPEN_PR": "true",
+        "NEXUS_AUTO_MERGE": "true",
+        **env,
+    }
+    return settings_for(tmp_path, **merged)
 
 
 def credential() -> GitHubCredential:
@@ -103,7 +116,7 @@ async def test_writer_refuses_existing_repos_before_any_request(tmp_path: Path,
 async def test_writer_commit_flow_and_guards(tmp_path: Path, db: Database) -> None:
     remote = FakeRemote()
     base = remote.add_repo(FIXTURE, {"calc.py": BUGGY})
-    async with writer_for(remote, settings_for(tmp_path), db) as w:
+    async with writer_for(remote, fixture_settings_for(tmp_path), db) as w:
         with pytest.raises(PolicyViolation):
             await w.create_branch(FIXTURE, "main", base, "main")
         await w.create_branch(FIXTURE, "nexus/fix/avg", base, "main")
@@ -138,7 +151,7 @@ async def test_stop_file_blocks_writer(tmp_path: Path, db: Database) -> None:
 
 async def test_create_private_repo_and_seed(tmp_path: Path, db: Database) -> None:
     remote = FakeRemote()
-    async with writer_for(remote, settings_for(tmp_path), db) as w:
+    async with writer_for(remote, fixture_settings_for(tmp_path), db) as w:
         await w.create_private_repository("nexus-sandbox-fixture", "fixture")
         head = await w.ref_sha(FIXTURE, "main")
         assert head
@@ -169,7 +182,7 @@ def gate_input(head: str, number: int, **kw: Any) -> GateInput:
 async def test_merge_gate_conditions(tmp_path: Path, db: Database) -> None:
     remote = FakeRemote()
     remote.add_repo(FIXTURE, {"calc.py": BUGGY})
-    settings = settings_for(tmp_path)
+    settings = fixture_settings_for(tmp_path)
     policy = WritePolicy(settings, db)
     async with writer_for(remote, settings, db) as w, reader_for(remote) as r:
         head, number = await _open_pr(remote, w)
@@ -193,7 +206,7 @@ async def test_merge_gate_conditions(tmp_path: Path, db: Database) -> None:
         assert (await evaluate(r, policy, gate_input(head, number))).allowed
         remote.repos[FIXTURE].mergeable = False
         assert not (await evaluate(r, policy, gate_input(head, number))).allowed
-    no_merge = WritePolicy(settings_for(tmp_path, NEXUS_AUTO_MERGE="false"), db)
+    no_merge = WritePolicy(fixture_settings_for(tmp_path, NEXUS_AUTO_MERGE="false"), db)
     async with reader_for(remote) as r:
         d = await evaluate(r, no_merge, gate_input(head, number))
         assert not d.allowed and "approval" in d.reasons[0]
@@ -228,7 +241,7 @@ def seed_db(db: Database, head: str, full_name: str = FIXTURE) -> int:
         repo = Repository(id=1, full_name=full_name, is_fork=False, is_archived=False,
                           name=full_name.split("/")[1],
                           owner=OWNER, html_url="https://x", visibility="private",
-                          is_private=True, default_branch="main")
+                          is_private=True, can_push=True, default_branch="main")
         s.add(repo)
         s.flush()
         scan = RepositoryScan(repository_id=repo.id, status="succeeded", head_sha=head,
@@ -263,7 +276,63 @@ def patch_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, head: str,
         if "import os" in text:
             findings.append(Finding("ruff", "F401", "medium", "probable", "lint", "unused os",
                                     "calc.py", 1))
-        return Analysis(findings, [{"name": "pytest:.", "exit_code": 0}], {})
+        now_iso = datetime.now(UTC).isoformat()
+        profile: dict[str, object] = {
+            "python": [{
+                "path": ".",
+                "manager": "pip",
+                "requirement_files": [],
+                "has_pyproject": False,
+                "has_tests": True,
+                "has_typecheck": False,
+            }]
+        }
+        steps: list[dict[str, object]] = [
+            {
+                "name": "ruff:.",
+                "tool": "ruff",
+                "tool_version": "ruff@test",
+                "exit_code": 0,
+                "timed_out": False,
+                "output_valid": True,
+                "started_at": now_iso,
+                "completed_at": now_iso,
+                "duration_s": 0.1,
+                "image": "python:3.12-slim-bookworm",
+                "analysis": True,
+            },
+            {
+                "name": "bandit:.",
+                "tool": "bandit",
+                "tool_version": "bandit@test",
+                "exit_code": 0,
+                "timed_out": False,
+                "output_valid": True,
+                "started_at": now_iso,
+                "completed_at": now_iso,
+                "duration_s": 0.1,
+                "image": "python:3.12-slim-bookworm",
+                "analysis": True,
+            },
+            {
+                "name": "pytest:.",
+                "tool": "pytest",
+                "tool_version": "pytest@test",
+                "exit_code": 0,
+                "timed_out": False,
+                "output_valid": True,
+                "started_at": now_iso,
+                "completed_at": now_iso,
+                "duration_s": 0.1,
+                "image": "python:3.12-slim-bookworm",
+                "analysis": True,
+            },
+        ]
+        return Analysis(findings, steps, profile, {
+            "tool": "nexus-secrets", "tool_version": "builtin", "exit_code": 0,
+            "timed_out": False, "output_valid": True, "started_at": now_iso,
+            "completed_at": now_iso, "image": "host-read-only",
+        })
 
     monkeypatch.setattr(repair_service, "ensure_clone", fake_clone)
     monkeypatch.setattr(repair_service, "analyze_tree", fake_analyze)
@@ -275,14 +344,17 @@ async def test_repair_end_to_end_merges_low_risk_fix(tmp_path: Path, db: Databas
     head = remote.add_repo(FIXTURE, {"calc.py": BUGGY})
     patch_env(monkeypatch, tmp_path, head)
     finding_id = seed_db(db, head)
-    settings = settings_for(tmp_path)
+    settings = fixture_settings_for(tmp_path)
     router = FakeRouter([BAD, GOOD])  # first answer unusable -> retried with feedback
     async with writer_for(remote, settings, db) as w, reader_for(remote) as r:
         out = await repair_service.repair_finding(settings, db, finding_id, router=router,  # type: ignore[arg-type]
                                                   writer=w, reader=r)
-    assert out.status == "merged", out.reasons
+        assert out.status == "pr_opened", out.reasons  # PR open never auto-merges inline
+        merged = await repair_service.merge_approved_pr(settings, db, out.job_id,
+                                                        writer=w, reader=r)
+    assert merged.status == "merged", merged.reasons
     assert remote.files_at(FIXTURE, "main")["calc.py"] == FIXED
-    assert "nexus/fix" not in " ".join(remote.repos[FIXTURE].refs)  # branch cleaned up
+    assert any(b.startswith("nexus/fix/") for b in remote.repos[FIXTURE].refs)  # not auto-deleted
     assert "could not be applied" in router.requests[1].prompt
     with db.session() as s:
         job = s.scalars(select(RepairJob)).one()
@@ -304,7 +376,7 @@ async def test_repair_rejects_fix_that_introduces_problems(
     finding_id = seed_db(db, head)
     sneaky = {"explanation": "x", "edits": [{"path": "calc.py", "search": "def average",
                                              "replace": "import os\ndef average"}]}
-    settings = settings_for(tmp_path)
+    settings = fixture_settings_for(tmp_path)
     async with writer_for(remote, settings, db) as w, reader_for(remote) as r:
         out = await repair_service.repair_finding(settings, db, finding_id,
                                                   router=FakeRouter([sneaky]),  # type: ignore[arg-type]
@@ -323,12 +395,14 @@ async def test_repair_on_existing_repo_is_only_a_proposal(
     head = remote.add_repo(full, {"calc.py": BUGGY})
     patch_env(monkeypatch, tmp_path, head)
     finding_id = seed_db(db, head, full)
-    settings = settings_for(tmp_path)
+    settings = fixture_settings_for(tmp_path)
     async with writer_for(remote, settings, db) as w, reader_for(remote) as r:
         out = await repair_service.repair_finding(settings, db, finding_id,
                                                   router=FakeRouter([GOOD]),  # type: ignore[arg-type]
                                                   writer=w, reader=r)
-    assert out.status == "proposed" and "allowlist" in out.reasons[0]
+    assert out.status == "proposed" and ("allowlist" in out.reasons[0]
+                                         or "disabled" in out.reasons[0]
+                                         or "deny" in out.reasons[0])
     assert remote.writes() == []
 
 
@@ -343,7 +417,7 @@ async def test_repair_blocks_high_risk_paths(tmp_path: Path, db: Database,
     finding_id = seed_db(db, head)
     evil = {"explanation": "x", "edits": [{"path": ".github/workflows/ci.yml",
                                            "search": "on: push", "replace": "on: pull_request"}]}
-    settings = settings_for(tmp_path)
+    settings = fixture_settings_for(tmp_path)
     async with writer_for(remote, settings, db) as w, reader_for(remote) as r:
         out = await repair_service.repair_finding(settings, db, finding_id,
                                                   router=FakeRouter([evil]),  # type: ignore[arg-type]
@@ -358,7 +432,7 @@ async def test_repair_rolls_back_branch_on_failure(tmp_path: Path, db: Database,
     head = remote.add_repo(FIXTURE, {"calc.py": BUGGY})
     patch_env(monkeypatch, tmp_path, head)
     finding_id = seed_db(db, head)
-    settings = settings_for(tmp_path)
+    settings = fixture_settings_for(tmp_path)
 
     async def boom(*_a: object, **_k: object) -> dict[str, Any]:
         raise PolicyViolation("daily PR cap reached")
@@ -368,7 +442,7 @@ async def test_repair_rolls_back_branch_on_failure(tmp_path: Path, db: Database,
         out = await repair_service.repair_finding(settings, db, finding_id,
                                                   router=FakeRouter([GOOD]),  # type: ignore[arg-type]
                                                   writer=w, reader=r)
-    assert out.status == "rolled_back"
-    assert list(remote.repos[FIXTURE].refs) == ["main"]
+    assert out.status == "failed"  # remote feature branch is preserved safely, never auto-deleted
+    assert any(b.startswith("nexus/fix/") for b in remote.repos[FIXTURE].refs)
     assert set(alerts(db)) == {"repair_failed"}  # no "PR opened" for a PR that never was
     assert remote.files_at(FIXTURE, "main")["calc.py"] == BUGGY

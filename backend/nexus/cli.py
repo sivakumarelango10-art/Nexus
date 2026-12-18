@@ -179,7 +179,7 @@ async def _repair_cmd(settings: Settings, db: Database, args: argparse.Namespace
     from nexus.github.writer import GitHubWriter
     from nexus.intelligence.scan_service import scan_repository
     from nexus.repair.fixture import ensure_fixture, next_fixable, seed_defect
-    from nexus.repair.service import repair_finding, try_merge
+    from nexus.repair.service import merge_approved_pr, repair_finding
 
     credential = resolve_credential(settings.github_auth_mode, os.environ)
     if not credential.authenticated:
@@ -214,12 +214,16 @@ async def _repair_cmd(settings: Settings, db: Database, args: argparse.Namespace
             with db.session() as s:
                 ids = list(s.scalars(select(RepairJob.id).where(RepairJob.status == "pr_opened")))
             for job_id in ids:
-                out = await try_merge(settings, db, job_id, writer=writer, reader=reader)
+                out = await merge_approved_pr(settings, db, job_id, writer=writer, reader=reader)
                 print(json.dumps(out.to_dict(), default=str))
             print(f"{len(ids)} open NEXUS PRs evaluated")
             return 0
 
         # fixture create | seed | e2e
+        if not settings.fixture_mode_enabled:
+            print("fixture mode is disabled (set NEXUS_FIXTURE_MODE_ENABLED=true)",
+                  file=sys.stderr)
+            return 2
         full = settings.fixture_full_name
         created = await ensure_fixture(writer, reader, settings)
         print(f"fixture {full}: {'created (private)' if created else 'exists'}")
@@ -239,8 +243,8 @@ async def _repair_cmd(settings: Settings, db: Database, args: argparse.Namespace
             if result.get("status") != "pr_opened" or not result.get("job_id"):
                 break
             await asyncio.sleep(15)
-            merged = await try_merge(settings, db, int(str(result["job_id"])), writer=writer,
-                                     reader=reader)
+            merged = await merge_approved_pr(settings, db, int(str(result["job_id"])),
+                                             writer=writer, reader=reader)
             result = {**result, **{k: v for k, v in merged.to_dict().items() if v is not None}}
         print(json.dumps(result, indent=2, default=str))
         after = await asyncio.to_thread(scan_repository, settings, db, full)

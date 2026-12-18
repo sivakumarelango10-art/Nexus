@@ -633,6 +633,7 @@ class Tester:
                 ctx.check_cancelled()
                 passed, evidence, problems = await asyncio.to_thread(
                     verify_patch, ctx.settings, rctx, job_dir, None,
+                    diff_hash=digest,
                     cancel_event=ctx.thread_cancel,
                     should_cancel=lambda: ctx.cancelled() or ctx.settings.stop_file.exists(),
                 )
@@ -842,7 +843,8 @@ class DevOps:
                                   outcome={"job_id": job.id, "reasons": [reason]}))
             return {"status": "blocked"}
         risk = record_proposal(ctx.db, job.id, dict(job.verification or {}))
-        authorized = rctx.full_name.lower() in WritePolicy(ctx.settings, ctx.db).write_scope()
+        eff = WritePolicy(ctx.settings, ctx.db).autonomy.effective(rctx.full_name)
+        authorized = eff.write_authorized or eff.branch_push_authorized
         writer = await ctx.services.writer() if authorized else None
         reader = await ctx.services.reader() if authorized else None
         stats = job.change_stats or {}

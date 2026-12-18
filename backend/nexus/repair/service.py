@@ -7,13 +7,14 @@ import base64
 import logging
 import re
 import shutil
+import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from nexus import audit
 from nexus.ai.models import RoutingFailure
@@ -28,10 +29,12 @@ from nexus.core.policy import (
     WritePolicy,
     classify_changes,
 )
-from nexus.db.models import RepairJob, Repository, RepositoryScan, ScanFinding
+from nexus.core.policy.write_policy import BRANCH_NAMESPACES
+from nexus.db.models import OperationIntent, RepairJob, Repository, RepositoryScan, ScanFinding
 from nexus.db.session import Database
 from nexus.execution.sandbox import DockerSandbox, SandboxError
 from nexus.github.client import GitHubClient, GitHubError, RateLimitExhausted
+from nexus.github.protection import verify_live_protection
 from nexus.github.writer import GitHubWriter
 from nexus.intelligence.scan_service import analyze_tree
 from nexus.notify import Category, Event, Severity, notify
@@ -45,7 +48,12 @@ from nexus.repair.edits import (
 )
 from nexus.repair.generator import FindingContext, Proposal, propose_fix
 from nexus.repair.merge_gate import GateInput, evaluate
+from nexus.repair.verification import (
+    build_verification_evidence,
+    validate_verification_evidence,
+)
 from nexus.workspace.clones import CloneError, ensure_clone
+from nexus.workspace.clones import git as run_git
 
 log = logging.getLogger(__name__)
 ACTOR = "repair"
@@ -65,6 +73,9 @@ class RepairOutcome:
     risk_tier: str | None = None
     pr_url: str | None = None
     merge_sha: str | None = None
+    branch: str | None = None
+    head_sha: str | None = None
+    operation_id: str | None = None
     reasons: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -211,6 +222,7 @@ def _accepts_kw(fn: object, name: str) -> bool:
 
 def _verify(settings: Settings, ctx: _Context, root: Path,
             sandbox: DockerSandbox | None, *,
+            diff_hash: str = "",
             cancel_event: Any = None,
             should_cancel: Any = None) -> tuple[bool, dict[str, Any], str]:
     kw: dict[str, Any] = {}
@@ -218,30 +230,28 @@ def _verify(settings: Settings, ctx: _Context, root: Path,
         kw["cancel_event"] = cancel_event
     if should_cancel is not None and _accepts_kw(analyze_tree, "should_cancel"):
         kw["should_cancel"] = should_cancel
-    analysis = analyze_tree(settings, root, deep=False, sandbox=sandbox, **kw)
+    analysis = analyze_tree(settings, root, deep=True, sandbox=sandbox, **kw)
     after = {f.fingerprint for f in analysis.findings if f.confidence in FIXABLE}
     introduced = sorted(after - ctx.baseline)
+    also_fixed = sorted(ctx.baseline - after - {ctx.fingerprint})
     target_gone = ctx.fingerprint not in after
-    coverage_ok = analysis.coverage + 1e-6 >= ctx.baseline_coverage
-    passed = target_gone and not introduced and coverage_ok
-    evidence = {
-        "passed": passed, "target_fixed": target_gone, "introduced": introduced,
-        "also_fixed": sorted(ctx.baseline - after - {ctx.fingerprint}),
-        "coverage": analysis.coverage, "baseline_coverage": ctx.baseline_coverage,
-        "steps": [{k: v for k, v in st.items() if k in ("name", "exit_code", "timed_out",
-                                                         "skipped", "duration_s")}
-                  for st in analysis.steps],
-    }
-    problems = []
-    if not target_gone:
-        problems.append("the original problem is still reported")
+    passed, evidence, problems = build_verification_evidence(
+        profile=analysis.profile,
+        steps=analysis.steps,
+        base_sha=ctx.scan_head,
+        diff_hash=diff_hash,
+        target_fixed=target_gone,
+        introduced=introduced,
+        also_fixed=also_fixed,
+        coverage=analysis.coverage,
+        baseline_coverage=ctx.baseline_coverage,
+        secret_scan_meta=getattr(analysis, "secret_scan_meta", None),
+    )
     if introduced:
         msgs = [f"{f.tool} {f.rule} {f.path}:{f.line} {f.message[:120]}"
                 for f in analysis.findings if f.fingerprint in introduced][:5]
-        problems.append("new problems introduced: " + "; ".join(msgs))
-    if not coverage_ok:
-        problems.append("fewer checks could run than before (e.g. install broke)")
-    return passed, evidence, "; ".join(problems)
+        problems = [*problems, "new problems introduced: " + "; ".join(msgs)]
+    return passed, evidence, "; ".join(dict.fromkeys(problems))
 
 
 def pr_body_from_job(finding: FindingContext, job: RepairJob, risk: Any) -> str:
@@ -364,11 +374,12 @@ async def materialize(job_id: int, db: Database, clone_path: Path, job_dir: Path
 
 def verify_patch(settings: Settings, ctx: _Context, root: Path,
                  sandbox: DockerSandbox | None, *,
+                 diff_hash: str = "",
                  cancel_event: Any = None,
                  should_cancel: Any = None) -> tuple[bool, dict[str, Any], str]:
     """Tester step: rescan the patched tree in the sandbox (see `_verify`)."""
-    return _verify(settings, ctx, root, sandbox, cancel_event=cancel_event,
-                   should_cancel=should_cancel)
+    return _verify(settings, ctx, root, sandbox, diff_hash=diff_hash,
+                   cancel_event=cancel_event, should_cancel=should_cancel)
 
 
 def give_up(db: Database, job_id: int, finding_id: int, evidence: dict[str, Any],
@@ -383,56 +394,194 @@ def give_up(db: Database, job_id: int, finding_id: int, evidence: dict[str, Any]
 
 
 def record_proposal(db: Database, job_id: int, evidence: dict[str, Any]) -> RiskAssessment:
-    """Mark the stored patch verified (status `proposed`) with its risk assessment."""
+    """Validate structured VerificationEvidence v2 and record `proposed` + audit proof."""
     with db.session() as s:
         job = s.get(RepairJob, job_id)
-        if job is None or not job.diff or not job.risk_tier:
+        if (
+            job is None or not job.diff or not job.risk_tier
+            or not job.diff_hash or not job.base_sha
+        ):
             raise RepairError(f"repair job {job_id} has no stored patch")
+        repo = s.get(Repository, job.repository_id)
+        if repo is None:
+            raise RepairError("repository missing")
+        valid, reasons = validate_verification_evidence(
+            evidence,
+            expected_base_sha=job.base_sha,
+            expected_diff_hash=job.diff_hash,
+        )
+        if not valid:
+            raise RepairError(
+                f"verification evidence failed strict validation for job {job_id}: "
+                + "; ".join(reasons[:5])
+            )
+        job.status = "proposed"
+        job.verification = evidence
         risk = RiskAssessment(job.risk_tier, list(job.risk_reasons or []))
-    _update(db, job_id, status="proposed", verification=evidence)
+        audit.append(s, ACTOR, "contribution.verified", repo.full_name, {
+            "job_id": job.id,
+            "base_sha": job.base_sha,
+            "diff_hash": job.diff_hash,
+            "required_checks": list(evidence.get("required_checks") or []),
+            "profile_kind": evidence.get("profile_kind"),
+        })
     return risk
+
+
+def _deterministic_branch(namespace: str, rule: str, fingerprint: str, job_id: int) -> str:
+    ns = namespace if namespace in BRANCH_NAMESPACES else "fix"
+    return f"nexus/{ns}/{_slug(rule)}-{fingerprint[:8]}-{job_id}"
+
+
+def _commit_message(tool: str, rule: str, path: str | None, job: RepairJob) -> str:
+    return (
+        f"fix({tool}): {rule} in {path or 'repository'}\n\n"
+        f"{job.explanation or ''}\n\n"
+        f"NEXUS repair job {job.id}\n"
+        f"NEXUS-Job: {job.id}\n"
+        f"NEXUS-Base: {job.base_sha}\n"
+        f"NEXUS-Diff: {job.diff_hash}"
+    )
+
+
+def has_unresolved_uncertain_operations(
+    db: Database, full_name: str, job_id: int | None = None
+) -> bool:
+    key = full_name.strip().lower()
+    with db.session() as s:
+        q = select(OperationIntent.id).where(
+            func.lower(OperationIntent.repository) == key,
+            OperationIntent.status.in_(("uncertain", "reconciliation_required", "executing")),
+        )
+        if job_id is not None:
+            q = q.where(OperationIntent.job_id == job_id)
+        return s.scalars(q.limit(1)).first() is not None
+
+
+def _ensure_no_uncertain(db: Database, full_name: str, job_id: int | None = None) -> None:
+    if has_unresolved_uncertain_operations(db, full_name, job_id):
+        raise RepairError(
+            f"unresolved uncertain/executing remote operation exists for {full_name}; "
+            "reconcile before any further remote write"
+        )
+
+
+def prepare_feature_branch(
+    settings: Settings,
+    db: Database,
+    job_id: int,
+    *,
+    namespace: str = "fix",
+    clone_path: Path | None = None,
+) -> dict[str, Any]:
+    """Validate local worktree cleanliness, verification evidence, and deterministic branch spec."""
+    policy = WritePolicy(settings, db)
+    policy.check_stop()
+    policy.require_audit_intact()
+    job, repo, finding = _job_context(db, job_id)
+    if job.status != "proposed" or not job.patch or not job.diff_hash or not job.base_sha:
+        raise RepairError(
+            f"repair job {job_id} is not a verified local proposal (status {job.status})"
+        )
+    valid, reasons = validate_verification_evidence(
+        job.verification,
+        expected_base_sha=job.base_sha,
+        expected_diff_hash=job.diff_hash,
+    )
+    if not valid:
+        raise RepairError("verification evidence is invalid: " + "; ".join(reasons[:5]))
+    if digest(job.diff or "") != job.diff_hash:
+        raise RepairError("stored diff no longer matches verified diff_hash")
+    if clone_path is not None:
+        st = run_git("status", "--porcelain", cwd=clone_path)
+        if st.strip():
+            raise RepairError("local worktree is dirty; isolated clean worktree is required")
+        head = run_git("rev-parse", "HEAD", cwd=clone_path).strip()
+        if head != job.base_sha:
+            raise RepairError(f"worktree HEAD {head} != verified base_sha {job.base_sha}")
+    rule = finding.rule if finding else "finding"
+    tool = finding.tool if finding else "nexus"
+    fp = finding.fingerprint if finding else "00000000"
+    branch = _deterministic_branch(namespace, rule, fp, job_id)
+    base = repo.default_branch or "main"
+    policy.check_branch(branch, base)
+    msg = _commit_message(tool, rule, finding.path if finding else None, job)
+    with db.session() as s:
+        row = s.get(RepairJob, job_id)
+        if row is not None:
+            row.branch = branch
+        audit.append(s, ACTOR, "contribution.prepared", repo.full_name, {
+            "job_id": job_id, "branch": branch,
+            "base_sha": job.base_sha, "diff_hash": job.diff_hash,
+        })
+    return {
+        "job_id": job_id,
+        "repository": repo.full_name,
+        "branch": branch,
+        "default_branch": base,
+        "base_sha": job.base_sha,
+        "diff_hash": job.diff_hash,
+        "message": msg,
+        "files": sorted(job.patch),
+    }
 
 
 async def route_proposal(settings: Settings, db: Database, ctx: _Context, finding_id: int,
                          job_id: int, outcome: RepairOutcome, *, risk: RiskAssessment,
                          files: int, lines: int, writer: GitHubWriter | None,
                          reader: GitHubClient | None) -> RepairOutcome:
-    """DevOps step: the autonomy policy decides what happens to a verified patch: kept local
-    (deny), an approval request (approval), or published now (allow)."""
+    """DevOps step: keep local proposal if branch pushing is disabled, push an isolated branch if
+    enabled, and ask human approval before PR creation or merge."""
     policy = WritePolicy(settings, db)
     with db.session() as s:
         job = s.get(RepairJob, job_id)
         if job is None or job.status != "proposed" or not job.diff_hash:
             raise RepairError(f"repair job {job_id} is not a verified proposal")
-        diff_hash, explanation = job.diff_hash, job.explanation or ""
+        explanation = job.explanation or ""
+        base_sha = job.base_sha or ctx.scan_head
     outcome.status, outcome.risk_tier = "proposed", risk.tier
-    decision = policy.autonomy.decide_publish(
-        ctx.full_name, category=ctx.category, risk_tier=risk.tier, files=files, lines=lines)
-    if decision.permission == "deny":
-        outcome.reasons = ["verified patch kept as a local proposal: "
-                           + "; ".join(decision.reasons[-2:])]
+    eff = policy.autonomy.effective(ctx.full_name)
+    branch_dec = eff.operations["branch_push"]
+    if branch_dec.permission != "allow":
+        outcome.reasons = [
+            "verified patch kept as a local proposal: "
+            + "; ".join(branch_dec.reasons[-2:])
+        ]
         _set_finding(db, finding_id, "open")
-        return outcome
-    if decision.permission == "approval":
-        approval_id = _ask(db, settings, ctx.full_name, ApprovalRequest(
-            kind="open_pr", repository=ctx.full_name, pin=diff_hash,
-            subject_id=job_id, subject_key=ctx.fingerprint, risk_tier=risk.tier,
-            title=f"Open a PR fixing {ctx.finding.rule} in "
-                  f"{ctx.finding.path or ctx.full_name}",
-            details={"finding_id": finding_id, "category": ctx.category,
-                     "files": files, "lines": lines,
-                     "why": decision.reasons, "explanation": explanation[:1000]}))
-        _update(db, job_id, status="awaiting_approval")
-        outcome.status = "awaiting_approval"
-        # The specific reasons follow the mode line; when the mode alone asks, say so.
-        why = decision.reasons[1:][-3:] or decision.reasons[:1]
-        outcome.reasons = [f"approval #{approval_id} requested: " + "; ".join(why)]
         return outcome
     if writer is None or reader is None:
         outcome.reasons = ["dry run: no GitHub writer configured"]
         _set_finding(db, finding_id, "open")
         return outcome
-    return await publish(settings, db, job_id, writer=writer, reader=reader)
+    pushed = await push_feature_branch(settings, db, job_id, writer=writer, reader=reader)
+    if pushed.status != "branch_pushed" or not pushed.branch or not pushed.head_sha:
+        return pushed
+    decision = policy.autonomy.decide_publish(
+        ctx.full_name, category=ctx.category, risk_tier=risk.tier, files=files, lines=lines)
+    if decision.permission == "deny":
+        return pushed
+    if decision.permission == "approval":
+        approval_id = _ask(db, settings, ctx.full_name, ApprovalRequest(
+            kind="open_pr", repository=ctx.full_name, pin=pushed.head_sha,
+            subject_id=job_id, subject_key=ctx.fingerprint,
+            branch=pushed.branch, commit_sha=pushed.head_sha,
+            parent_sha=base_sha, base_sha=base_sha, diff_hash=job.diff_hash,
+            risk_tier=risk.tier,
+            title=f"Open a PR fixing {ctx.finding.rule} in "
+                  f"{ctx.finding.path or ctx.full_name}",
+            details={"finding_id": finding_id, "category": ctx.category,
+                     "branch": pushed.branch, "commit_sha": pushed.head_sha,
+                     "diff_hash": job.diff_hash,
+                     "files": files, "lines": lines,
+                     "why": decision.reasons, "explanation": explanation[:1000]}))
+        _update(db, job_id, status="awaiting_approval")
+        outcome.status = "awaiting_approval"
+        outcome.branch = pushed.branch
+        outcome.head_sha = pushed.head_sha
+        why = decision.reasons[1:][-3:] or decision.reasons[:1]
+        outcome.reasons = [f"approval #{approval_id} requested: " + "; ".join(why)]
+        return outcome
+    return await open_approved_pr(settings, db, job_id, writer=writer, reader=reader)
 
 
 def record_failure(db: Database, ctx: _Context, finding_id: int, job_id: int,
@@ -479,7 +628,7 @@ async def repair_finding(settings: Settings, db: Database, finding_id: int, *,
             if block_critical(db, finding_id, job_id, patch, proposal, outcome):
                 return outcome
             passed, evidence, problems = await asyncio.to_thread(
-                verify_patch, settings, ctx, job_dir, sandbox)
+                verify_patch, settings, ctx, job_dir, sandbox, diff_hash=patch.diff_hash)
             if passed:
                 break
             feedback, patch = problems, None
@@ -527,89 +676,625 @@ def _job_context(db: Database, job_id: int) -> tuple[RepairJob, Repository, Scan
         return job, repo, finding
 
 
-async def publish(settings: Settings, db: Database, job_id: int, *, writer: GitHubWriter,
-                  reader: GitHubClient) -> RepairOutcome:
-    """Turn a verified proposal into a branch + pull request, then apply the merge policy.
+def _record_uncertain_intent(
+    db: Database,
+    operation_id: str,
+    *,
+    job_id: int,
+    approval_id: int | None,
+    full_name: str,
+    error: str,
+    status: str = "uncertain",
+) -> None:
+    with db.session() as s:
+        intent = s.scalars(
+            select(OperationIntent).where(OperationIntent.operation_id == operation_id)
+        ).first()
+        if intent is not None:
+            intent.status = status
+            intent.error = error[:2000]
+        job = s.get(RepairJob, job_id)
+        if job is not None:
+            job.status = "uncertain"
+            job.last_operation_id = operation_id
+            job.error = error[:2000]
+        audit.append(s, ACTOR, "contribution.uncertain", full_name, {
+            "job_id": job_id, "operation_id": operation_id,
+            "approval_id": approval_id, "intent_status": status, "error": error[:300],
+        })
+    if approval_id is not None:
+        approvals.mark_uncertain(db, approval_id, error=error)
 
-    Runs right after verification when the policy allows it, or later for an approved proposal.
-    The patch published is exactly the stored, verified one (pinned by its diff hash); if the
-    default branch moved since verification, nothing is written and the repair must be redone.
+
+async def push_feature_branch(
+    settings: Settings,
+    db: Database,
+    job_id: int,
+    *,
+    writer: GitHubWriter,
+    reader: GitHubClient,
+    namespace: str = "fix",
+) -> RepairOutcome:
+    """Push a verified patch to an isolated `nexus/{fix,chore,improve}/*` branch only.
+
+    Never opens a pull request, never merges, and never deletes existing remote branches.
     """
-    job, repo, finding = _job_context(db, job_id)
-    if job.status not in ("proposed", "awaiting_approval") or not job.patch \
-            or not job.diff_hash or not job.base_sha:
-        raise RepairError(f"repair job {job_id} has no verified proposal to publish "
-                          f"(status {job.status})")
     policy = WritePolicy(settings, db)
+    policy.check_stop()
+    policy.require_audit_intact()
+
+    job, repo, finding = _job_context(db, job_id)
+    full = repo.full_name
+    base = repo.default_branch or "main"
+    _ensure_no_uncertain(db, full, job_id)
+
+    if job.status != "proposed" or not job.patch or not job.diff_hash or not job.base_sha:
+        raise RepairError(
+            f"repair job {job_id} is not ready for branch push (status {job.status})"
+        )
+    valid, reasons = validate_verification_evidence(
+        job.verification,
+        expected_base_sha=job.base_sha,
+        expected_diff_hash=job.diff_hash,
+    )
+    if not valid:
+        raise RepairError("verification evidence is invalid: " + "; ".join(reasons[:5]))
+    if not policy.has_audit_event(
+        "contribution.verified", full, job_id=job_id, diff_hash=job.diff_hash
+    ):
+        raise PolicyViolation(
+            f"prerequisite audit record contribution.verified missing for job {job_id}"
+        )
+
+    policy.check_branch_push_repo(full)
+    rule = finding.rule if finding else "finding"
+    tool = finding.tool if finding else "nexus"
+    fp = finding.fingerprint if finding else "00000000"
+    branch = job.branch or _deterministic_branch(namespace, rule, fp, job_id)
+    policy.check_branch(branch, base)
+
+    prot = await verify_live_protection(reader, settings, db, full, branch)
+    if not prot.verified:
+        with db.session() as s:
+            audit.append(s, ACTOR, "contribution.push_blocked", full, {
+                "job_id": job_id, "branch": branch, "status": prot.status,
+                "reason": prot.reason[:300],
+            })
+        raise PolicyViolation(f"live protection check failed ({prot.status}): {prot.reason}")
+    live_base = prot.default_branch or base
+    if prot.default_head_sha != job.base_sha:
+        raise RepairError(
+            "default branch moved since patch verification; rescan and repair again"
+        )
+    await check_patch_integrity(reader, full, job)
+
+    commit_msg = _commit_message(tool, rule, finding.path if finding else None, job)
+    operation_id = uuid.uuid4().hex
+    policy_snap = {
+        "effective": policy.autonomy.effective(full).to_dict(),
+        "protection": prot.to_dict(),
+    }
+    with db.session() as s:
+        intent = OperationIntent(
+            operation_id=operation_id,
+            kind="branch_push",
+            status="pending",
+            repository=full.lower(),
+            job_id=job_id,
+            branch=branch,
+            base_sha=job.base_sha,
+            parent_sha=job.base_sha,
+            diff_hash=job.diff_hash,
+            policy_snapshot=policy_snap,
+            payload={"files": sorted(job.patch), "message": commit_msg},
+        )
+        s.add(intent)
+        s.flush()
+        intent.status = "executing"
+        row = s.get(RepairJob, job_id)
+        if row is not None:
+            row.last_operation_id = operation_id
+
+    outcome = RepairOutcome(job_id, job.status, job.risk_tier, branch=branch,
+                            operation_id=operation_id)
+    try:
+        policy.check_stop()
+        await writer.create_feature_branch(
+            full, branch, job.base_sha, live_base, pin=job.diff_hash, operation_id=operation_id
+        )
+        policy.check_stop()
+        commit = await writer.commit_files(
+            full, branch, live_base, job.base_sha, dict(job.patch), commit_msg
+        )
+    except RateLimitExhausted as exc:
+        remote_sha = await _safe_ref_sha(reader, full, branch)
+        status_now = "reconciliation_required" if remote_sha else "failed"
+        with db.session() as s:
+            intent_row = s.scalars(
+                select(OperationIntent).where(OperationIntent.operation_id == operation_id)
+            ).first()
+            if intent_row is not None:
+                intent_row.status = status_now
+                intent_row.error = str(exc)[:2000]
+            audit.append(s, ACTOR, "repair.rate_limited", full, {
+                "job_id": job_id, "operation_id": operation_id,
+                "remote_branch_present": remote_sha is not None, "error": str(exc)[:300],
+            })
+        outcome.status = "uncertain" if remote_sha else "rate_limited"
+        outcome.reasons = [str(exc)]
+        return outcome
+    except GitHubError as exc:
+        if exc.status == 0 or await _safe_ref_sha(reader, full, branch) is not None:
+            _record_uncertain_intent(
+                db, operation_id, job_id=job_id, approval_id=None, full_name=full,
+                error=f"uncertain branch_push after GitHubError({exc.status}): {exc}",
+            )
+            outcome.status, outcome.reasons = "uncertain", [str(exc)]
+            return outcome
+        with db.session() as s:
+            intent_row = s.scalars(
+                select(OperationIntent).where(OperationIntent.operation_id == operation_id)
+            ).first()
+            if intent_row is not None:
+                intent_row.status = "failed"
+                intent_row.error = str(exc)[:2000]
+        raise
+    except BaseException as exc:
+        remote_sha = await _safe_ref_sha(reader, full, branch)
+        if remote_sha is not None or not isinstance(exc, PolicyViolation):
+            _record_uncertain_intent(
+                db, operation_id, job_id=job_id, approval_id=None, full_name=full,
+                error=f"interrupted branch_push ({exc.__class__.__name__}): {exc}",
+                status="reconciliation_required" if remote_sha else "uncertain",
+            )
+            outcome.status, outcome.reasons = "uncertain", [str(exc)]
+            return outcome
+        with db.session() as s:
+            intent_row = s.scalars(
+                select(OperationIntent).where(OperationIntent.operation_id == operation_id)
+            ).first()
+            if intent_row is not None:
+                intent_row.status = "failed"
+                intent_row.error = str(exc)[:2000]
+        raise
+
+    now = datetime.now(UTC)
+    with db.session() as s:
+        audit_ev = audit.append(s, ACTOR, "contribution.pushed", full, {
+            "job_id": job_id,
+            "operation_id": operation_id,
+            "branch": branch,
+            "commit_sha": commit.sha,
+            "parent_sha": job.base_sha,
+            "base_sha": job.base_sha,
+            "diff_hash": job.diff_hash,
+            "tree_sha": commit.tree,
+            "files": sorted(job.patch),
+            "verification_schema": 2,
+        })
+        intent_row = s.scalars(
+            select(OperationIntent).where(OperationIntent.operation_id == operation_id)
+        ).first()
+        if intent_row is not None:
+            intent_row.status = "succeeded"
+            intent_row.commit_sha = commit.sha
+            intent_row.audit_event_id = audit_ev.id
+            intent_row.result = {"branch": branch, "commit_sha": commit.sha, "tree": commit.tree}
+        job_row = s.get(RepairJob, job_id)
+        if job_row is not None:
+            job_row.status = "branch_pushed"
+            job_row.branch = branch
+            job_row.head_sha = commit.sha
+            job_row.commit_parent_sha = job.base_sha
+            job_row.pushed_at = now
+            job_row.push_audit_id = audit_ev.id
+            job_row.branch_push_policy_snapshot = policy_snap
+            job_row.last_operation_id = operation_id
+    outcome.status = "branch_pushed"
+    outcome.head_sha = commit.sha
+    outcome.reasons = [f"pushed isolated branch {branch} at {commit.sha[:12]}"]
+    return outcome
+
+
+async def _safe_ref_sha(reader: GitHubClient, full_name: str, branch: str) -> str | None:
+    try:
+        owner, name = full_name.split("/", 1)
+        data = await reader.get_json(
+            f"/repos/{quote(owner)}/{quote(name)}/git/ref/heads/{quote(branch, safe='/')}",
+            allow=(404,),
+        )
+        if isinstance(data, dict):
+            return str(((data.get("object") or {}).get("sha")) or "") or None
+    except Exception:
+        return None
+    return None
+
+
+async def reconcile_operation_intent(
+    db: Database, reader: GitHubClient, operation_id: str
+) -> dict[str, Any]:
+    """Read-only reconciliation for uncertain/crashed external operations; never retries blindly."""
+    with db.session() as s:
+        intent = s.scalars(
+            select(OperationIntent).where(OperationIntent.operation_id == operation_id)
+        ).first()
+        if intent is None:
+            raise RepairError(f"operation intent {operation_id!r} not found")
+        snapshot = {
+            "id": intent.id,
+            "operation_id": intent.operation_id,
+            "kind": intent.kind,
+            "status": intent.status,
+            "repository": intent.repository,
+            "job_id": intent.job_id,
+            "approval_id": intent.approval_id,
+            "branch": intent.branch,
+            "base_sha": intent.base_sha,
+            "parent_sha": intent.parent_sha,
+            "commit_sha": intent.commit_sha,
+            "diff_hash": intent.diff_hash,
+        }
+    if snapshot["status"] in ("succeeded", "failed"):
+        return {"operation_id": operation_id, "status": snapshot["status"], "changed": False}
+
+    full = str(snapshot["repository"])
+    owner, name = full.split("/", 1)
+    now = datetime.now(UTC)
+
+    if snapshot["kind"] == "branch_push":
+        branch = str(snapshot["branch"] or "")
+        live_sha = await _safe_ref_sha(reader, full, branch)
+        if live_sha is None:
+            with db.session() as s:
+                row = s.get(OperationIntent, snapshot["id"])
+                if row is not None:
+                    row.status = "failed"
+                    row.reconciled_at = now
+                    row.result = {"reconciled": "branch_absent"}
+                audit.append(s, ACTOR, "contribution.reconciled", full, {
+                    "operation_id": operation_id, "kind": "branch_push", "outcome": "absent",
+                })
+            return {"operation_id": operation_id, "status": "failed", "outcome": "branch_absent"}
+        commit_data = await reader.get_json(
+            f"/repos/{quote(owner)}/{quote(name)}/git/commits/{quote(live_sha)}", allow=(404,)
+        )
+        parents = [str(p.get("sha") or "") for p in (commit_data or {}).get("parents") or []]
+        if isinstance(commit_data, dict) and live_sha == snapshot["base_sha"]:
+            # Branch exists only at base_sha without our commit -> needs human inspection.
+            new_status = "reconciliation_required"
+            outcome_label = "empty_branch_without_commit"
+        elif (
+            isinstance(commit_data, dict)
+            and snapshot["parent_sha"] in parents
+            and (
+                not commit_data.get("message")
+                or f"NEXUS-Job: {snapshot['job_id']}" in str(commit_data.get("message", ""))
+            )
+        ):
+            new_status = "succeeded"
+            outcome_label = "matched_commit"
+        else:
+            new_status = "reconciliation_required"
+            outcome_label = "foreign_commit_on_branch"
+        with db.session() as s:
+            row = s.get(OperationIntent, snapshot["id"])
+            if row is not None:
+                row.status = new_status
+                row.commit_sha = live_sha
+                row.reconciled_at = now
+                row.result = {"reconciled": outcome_label, "live_sha": live_sha}
+            if new_status == "succeeded" and snapshot["job_id"] is not None:
+                job_row = s.get(RepairJob, snapshot["job_id"])
+                audit_ev = audit.append(s, ACTOR, "contribution.pushed", full, {
+                    "job_id": snapshot["job_id"], "operation_id": operation_id,
+                    "branch": branch, "commit_sha": live_sha,
+                    "parent_sha": snapshot["parent_sha"], "base_sha": snapshot["base_sha"],
+                    "diff_hash": snapshot["diff_hash"], "reconciled": True,
+                })
+                if job_row is not None:
+                    job_row.status = "branch_pushed"
+                    job_row.branch = branch
+                    job_row.head_sha = live_sha
+                    job_row.commit_parent_sha = snapshot["parent_sha"]
+                    job_row.pushed_at = now
+                    job_row.push_audit_id = audit_ev.id
+                if row is not None:
+                    row.audit_event_id = audit_ev.id
+            audit.append(s, ACTOR, "contribution.reconciled", full, {
+                "operation_id": operation_id, "kind": "branch_push",
+                "outcome": outcome_label, "status": new_status, "live_sha": live_sha,
+            })
+        return {"operation_id": operation_id, "status": new_status,
+                "outcome": outcome_label, "live_sha": live_sha}
+
+    if snapshot["kind"] == "open_pr":
+        branch = str(snapshot["branch"] or "")
+        pulls = await reader.get_json(
+            f"/repos/{quote(owner)}/{quote(name)}/pulls",
+            params={"head": f"{owner}:{branch}", "state": "open"},
+            allow=(404,),
+        )
+        matched = next(
+            (p for p in (pulls or [])
+             if isinstance(p, dict)
+             and str((p.get("head") or {}).get("sha") or "") == str(snapshot["commit_sha"] or "")),
+            None,
+        )
+        if matched is not None:
+            pr_num = int(matched["number"])
+            pr_url = str(matched.get("html_url") or "")
+            with db.session() as s:
+                row = s.get(OperationIntent, snapshot["id"])
+                if row is not None:
+                    row.status = "succeeded"
+                    row.reconciled_at = now
+                    row.result = {"number": pr_num, "html_url": pr_url}
+                if snapshot["job_id"] is not None:
+                    job_row = s.get(RepairJob, snapshot["job_id"])
+                    if job_row is not None:
+                        job_row.status = "pr_opened"
+                        job_row.pr_number = pr_num
+                        job_row.pr_url = pr_url
+                audit.append(s, ACTOR, "contribution.reconciled", full, {
+                    "operation_id": operation_id, "kind": "open_pr",
+                    "outcome": "matched_pr", "pr": pr_num,
+                })
+            if snapshot["approval_id"] is not None:
+                approvals.mark_executed(db, int(snapshot["approval_id"]),
+                                        {"number": pr_num, "html_url": pr_url},
+                                        allow_uncertain=True)
+            return {"operation_id": operation_id, "status": "succeeded", "pr": pr_num}
+        with db.session() as s:
+            row = s.get(OperationIntent, snapshot["id"])
+            if row is not None:
+                row.status = "failed"
+                row.reconciled_at = now
+                row.result = {"reconciled": "pr_absent"}
+            audit.append(s, ACTOR, "contribution.reconciled", full, {
+                "operation_id": operation_id, "kind": "open_pr", "outcome": "absent",
+            })
+        return {"operation_id": operation_id, "status": "failed", "outcome": "pr_absent"}
+
+    # merge reconciliation
+    job_id = snapshot["job_id"]
+    pr_number = None
+    if job_id is not None:
+        with db.session() as s:
+            jr = s.get(RepairJob, job_id)
+            pr_number = jr.pr_number if jr else None
+    pr_data = (
+        await reader.get_json(
+            f"/repos/{quote(owner)}/{quote(name)}/pulls/{pr_number}", allow=(404,)
+        )
+        if pr_number is not None else None
+    )
+    if isinstance(pr_data, dict) and pr_data.get("merged"):
+        merge_sha = str(pr_data.get("merge_commit_sha") or "")
+        with db.session() as s:
+            row = s.get(OperationIntent, snapshot["id"])
+            if row is not None:
+                row.status = "succeeded"
+                row.reconciled_at = now
+                row.result = {"merged": True, "merge_sha": merge_sha}
+            if job_id is not None:
+                jr = s.get(RepairJob, job_id)
+                if jr is not None:
+                    jr.status = "merged"
+                    jr.merge_sha = merge_sha
+                    if jr.finding_id:
+                        f = s.get(ScanFinding, jr.finding_id)
+                        if f is not None:
+                            f.status = "fixed"
+            audit.append(s, ACTOR, "contribution.reconciled", full, {
+                "operation_id": operation_id, "kind": "merge",
+                "outcome": "merged", "merge_sha": merge_sha,
+            })
+        if snapshot["approval_id"] is not None:
+            approvals.mark_executed(db, int(snapshot["approval_id"]),
+                                    {"merged": True, "merge_sha": merge_sha},
+                                    allow_uncertain=True)
+        return {"operation_id": operation_id, "status": "succeeded", "merge_sha": merge_sha}
+    with db.session() as s:
+        row = s.get(OperationIntent, snapshot["id"])
+        if row is not None:
+            row.status = "failed"
+            row.reconciled_at = now
+        audit.append(s, ACTOR, "contribution.reconciled", full, {
+            "operation_id": operation_id, "kind": "merge", "outcome": "not_merged",
+        })
+    return {"operation_id": operation_id, "status": "failed", "outcome": "not_merged"}
+
+
+async def open_approved_pr(
+    settings: Settings,
+    db: Database,
+    job_id: int,
+    *,
+    writer: GitHubWriter,
+    reader: GitHubClient,
+    approval_id: int | None = None,
+) -> RepairOutcome:
+    """Open a pull request from an already-pushed verified branch (never merges)."""
+    policy = WritePolicy(settings, db)
+    policy.check_stop()
+    policy.require_audit_intact()
+
+    job, repo, finding = _job_context(db, job_id)
     full, base = repo.full_name, repo.default_branch or "main"
-    outcome = RepairOutcome(job_id, job.status, job.risk_tier)
+    _ensure_no_uncertain(db, full, job_id)
+
+    if job.status not in ("branch_pushed", "awaiting_approval") or not job.branch \
+            or not job.head_sha or not job.diff_hash or not job.base_sha:
+        raise RepairError(
+            f"repair job {job_id} has no pushed branch ready for PR (status {job.status})"
+        )
+    valid, reasons = validate_verification_evidence(
+        job.verification, expected_base_sha=job.base_sha, expected_diff_hash=job.diff_hash
+    )
+    if not valid:
+        raise RepairError("verification evidence invalid: " + "; ".join(reasons[:5]))
+    if not policy.has_audit_event(
+        "contribution.pushed", full, job_id=job_id,
+        branch=job.branch, commit_sha=job.head_sha,
+    ):
+        raise PolicyViolation(
+            f"prerequisite audit record contribution.pushed missing for job {job_id}"
+        )
+
+    live_head = await writer.ref_sha(full, job.branch)
+    if live_head != job.head_sha:
+        raise RepairError(
+            f"remote branch {job.branch} moved ({live_head} != {job.head_sha}); refusing PR"
+        )
+
+    stats = job.change_stats or {}
+    decision = policy.autonomy.decide_publish(
+        full,
+        category=finding.category if finding else "lint",
+        risk_tier=job.risk_tier or "critical",
+        files=int(stats.get("files", 0)),
+        lines=int(stats.get("lines", 0)),
+    )
+    if decision.permission == "deny":
+        raise PolicyViolation(
+            f"open_pr on {full} is not permitted: " + "; ".join(decision.reasons[-2:])
+        )
+
+    claimed_id: int | None = None
+    claimed_pin = job.head_sha
+    parent_sha = job.commit_parent_sha or job.base_sha
+    if decision.permission == "approval" or approval_id is not None:
+        claimed = approvals.claim_atomic(
+            db,
+            approval_id,
+            kind="open_pr",
+            repository=full,
+            pin=job.head_sha,
+            subject_id=job_id,
+            branch=job.branch,
+            commit_sha=job.head_sha,
+            parent_sha=parent_sha,
+            base_sha=job.base_sha,
+            diff_hash=job.diff_hash,
+        )
+        if claimed is None:
+            raise PolicyViolation(
+                f"open_pr on {full} needs an unexpired, unused approval pinned to "
+                f"commit {job.head_sha[:12]}"
+            )
+        claimed_id = int(claimed["id"])
+        claimed_pin = str(claimed["pin"])
+
+    operation_id = uuid.uuid4().hex
+    with db.session() as s:
+        s.add(OperationIntent(
+            operation_id=operation_id,
+            kind="open_pr",
+            status="executing",
+            repository=full.lower(),
+            job_id=job_id,
+            approval_id=claimed_id,
+            branch=job.branch,
+            base_sha=job.base_sha,
+            parent_sha=parent_sha,
+            commit_sha=job.head_sha,
+            diff_hash=job.diff_hash,
+        ))
+        jr = s.get(RepairJob, job_id)
+        if jr is not None:
+            jr.last_operation_id = operation_id
+
     rule = finding.rule if finding else "finding"
     tool = finding.tool if finding else "nexus"
     path = finding.path if finding else None
-    branch: str | None = None
+    risk = RiskAssessment(job.risk_tier or "critical", list(job.risk_reasons or []))
+    ctx_finding = FindingContext(
+        tool, rule, finding.severity if finding else "info",
+        finding.message if finding else "", path, finding.line if finding else None,
+    )
+    body = pr_body_from_job(ctx_finding, job, risk)
+    outcome = RepairOutcome(
+        job_id, job.status, job.risk_tier, branch=job.branch, head_sha=job.head_sha,
+        operation_id=operation_id,
+    )
     try:
-        policy.check_repo(full)
-        policy.check_operation("open_pr", full, job.diff_hash)
-        remote_head = await writer.ref_sha(full, base)
-        if remote_head != job.base_sha:
-            raise RepairError("default branch moved since the patch was verified; "
-                              "rescan and repair again (stale base)")
-        await check_patch_integrity(reader, full, job)
-        fingerprint = finding.fingerprint if finding else "00000000"
-        name = f"nexus/fix/{_slug(rule)}-{fingerprint[:8]}-{job_id}"
-        left = await writer.ref_sha(full, name)
-        branch = name
-        if left is not None:
-            # An earlier publish of this same job was cut off (worker stopped, crash) after
-            # creating its branch. Never adopt it (its content is unknown): start it over.
-            await writer.delete_branch(full, name, base)
-            with db.session() as s:
-                audit.append(s, ACTOR, "repair.resumed", full,
-                             {"job_id": job_id, "branch": name, "stale_head": left})
-        await writer.create_branch(full, branch, job.base_sha, base, pin=job.diff_hash)
-        commit = await writer.commit_files(
-            full, branch, base, job.base_sha, dict(job.patch),
-            f"fix({tool}): {rule} in {path or 'repository'}\n\n{job.explanation or ''}"
-            f"\n\nNEXUS repair job {job_id}")
-        risk = RiskAssessment(job.risk_tier or "critical", list(job.risk_reasons or []))
-        ctx_finding = FindingContext(tool, rule, finding.severity if finding else "info",
-                                     finding.message if finding else "", path,
-                                     finding.line if finding else None)
-        body = pr_body_from_job(ctx_finding, job, risk)
         pr = await writer.open_pull_request(
-            full, branch, base, f"fix: {rule} in {path or full} (NEXUS)", body,
-            pin=job.diff_hash)
-        _update(db, job_id, status="pr_opened", branch=branch, head_sha=commit.sha,
-                pr_number=int(pr["number"]), pr_url=str(pr["html_url"]))
-        outcome.status, outcome.pr_url = "pr_opened", str(pr["html_url"])
-        with db.session() as s:
-            audit.append(s, ACTOR, "repair.pr_opened", full,
-                         {"job_id": job_id, "pr": pr["number"], "risk": risk.tier})
-        announce(settings, db, job_id, "pr_opened")
+            full,
+            job.branch,
+            base,
+            f"fix: {rule} in {path or full} (NEXUS)",
+            body,
+            pin=claimed_pin,
+            head_sha=job.head_sha,
+            parent_sha=parent_sha,
+            base_sha=job.base_sha,
+            diff_hash=job.diff_hash,
+            claimed_approval_id=claimed_id,
+        )
     except RateLimitExhausted as exc:
-        return await _rate_limited(db, writer, job, full, base, branch, exc, outcome)
-    except (RepairError, PolicyViolation, GitHubError) as exc:
-        log.warning("publishing repair job %s failed: %s", job_id, exc)
-        status = "failed"
-        keep = policy.autonomy.effective(full).rollback == "keep_branch"
-        if branch and not keep:
-            try:
-                await writer.delete_branch(full, branch, base)
-                status = "rolled_back"
-            except (GitHubError, PolicyViolation) as cleanup:
-                log.error("rollback of %s failed: %s", branch, cleanup)
-        _update(db, job_id, status=status, error=str(exc)[:2000])
-        if job.finding_id:
-            _set_finding(db, job.finding_id, "open")
         with db.session() as s:
-            audit.append(s, ACTOR, f"repair.{status}", full,
-                         {"job_id": job_id, "error": str(exc)[:300], "branch_kept": keep})
-        outcome.status, outcome.reasons = status, [str(exc)]
-        announce(settings, db, job_id, status, str(exc))
-        return outcome
-    merged = await try_merge(settings, db, job_id, writer=writer, reader=reader)
-    outcome.status, outcome.merge_sha, outcome.reasons = (
-        merged.status, merged.merge_sha, merged.reasons)
+            ir = s.scalars(
+                select(OperationIntent).where(OperationIntent.operation_id == operation_id)
+            ).first()
+            if ir is not None:
+                ir.status, ir.error = "failed", str(exc)[:2000]
+        if claimed_id is not None:
+            approvals.requeue_rate_limited(db, claimed_id, str(exc))
+        raise
+    except GitHubError as exc:
+        if exc.status == 0:
+            _record_uncertain_intent(
+                db, operation_id, job_id=job_id, approval_id=claimed_id, full_name=full,
+                error=f"uncertain open_pr after timeout: {exc}",
+            )
+            outcome.status, outcome.reasons = "uncertain", [str(exc)]
+            return outcome
+        with db.session() as s:
+            ir = s.scalars(
+                select(OperationIntent).where(OperationIntent.operation_id == operation_id)
+            ).first()
+            if ir is not None:
+                ir.status, ir.error = "failed", str(exc)[:2000]
+        if claimed_id is not None:
+            approvals.mark_executed(db, claimed_id, error=str(exc))
+        raise
+    except PolicyViolation as exc:
+        with db.session() as s:
+            ir = s.scalars(
+                select(OperationIntent).where(OperationIntent.operation_id == operation_id)
+            ).first()
+            if ir is not None:
+                ir.status, ir.error = "failed", str(exc)[:2000]
+        if claimed_id is not None:
+            approvals.mark_executed(db, claimed_id, error=f"refused by policy: {exc}")
+        raise
+
+    pr_num = int(pr["number"])
+    pr_url = str(pr["html_url"])
+    with db.session() as s:
+        audit_ev = audit.append(s, ACTOR, "repair.pr_opened", full, {
+            "job_id": job_id, "pr": pr_num, "branch": job.branch,
+            "commit_sha": job.head_sha, "approval_id": claimed_id, "risk": risk.tier,
+        })
+        ir = s.scalars(
+            select(OperationIntent).where(OperationIntent.operation_id == operation_id)
+        ).first()
+        if ir is not None:
+            ir.status = "succeeded"
+            ir.audit_event_id = audit_ev.id
+            ir.result = {"number": pr_num, "html_url": pr_url}
+        jr = s.get(RepairJob, job_id)
+        if jr is not None:
+            jr.status = "pr_opened"
+            jr.pr_number = pr_num
+            jr.pr_url = pr_url
+            jr.last_operation_id = operation_id
+    if claimed_id is not None:
+        approvals.mark_executed(db, claimed_id, {"number": pr_num, "html_url": pr_url})
+    outcome.status = "pr_opened"
+    outcome.pr_url = pr_url
+    outcome.reasons = [f"opened pull request #{pr_num}"]
+    announce(settings, db, job_id, "pr_opened")
     return outcome
 
 
@@ -625,8 +1310,7 @@ async def _base_text(reader: GitHubClient, full: str, path: str, sha: str) -> st
 
 async def check_patch_integrity(reader: GitHubClient, full: str, job: RepairJob) -> None:
     """What is committed must be exactly the diff that was verified and approved: the stored
-    diff must match its hash (the approval's pin), and the stored file contents must produce
-    that same diff against the base commit. Raises RepairError before anything is written."""
+    diff must match its hash, and the stored file contents must produce that same diff."""
     diff, patch = job.diff or "", dict(job.patch or {})
     if digest(diff) != job.diff_hash:
         raise RepairError("the stored diff no longer matches the hash that was verified and "
@@ -640,35 +1324,9 @@ async def check_patch_integrity(reader: GitHubClient, full: str, job: RepairJob)
                           "approved; nothing was written")
 
 
-async def _rate_limited(db: Database, writer: GitHubWriter, job: RepairJob, full: str,
-                        base: str, branch: str | None, exc: RateLimitExhausted,
-                        outcome: RepairOutcome) -> RepairOutcome:
-    """A rate limit is not a failed repair. Remove a half-made branch if GitHub lets us (a later
-    publish cleans it up otherwise) and keep the job as it was, so an approval is not used up
-    and the next cycle publishes it again. A proposal published without an approval goes back
-    to being a local proposal and its finding reopens."""
-    log.warning("publishing repair job %s hit the GitHub rate limit: %s", job.id, exc)
-    if branch:
-        try:
-            await writer.delete_branch(full, branch, base)
-        except (GitHubError, PolicyViolation) as cleanup:
-            log.info("branch %s left for the next attempt: %s", branch, cleanup)
-    if job.status == "proposed" and job.finding_id:
-        _set_finding(db, job.finding_id, "open")
-    with db.session() as s:
-        audit.append(s, ACTOR, "repair.rate_limited", full,
-                     {"job_id": job.id, "status_kept": job.status, "error": str(exc)[:300]})
-    outcome.status = "rate_limited"
-    outcome.reasons = [f"{exc}; nothing was used up, retried by the next cycle"]
-    return outcome
-
-
 def recover_interrupted_repairs(db: Database, *, older_than: timedelta = timedelta(hours=6),
                                 now: datetime | None = None) -> int:
-    """Repairs still `generating`/`verifying` long after their last update were cut off (the
-    process that ran them stopped). Mark them failed and reopen their findings, so a finding is
-    never stuck in `fixing`. Jobs of a repository with a repair goal still in progress are left
-    to that goal: the agents resume their own work from checkpoints."""
+    """Repairs still `generating`/`verifying` long after their last update were cut off."""
     from nexus.db.models import AgentGoal
 
     cutoff = (now or datetime.now(UTC)) - older_than
@@ -711,15 +1369,20 @@ def _diff_files(diff: str) -> dict[str, tuple[int, int]]:
     return files
 
 
-async def try_merge(settings: Settings, db: Database, job_id: int, *, writer: GitHubWriter,
-                    reader: GitHubClient) -> RepairOutcome:
-    """Apply the merge policy to a PR NEXUS opened.
+async def merge_approved_pr(
+    settings: Settings,
+    db: Database,
+    job_id: int,
+    *,
+    writer: GitHubWriter,
+    reader: GitHubClient,
+    approval_id: int | None = None,
+) -> RepairOutcome:
+    """Merge an open PR through the merge gate without deleting remote branches automatically."""
+    policy = WritePolicy(settings, db)
+    policy.check_stop()
+    policy.require_audit_intact()
 
-    allow    -> evaluate the merge gate; merge if every condition holds.
-    approval -> ask a person once (pinned to the PR head SHA); merge through the gate once an
-                approval for exactly that SHA exists.
-    deny     -> leave the PR for people to review.
-    """
     with db.session() as s:
         job = s.get(RepairJob, job_id)
         if job is None or job.status != "pr_opened" or not job.pr_number or not job.head_sha \
@@ -730,30 +1393,45 @@ async def try_merge(settings: Settings, db: Database, job_id: int, *, writer: Gi
             raise RepairError("repository missing")
         files = _diff_files(job.diff or "")
         full, risk_tier = repo.full_name, job.risk_tier or "critical"
+        parent_sha = job.commit_parent_sha or job.base_sha
+        base_sha = job.base_sha
+        diff_hash = job.diff_hash
         gi_parts = (repo.full_name, repo.default_branch, job.pr_number, job.branch,
-                    job.head_sha, risk_tier, bool((job.verification or {}).get("passed")))
+                    job.head_sha, risk_tier,
+                    validate_verification_evidence(
+                        job.verification, expected_base_sha=job.base_sha,
+                        expected_diff_hash=job.diff_hash,
+                    )[0])
         finding_id, pr_url, prev_gate = job.finding_id, job.pr_url, dict(job.gate or {})
-    policy = WritePolicy(settings, db)
+
+    _ensure_no_uncertain(db, full, job_id)
     decision = policy.autonomy.decide_merge(full, risk_tier)
-    outcome = RepairOutcome(job_id, "pr_opened", risk_tier, pr_url=pr_url)
+    outcome = RepairOutcome(job_id, "pr_opened", risk_tier, pr_url=pr_url,
+                            branch=gi_parts[3], head_sha=gi_parts[4])
     if decision.permission == "deny":
         outcome.reasons = ["left for people to review: " + "; ".join(decision.reasons[-2:])]
         return outcome
     head_sha = gi_parts[4]
-    if decision.permission == "approval" and \
-            policy.autonomy.approved("merge", full, head_sha) is None:
+    if decision.permission == "approval" and policy.autonomy.approved(
+        "merge", full, head_sha, branch=gi_parts[3], commit_sha=head_sha,
+        parent_sha=parent_sha, base_sha=base_sha, diff_hash=diff_hash,
+    ) is None:
         latest = approvals.find(db, "merge", full, head_sha)
-        if latest is not None and latest["status"] in ("rejected", "failed"):
+        if latest is not None and latest["status"] in ("rejected", "failed", "uncertain"):
             outcome.reasons = [f"merge {latest['status']} (approval #{latest['id']}); "
                                "the PR is left open for people"]
             return outcome
-        approval_id = _ask(db, settings, full, ApprovalRequest(
+        req_id = _ask(db, settings, full, ApprovalRequest(
             kind="merge", repository=full, pin=head_sha, subject_id=job_id,
+            branch=gi_parts[3], commit_sha=head_sha, parent_sha=parent_sha,
+            base_sha=base_sha, diff_hash=diff_hash,
             risk_tier=risk_tier, title=f"Merge NEXUS PR #{gi_parts[2]} in {full}",
             details={"pr_url": pr_url, "why": decision.reasons, "files": len(files)}))
-        outcome.reasons = [f"waiting for merge approval #{approval_id}"]
+        outcome.reasons = [f"waiting for merge approval #{req_id}"]
         return outcome
-    gi = GateInput(*gi_parts, files, await writer.login())
+
+    gi = GateInput(*gi_parts, files, await writer.login(),
+                   parent_sha=parent_sha, base_sha=base_sha, diff_hash=diff_hash)
     gate = await evaluate(reader, policy, gi)
     _update(db, job_id, gate=gate.to_dict())
     outcome.reasons = gate.reasons
@@ -763,16 +1441,116 @@ async def try_merge(settings: Settings, db: Database, job_id: int, *, writer: Gi
                                  "NEXUS merge gate: not merging.\n\n" +
                                  "\n".join(f"- {r}" for r in gate.reasons))
         return outcome
-    merge_sha = await writer.merge_pull_request(
-        gi.full_name, gi.pr_number, gi.head_sha, f"fix: NEXUS repair job {job_id}")
-    await writer.delete_branch(gi.full_name, gi.branch, gi.default_branch)
-    _update(db, job_id, status="merged", merge_sha=merge_sha)
+
+    claimed_id: int | None = None
+    if decision.permission == "approval":
+        claimed = approvals.claim_atomic(
+            db, approval_id, kind="merge", repository=full, pin=head_sha,
+            subject_id=job_id, branch=gi.branch, commit_sha=head_sha,
+            parent_sha=parent_sha, base_sha=base_sha, diff_hash=diff_hash,
+        )
+        if claimed is None:
+            outcome.reasons = ["merge approval was already claimed, expired, or mismatched"]
+            return outcome
+        claimed_id = int(claimed["id"])
+
+    operation_id = uuid.uuid4().hex
+    with db.session() as s:
+        s.add(OperationIntent(
+            operation_id=operation_id,
+            kind="merge",
+            status="executing",
+            repository=full.lower(),
+            job_id=job_id,
+            approval_id=claimed_id,
+            branch=gi.branch,
+            base_sha=base_sha,
+            parent_sha=parent_sha,
+            commit_sha=head_sha,
+            diff_hash=diff_hash,
+        ))
+        jr = s.get(RepairJob, job_id)
+        if jr is not None:
+            jr.last_operation_id = operation_id
+
+    try:
+        merge_sha = await writer.merge_pull_request(
+            gi.full_name,
+            gi.pr_number,
+            gi.head_sha,
+            f"fix: NEXUS repair job {job_id}",
+            branch=gi.branch,
+            parent_sha=parent_sha,
+            base_sha=base_sha,
+            diff_hash=diff_hash,
+            claimed_approval_id=claimed_id,
+        )
+    except RateLimitExhausted as exc:
+        with db.session() as s:
+            ir = s.scalars(
+                select(OperationIntent).where(OperationIntent.operation_id == operation_id)
+            ).first()
+            if ir is not None:
+                ir.status, ir.error = "failed", str(exc)[:2000]
+        if claimed_id is not None:
+            approvals.requeue_rate_limited(db, claimed_id, str(exc))
+        raise
+    except GitHubError as exc:
+        if exc.status == 0:
+            _record_uncertain_intent(
+                db, operation_id, job_id=job_id, approval_id=claimed_id, full_name=full,
+                error=f"uncertain merge after timeout: {exc}",
+            )
+            outcome.status, outcome.reasons = "uncertain", [str(exc)]
+            return outcome
+        with db.session() as s:
+            ir = s.scalars(
+                select(OperationIntent).where(OperationIntent.operation_id == operation_id)
+            ).first()
+            if ir is not None:
+                ir.status, ir.error = "failed", str(exc)[:2000]
+        if claimed_id is not None:
+            approvals.mark_executed(db, claimed_id, error=str(exc))
+        raise
+    except PolicyViolation as exc:
+        with db.session() as s:
+            ir = s.scalars(
+                select(OperationIntent).where(OperationIntent.operation_id == operation_id)
+            ).first()
+            if ir is not None:
+                ir.status, ir.error = "failed", str(exc)[:2000]
+        if claimed_id is not None:
+            approvals.mark_executed(db, claimed_id, error=f"refused by policy: {exc}")
+        raise
+
+    with db.session() as s:
+        audit_ev = audit.append(s, ACTOR, "repair.merged", gi.full_name, {
+            "job_id": job_id, "pr": gi.pr_number, "merge_sha": merge_sha,
+            "approved": decision.permission == "approval", "approval_id": claimed_id,
+        })
+        ir = s.scalars(
+            select(OperationIntent).where(OperationIntent.operation_id == operation_id)
+        ).first()
+        if ir is not None:
+            ir.status = "succeeded"
+            ir.audit_event_id = audit_ev.id
+            ir.result = {"merge_sha": merge_sha, "pr": gi.pr_number}
+        jr = s.get(RepairJob, job_id)
+        if jr is not None:
+            jr.status = "merged"
+            jr.merge_sha = merge_sha
+            jr.last_operation_id = operation_id
     if finding_id:
         _set_finding(db, finding_id, "fixed")
-    with db.session() as s:
-        audit.append(s, ACTOR, "repair.merged", gi.full_name,
-                     {"job_id": job_id, "pr": gi.pr_number, "merge_sha": merge_sha,
-                      "approved": decision.permission == "approval"})
+    if claimed_id is not None:
+        approvals.mark_executed(db, claimed_id, {"merged": True, "merge_sha": merge_sha})
     outcome.status, outcome.merge_sha = "merged", merge_sha
+    outcome.operation_id = operation_id
     announce(settings, db, job_id, "merged")
     return outcome
+
+
+async def try_merge(settings: Settings, db: Database, job_id: int, *, writer: GitHubWriter,
+                    reader: GitHubClient) -> RepairOutcome:
+    """Compatibility wrapper forwarding to decoupled `merge_approved_pr`."""
+    return await merge_approved_pr(settings, db, job_id, writer=writer, reader=reader)

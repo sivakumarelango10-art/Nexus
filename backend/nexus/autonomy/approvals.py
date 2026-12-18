@@ -10,9 +10,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
+from sqlalchemy.engine import CursorResult
 
 from nexus import audit
 from nexus.core.policy.autonomy import APPROVAL_KINDS, MIN_REASON
@@ -38,33 +39,79 @@ class ApprovalRequest:
     subject_key: str | None = None
     risk_tier: str | None = None
     details: dict[str, Any] | None = None
+    branch: str | None = None
+    commit_sha: str | None = None
+    parent_sha: str | None = None
+    base_sha: str | None = None
+    diff_hash: str | None = None
 
 
 def to_dict(row: Approval) -> dict[str, Any]:
     return {"id": row.id, "kind": row.kind, "repository": row.repository,
-            "subject_id": row.subject_id, "pin": row.pin, "risk_tier": row.risk_tier,
+            "subject_id": row.subject_id, "pin": row.pin,
+            "branch": row.branch, "commit_sha": row.commit_sha,
+            "parent_sha": row.parent_sha, "base_sha": row.base_sha,
+            "diff_hash": row.diff_hash, "risk_tier": row.risk_tier,
             "title": row.title, "details": row.details, "status": row.status,
             "requested_by": row.requested_by, "created_at": row.created_at,
             "expires_at": row.expires_at, "decided_by": row.decided_by,
             "decided_at": row.decided_at, "reason": row.reason,
-            "executed_at": row.executed_at, "result": row.result, "error": row.error}
+            "claimed_at": row.claimed_at, "executed_at": row.executed_at,
+            "result": row.result, "error": row.error}
+
+
+def _bindings_match(
+    row: Approval,
+    *,
+    subject_id: int | None = None,
+    branch: str | None = None,
+    commit_sha: str | None = None,
+    parent_sha: str | None = None,
+    base_sha: str | None = None,
+    diff_hash: str | None = None,
+) -> bool:
+    checks = (
+        (row.subject_id, subject_id),
+        (row.branch, branch),
+        (row.commit_sha, commit_sha),
+        (row.parent_sha, parent_sha),
+        (row.base_sha, base_sha),
+        (row.diff_hash, diff_hash),
+    )
+    return all(expected is None or actual == expected for expected, actual in checks)
 
 
 def request(db: Database, req: ApprovalRequest, requested_by: str,
             ttl_days: int = DEFAULT_TTL_DAYS) -> tuple[int, bool]:
-    """Record a pending approval; returns (id, created). An identical pending or approved request
-    is reused, so retries never create duplicate approvals."""
+    """Record a pending approval; returns (id, created). An identical active request
+    is reused, while conflicting binding metadata on an active pin is rejected."""
     if req.kind not in APPROVAL_KINDS:
         raise ApprovalError(f"unknown approval kind {req.kind!r}")
     repo = req.repository.lower()
     with db.session() as s:
         existing = s.scalars(select(Approval).where(
             Approval.kind == req.kind, Approval.repository == repo, Approval.pin == req.pin,
-            Approval.status.in_(("pending", "approved")))).first()
+            Approval.status.in_(("pending", "approved", "executing")))).first()
         if existing is not None:
+            if not _bindings_match(
+                existing,
+                subject_id=req.subject_id,
+                branch=req.branch,
+                commit_sha=req.commit_sha,
+                parent_sha=req.parent_sha,
+                base_sha=req.base_sha,
+                diff_hash=req.diff_hash,
+            ):
+                raise ApprovalError(
+                    f"active approval {existing.id} for {req.kind} {repo} pin {req.pin[:12]} "
+                    "has different target bindings"
+                )
             return existing.id, False
         row = Approval(kind=req.kind, repository=repo, subject_id=req.subject_id,
-                       subject_key=req.subject_key, pin=req.pin, risk_tier=req.risk_tier,
+                       subject_key=req.subject_key, pin=req.pin,
+                       branch=req.branch, commit_sha=req.commit_sha,
+                       parent_sha=req.parent_sha, base_sha=req.base_sha,
+                       diff_hash=req.diff_hash, risk_tier=req.risk_tier,
                        title=req.title[:200], details=req.details or {},
                        requested_by=requested_by[:32],
                        expires_at=datetime.now(UTC) + timedelta(days=ttl_days))
@@ -72,6 +119,7 @@ def request(db: Database, req: ApprovalRequest, requested_by: str,
         s.flush()
         audit.append(s, requested_by, "approval.requested", repo,
                      {"approval_id": row.id, "kind": req.kind, "pin": req.pin[:16],
+                      "branch": req.branch, "commit_sha": (req.commit_sha or "")[:12] or None,
                       "risk": req.risk_tier, "subject_id": req.subject_id})
         return row.id, True
 
@@ -105,12 +153,13 @@ def decide(db: Database, approval_id: int, decision: str, actor: str,
 
 
 def _release_subject(s: Any, row: Approval) -> None:
-    """A rejected or expired patch proposal goes back to a local proposal; its finding reopens."""
+    """A rejected or expired PR approval keeps any already-pushed branch while reopening the
+    finding and removing the awaiting_approval lock."""
     if row.kind != "open_pr" or row.subject_id is None:
         return
     job = s.get(RepairJob, row.subject_id)
     if job is not None and job.status == "awaiting_approval":
-        job.status = "proposed"
+        job.status = "branch_pushed" if (job.branch and job.head_sha) else "proposed"
         if job.finding_id:
             finding = s.get(ScanFinding, job.finding_id)
             if finding is not None and finding.status == "fixing":
@@ -134,18 +183,149 @@ def expire_stale(db: Database) -> int:
         return len(rows)
 
 
+def claim_atomic(
+    db: Database,
+    approval_id: int | None = None,
+    *,
+    kind: str,
+    repository: str,
+    pin: str,
+    subject_id: int | None = None,
+    branch: str | None = None,
+    commit_sha: str | None = None,
+    parent_sha: str | None = None,
+    base_sha: str | None = None,
+    diff_hash: str | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any] | None:
+    """Atomically claim one approved, unexpired approval (`approved -> executing`).
+
+    Returns the claimed approval dict for the single winner, or None if already claimed,
+    expired, missing, or mismatched on any pinned binding field.
+    """
+    if not pin:
+        return None
+    ts = now or datetime.now(UTC)
+    repo = repository.strip().lower()
+    conds: list[Any] = [
+        Approval.kind == kind,
+        Approval.repository == repo,
+        Approval.pin == pin,
+        Approval.status == "approved",
+        Approval.expires_at >= ts,
+    ]
+    if approval_id is not None:
+        conds.append(Approval.id == approval_id)
+    for col, val in (
+        (Approval.subject_id, subject_id),
+        (Approval.branch, branch),
+        (Approval.commit_sha, commit_sha),
+        (Approval.parent_sha, parent_sha),
+        (Approval.base_sha, base_sha),
+        (Approval.diff_hash, diff_hash),
+    ):
+        if val is not None:
+            conds.append(or_(col.is_(None), col == val))
+
+    with db.session() as s:
+        if approval_id is None:
+            target_subq = (
+                select(Approval.id)
+                .where(*conds)
+                .order_by(Approval.id.desc())
+                .limit(1)
+                .scalar_subquery()
+            )
+            where_clause: tuple[Any, ...] = (
+                Approval.id == target_subq,
+                Approval.status == "approved",
+                Approval.expires_at >= ts,
+            )
+        else:
+            where_clause = tuple(conds)
+
+        stmt = (
+            update(Approval)
+            .where(*where_clause)
+            .values(status="executing", claimed_at=ts)
+        )
+        res = cast(CursorResult[Any], s.execute(stmt))
+        if res.rowcount != 1:
+            return None
+        row = (
+            s.get(Approval, approval_id)
+            if approval_id is not None
+            else s.scalars(
+                select(Approval).where(
+                    Approval.kind == kind,
+                    Approval.repository == repo,
+                    Approval.pin == pin,
+                    Approval.status == "executing",
+                    Approval.claimed_at == ts,
+                ).order_by(Approval.id.desc())
+            ).first()
+        )
+        if row is None or not _bindings_match(
+            row,
+            subject_id=subject_id,
+            branch=branch,
+            commit_sha=commit_sha,
+            parent_sha=parent_sha,
+            base_sha=base_sha,
+            diff_hash=diff_hash,
+        ):
+            s.rollback()
+            return None
+        audit.append(s, "autonomy", "approval.claimed", repo, {
+            "approval_id": row.id, "kind": row.kind, "pin": row.pin[:16],
+            "branch": row.branch, "commit_sha": (row.commit_sha or "")[:12] or None,
+        })
+        return to_dict(row)
+
+
 def mark_executed(db: Database, approval_id: int, result: dict[str, Any] | None = None,
-                  error: str | None = None) -> None:
+                  error: str | None = None, *, allow_uncertain: bool = False) -> None:
     with db.session() as s:
         row = s.get(Approval, approval_id)
         if row is None:
             return
+        if row.status == "uncertain" and not allow_uncertain:
+            raise ApprovalError(
+                f"approval {approval_id} is uncertain and requires reconciliation"
+            )
         row.status = "failed" if error else "executed"
         row.executed_at = datetime.now(UTC)
         row.result, row.error = result or {}, (error or None) and error[:2000]
         audit.append(s, "autonomy", f"approval.{row.status}", row.repository,
                      {"approval_id": row.id, "kind": row.kind,
                       "error": (error or "")[:300] or None})
+
+
+def mark_uncertain(db: Database, approval_id: int, result: dict[str, Any] | None = None,
+                   *, error: str) -> None:
+    """Freeze an approval whose external effect timed out or is unknown; never auto-reused."""
+    with db.session() as s:
+        row = s.get(Approval, approval_id)
+        if row is None:
+            return
+        row.status = "uncertain"
+        row.executed_at = datetime.now(UTC)
+        row.result, row.error = result or {}, error[:2000]
+        audit.append(s, "autonomy", "approval.uncertain", row.repository,
+                     {"approval_id": row.id, "kind": row.kind,
+                      "error": error[:300]})
+
+
+def requeue_rate_limited(db: Database, approval_id: int, reason: str) -> None:
+    """Return an explicitly rate-limited claim (no remote effect occurred) to `approved`."""
+    with db.session() as s:
+        row = s.get(Approval, approval_id)
+        if row is None or row.status != "executing":
+            return
+        row.status = "approved"
+        row.claimed_at = None
+        audit.append(s, "autonomy", "approval.rate_limited_requeued", row.repository,
+                     {"approval_id": row.id, "kind": row.kind, "reason": reason[:300]})
 
 
 def list_approvals(db: Database, status: str | None = None,

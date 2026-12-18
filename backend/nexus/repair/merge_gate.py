@@ -34,6 +34,9 @@ class GateInput:
     verified: bool
     files: dict[str, tuple[int, int]]  # path -> (additions, deletions)
     author: str
+    parent_sha: str | None = None
+    base_sha: str | None = None
+    diff_hash: str | None = None
 
 
 @dataclass
@@ -57,7 +60,14 @@ async def evaluate(client: GitHubClient, policy: WritePolicy, gi: GateInput,
         return d
 
     try:
-        policy.check_merge_allowed(gi.full_name, gi.head_sha)
+        policy.check_merge_allowed(
+            gi.full_name,
+            gi.head_sha,
+            branch=gi.branch,
+            parent_sha=gi.parent_sha,
+            base_sha=gi.base_sha,
+            diff_hash=gi.diff_hash,
+        )
     except PolicyViolation as exc:
         return fail(f"policy: {exc}")
     merge = policy.autonomy.decide_merge(gi.full_name, gi.risk_tier)
@@ -65,7 +75,11 @@ async def evaluate(client: GitHubClient, policy: WritePolicy, gi: GateInput,
     if merge.permission == "deny":
         return fail("policy: merge is not permitted: " + "; ".join(merge.reasons[-2:]))
     if merge.permission == "approval":
-        if policy.autonomy.approved("merge", gi.full_name, gi.head_sha) is None:
+        if policy.autonomy.approved(
+            "merge", gi.full_name, gi.head_sha, branch=gi.branch,
+            commit_sha=gi.head_sha, parent_sha=gi.parent_sha,
+            base_sha=gi.base_sha, diff_hash=gi.diff_hash,
+        ) is None:
             return fail(f"risk {gi.risk_tier}: waiting for a person's approval of this exact "
                         "head SHA")
         d.checks["approved"] = True

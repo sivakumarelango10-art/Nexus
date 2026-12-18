@@ -7,6 +7,7 @@ import logging
 import re
 import unicodedata
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select
@@ -185,14 +186,25 @@ def manifest_sha256(files: dict[str, str]) -> str:
     return hashlib.sha256(lines.encode("utf-8")).hexdigest()
 
 
-def _approved_manifest(db: Database, full: str, name: str) -> str | None:
+def _approved_manifest(db: Database, full: str, name: str, *,
+                       claimed_approval_id: int | None = None) -> str | None:
     """The content hash the owner approved for this repository, if the approval pinned one
-    (approvals requested before content pinning carry only the name)."""
+    (rejects expired approvals cleanly)."""
+    now = datetime.now(UTC)
     with db.session() as s:
-        row = s.scalars(select(Approval).where(
-            Approval.kind == "create_repo", Approval.repository == full.lower(),
-            Approval.pin == name, Approval.status == "approved").order_by(
-            Approval.id.desc())).first()
+        if claimed_approval_id is not None:
+            row = s.scalars(select(Approval).where(
+                Approval.id == claimed_approval_id,
+                Approval.kind == "create_repo", Approval.repository == full.lower(),
+                Approval.pin == name, Approval.status.in_(("approved", "executing")),
+                Approval.expires_at >= now,
+            )).first()
+        else:
+            row = s.scalars(select(Approval).where(
+                Approval.kind == "create_repo", Approval.repository == full.lower(),
+                Approval.pin == name, Approval.status == "approved",
+                Approval.expires_at >= now,
+            ).order_by(Approval.id.desc())).first()
         value = (row.details or {}).get("manifest_sha256") if row is not None else None
     return str(value) if value else None
 
@@ -206,9 +218,11 @@ def best_idea(db: Database, min_score: float = 3.0) -> int | None:
 
 
 async def create_project(db: Database, idea_id: int, *, writer: GitHubWriter,
-                         reader: GitHubClient) -> str:
+                         reader: GitHubClient,
+                         claimed_approval_id: int | None = None) -> str:
     """Create a private repository from a stored idea and commit the starter template."""
     policy: WritePolicy = writer.policy
+    policy.check_stop()
     owner = policy.settings.github_owner
     with db.session() as s:
         row = s.get(ProjectIdea, idea_id)
@@ -220,13 +234,17 @@ async def create_project(db: Database, idea_id: int, *, writer: GitHubWriter,
     try:
         policy.check_new_repo(scored.idea.name, private=True)
         # before any GitHub write: the content must be what the owner approved
-        pinned = _approved_manifest(db, full, scored.idea.name)
+        pinned = _approved_manifest(
+            db, full, scored.idea.name, claimed_approval_id=claimed_approval_id
+        )
         if pinned is not None and pinned != manifest_sha256(rendered):
             raise PolicyViolation(f"the starter files for {full} changed after approval "
                                   "(content hash differs); ask for a new approval")
         if not await name_available(reader, db, owner, scored.idea.name):
             raise CreatorError(f"{full} already exists")
-        await writer.create_private_repository(scored.idea.name, scored.idea.title)
+        await writer.create_private_repository(
+            scored.idea.name, scored.idea.title, claimed_approval_id=claimed_approval_id
+        )
         head = None
         for _ in range(10):
             head = await writer.ref_sha(full, "main")

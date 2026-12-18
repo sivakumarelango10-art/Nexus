@@ -8,9 +8,13 @@ stop; the autonomy limit stays at observe until a person raises it again, delibe
 
 from __future__ import annotations
 
+import contextlib
+import json
+import os
 import subprocess
 import sys
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import select
@@ -49,16 +53,76 @@ def kill_switch(settings: Settings, db: Database, actor: str, reason: str) -> di
     return result
 
 
-def worker_active(db: Database) -> bool:
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def worker_lock_path(settings: Settings) -> Path:
+    return settings.data_dir / "worker.lock"
+
+
+def acquire_worker_lock(settings: Settings) -> bool:
+    """Acquire an exclusive non-blocking worker lock file for `settings.data_dir`."""
+    lock = worker_lock_path(settings)
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps({"pid": os.getpid(), "started_at": datetime.now(UTC).isoformat()})
+    for _ in range(2):
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            try:
+                info = json.loads(lock.read_text(encoding="utf-8"))
+                holder = int(info.get("pid", 0))
+            except (OSError, ValueError, TypeError):
+                holder = 0
+            if holder and holder != os.getpid() and _pid_alive(holder):
+                return False
+            with contextlib.suppress(OSError):
+                lock.unlink(missing_ok=True)
+            continue
+        try:
+            os.write(fd, payload.encode("utf-8"))
+        finally:
+            os.close(fd)
+        return True
+    return False
+
+
+def release_worker_lock(settings: Settings) -> None:
+    lock = worker_lock_path(settings)
+    try:
+        info = json.loads(lock.read_text(encoding="utf-8"))
+        if int(info.get("pid", 0)) == os.getpid():
+            lock.unlink(missing_ok=True)
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def worker_active(db: Database, settings: Settings | None = None) -> bool:
+    if settings is not None:
+        lock = worker_lock_path(settings)
+        if lock.exists():
+            try:
+                info = json.loads(lock.read_text(encoding="utf-8"))
+                if _pid_alive(int(info.get("pid", 0))):
+                    return True
+            except (OSError, ValueError, TypeError):
+                pass
     with db.session() as s:
         return s.scalars(select(Job.id).where(Job.status == "running")).first() is not None
 
 
 def spawn_worker(settings: Settings, db: Database) -> int | None:
     """Start `nexus worker` detached so an approved action runs now rather than at the next
-    cycle. Does nothing when a worker is already running jobs: it will claim the new job itself,
+    cycle. Does nothing when a worker is already active: it will claim the new job itself,
     so two workers never compete. Fixed argv; nothing from a request reaches it."""
-    if worker_active(db) or settings.stop_file.exists():
+    if worker_active(db, settings) or settings.stop_file.exists():
         return None
     log_path = settings.log_dir / "worker.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)

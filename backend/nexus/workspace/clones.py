@@ -7,6 +7,7 @@ copy inside a Docker volume). Writes happen in separate per-job worktrees (``wor
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 from dataclasses import dataclass
@@ -16,14 +17,23 @@ from nexus.execution.process import run
 
 CLONE_DEPTH = 50
 _SAFE_NAME = re.compile(r"^[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+$")
+_ALLOWED_GIT_SUBCOMMANDS = frozenset({
+    "clone", "fetch", "checkout", "status", "rev-parse", "diff", "log", "show",
+})
+_STRIPPED_GIT_ENV = (
+    "GIT_ASKPASS", "SSH_ASKPASS", "GITHUB_TOKEN", "GH_TOKEN",
+    "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+)
 
 # Hardened git options: hooks pointed at a directory that never exists (so neither repository
-# nor global hooks run), no file:// transport, no submodules, no automatic gc surprises.
+# nor global hooks run), no file:// transport, no submodules, no credential helpers, no auto gc.
 NO_HOOKS_DIR = (Path.home() / ".nexus-no-hooks-dir").as_posix()
 GIT_SAFE = (
     "-c", f"core.hooksPath={NO_HOOKS_DIR}",
     "-c", "protocol.file.allow=never",
     "-c", "submodule.recurse=false",
+    "-c", "credential.helper=",
+    "-c", "core.askPass=",
     "-c", "core.longpaths=true",
     "-c", "gc.auto=0",
 )
@@ -48,8 +58,19 @@ def clone_dir(workspace: Path, full_name: str) -> Path:
     return workspace / "repositories" / f"{owner}__{name}"
 
 
+def _git_env() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in _STRIPPED_GIT_ENV}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GCM_INTERACTIVE"] = "never"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    return env
+
+
 def git(*args: str, cwd: Path | None = None, timeout_s: float = 300) -> str:
-    result = run(["git", *GIT_SAFE, *args], cwd=cwd, timeout_s=timeout_s)
+    if not args or args[0].strip().lower() not in _ALLOWED_GIT_SUBCOMMANDS:
+        cmd = args[0] if args else "<empty>"
+        raise CloneError(f"git subcommand {cmd!r} is prohibited; remote writes use GitHubWriter")
+    result = run(["git", *GIT_SAFE, *args], cwd=cwd, timeout_s=timeout_s, env=_git_env())
     if not result.ok:
         raise CloneError(f"git {args[0]} failed: {(result.stderr or result.stdout).strip()[:400]}")
     return result.stdout.strip()

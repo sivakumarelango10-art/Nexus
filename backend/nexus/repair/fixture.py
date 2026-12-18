@@ -9,6 +9,7 @@ from __future__ import annotations
 from sqlalchemy import select
 
 from nexus.config import Settings
+from nexus.core.policy import PolicyViolation
 from nexus.db.models import Repository, ScanFinding
 from nexus.db.session import Database
 from nexus.github.client import GitHubClient
@@ -48,6 +49,10 @@ DEFECT_FILES: dict[str, str] = {
 async def ensure_fixture(writer: GitHubWriter, reader: GitHubClient,
                          settings: Settings) -> bool:
     """Create the private fixture if it does not exist. Returns True when newly created."""
+    if not settings.fixture_mode_enabled:
+        raise PolicyViolation(
+            "production fixture writes are disabled (NEXUS_FIXTURE_MODE_ENABLED=false)"
+        )
     existing = await reader.get_json(f"/repos/{settings.fixture_full_name}", allow=(404,))
     if existing is not None:
         if not existing.get("private"):
@@ -60,6 +65,10 @@ async def ensure_fixture(writer: GitHubWriter, reader: GitHubClient,
 
 async def seed_defect(writer: GitHubWriter, settings: Settings, branch: str = "main") -> str:
     """Commit the known defect onto the fixture's default branch. Returns the new head SHA."""
+    if not settings.fixture_mode_enabled:
+        raise PolicyViolation(
+            "production fixture writes are disabled (NEXUS_FIXTURE_MODE_ENABLED=false)"
+        )
     full = settings.fixture_full_name
     head = None
     for _ in range(10):

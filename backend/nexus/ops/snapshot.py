@@ -231,6 +231,8 @@ def publish(settings: Settings, db: Database, *, force: bool = False,
             now: datetime | None = None, runner: Runner | None = None) -> PublishResult:
     """Export and deploy to Cloudflare Pages, at most every NEXUS_SNAPSHOT_EVERY_MINUTES.
     Never raises."""
+    if settings.stop_file.exists():
+        return PublishResult("stopped")
     if not settings.snapshot_publish or not settings.snapshot_project:
         return PublishResult("disabled")
     now = now or now_ist()

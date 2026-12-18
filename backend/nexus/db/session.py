@@ -32,6 +32,39 @@ class Database:
     def create_all(self) -> None:
         Base.metadata.create_all(self.engine)
         self._add_missing_columns()
+        self._ensure_guards_and_indexes()
+
+    def _ensure_guards_and_indexes(self) -> None:
+        """Create additive partial unique indexes and immutability triggers."""
+        if self.engine.dialect.name != "sqlite":
+            return
+        statements = (
+            "CREATE UNIQUE INDEX IF NOT EXISTS ix_approvals_active_pin "
+            "ON approvals (kind, repository, pin) "
+            "WHERE status IN ('pending', 'approved', 'executing')",
+            "CREATE UNIQUE INDEX IF NOT EXISTS ix_operation_intents_active_target "
+            "ON operation_intents (kind, repository, branch) "
+            "WHERE branch IS NOT NULL AND status IN "
+            "('pending', 'executing', 'uncertain', 'reconciliation_required')",
+            "CREATE TRIGGER IF NOT EXISTS trg_approvals_immutable_pins "
+            "BEFORE UPDATE ON approvals "
+            "WHEN OLD.status != 'pending' AND ("
+            "NEW.kind != OLD.kind OR "
+            "NEW.repository != OLD.repository OR "
+            "IFNULL(NEW.subject_id, -1) != IFNULL(OLD.subject_id, -1) OR "
+            "NEW.pin != OLD.pin OR "
+            "IFNULL(NEW.branch, '') != IFNULL(OLD.branch, '') OR "
+            "IFNULL(NEW.commit_sha, '') != IFNULL(OLD.commit_sha, '') OR "
+            "IFNULL(NEW.parent_sha, '') != IFNULL(OLD.parent_sha, '') OR "
+            "IFNULL(NEW.base_sha, '') != IFNULL(OLD.base_sha, '') OR "
+            "IFNULL(NEW.diff_hash, '') != IFNULL(OLD.diff_hash, '')"
+            ") BEGIN "
+            "SELECT RAISE(ABORT, 'approval bindings are immutable after authorization'); "
+            "END",
+        )
+        with self.engine.begin() as conn:
+            for stmt in statements:
+                conn.execute(text(stmt))
 
     def _add_missing_columns(self) -> None:
         """Additive-only schema upgrade: create nullable columns added after a table existed.
