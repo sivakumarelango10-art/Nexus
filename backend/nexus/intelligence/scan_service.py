@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
+import contextlib
+import inspect
 import logging
 import re
+import threading
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from nexus import audit
 from nexus.config import Settings
+from nexus.core.policy import WritePolicy
 from nexus.db.models import Repository, RepositoryScan, ScanFinding
 from nexus.db.session import Database
 from nexus.execution.depcache import DependencyCache, ineligible, is_integrity_error
@@ -47,7 +52,7 @@ class ScanError(RuntimeError):
 
 
 class ScanCancelled(RuntimeError):
-    """A person asked to stop this scan; raised between steps, never mid-step."""
+    """A person asked to stop this scan; stops between or during cancel-aware sandbox steps."""
 
 
 @dataclass
@@ -91,13 +96,32 @@ PhaseHook = Callable[[str], None]
 CancelCheck = Callable[[], bool]
 
 
+def _accepts_kw(fn: object, name: str) -> bool:
+    with contextlib.suppress(TypeError, ValueError):
+        sig = inspect.signature(fn)  # type: ignore[arg-type]
+        return any(
+            p.kind == inspect.Parameter.VAR_KEYWORD or p.name == name
+            for p in sig.parameters.values()
+        )
+    return False
+
+
+def _cancelled(cancel_event: threading.Event | None,
+               should_cancel: CancelCheck | None) -> bool:
+    return bool((cancel_event is not None and cancel_event.is_set())
+                or (should_cancel is not None and should_cancel()))
+
+
 def analyze_tree(settings: Settings, root: Path, deep: bool,
                  sandbox: DockerSandbox | None = None,
                  on_phase: PhaseHook | None = None,
                  should_cancel: CancelCheck | None = None,
                  cache: DependencyCache | None = None,
-                 repository: str | None = None) -> Analysis:
+                 repository: str | None = None,
+                 cancel_event: threading.Event | None = None) -> Analysis:
     """Profile + secret scan + sandboxed scanners for a working tree. Raises SandboxError."""
+    if _cancelled(cancel_event, should_cancel):
+        raise ScanCancelled("cancelled before profiling")
     profile = build_profile(root)
     findings = list(scan_secrets(root, key=load_fingerprint_key(settings.data_dir)))
     for node in profile.node:
@@ -111,18 +135,29 @@ def analyze_tree(settings: Settings, root: Path, deep: bool,
         if not box.available():
             raise SandboxUnavailable(DOCKER_DOWN)
         images = sorted({st.image for st in steps})
-        with box.session(root, images[0]) as session:
+        session_kw: dict[str, Any] = {}
+        if cancel_event is not None and _accepts_kw(box.session, "cancel_event"):
+            session_kw["cancel_event"] = cancel_event
+        if should_cancel is not None and _accepts_kw(box.session, "should_cancel"):
+            session_kw["should_cancel"] = should_cancel
+        with box.session(root, images[0], **session_kw) as session:
             failed_groups: set[str] = set()
             for st in steps:
                 if (st.group and st.group in failed_groups) or failed_groups & set(st.needs):
                     step_log.append({"name": st.name, "skipped": "prerequisite failed",
                                      "analysis": st.analysis})
                     continue
-                if should_cancel and should_cancel():
+                if _cancelled(cancel_event, should_cancel):
                     raise ScanCancelled(f"cancelled before {st.name}")
                 if on_phase:
                     on_phase("installing" if not st.analysis else "scanning")
-                result, cache_note = _run_step(session, st, root, cache, repository)
+                result, cache_note = _run_step(
+                    session, st, root, cache, repository,
+                    cancel_event=cancel_event, should_cancel=should_cancel)
+                if (getattr(result, "cancelled", False)
+                        or getattr(result, "exit_code", None) == 130
+                        or _cancelled(cancel_event, should_cancel)):
+                    raise ScanCancelled(f"cancelled during {st.name}")
                 if st.unavailable and re.search(st.unavailable,
                                                 f"{result.stdout}\n{result.stderr}",
                                                 re.MULTILINE):
@@ -143,7 +178,9 @@ def analyze_tree(settings: Settings, root: Path, deep: bool,
 
 
 def _run_step(session: SandboxSession, st: ScanStep, root: Path,
-              cache: DependencyCache | None, repository: str | None,
+              cache: DependencyCache | None, repository: str | None, *,
+              cancel_event: threading.Event | None = None,
+              should_cancel: CancelCheck | None = None,
               ) -> tuple[StepResult, dict[str, object] | None]:
     """Run one step, with the shared dependency cache when the step and project allow it."""
     use = None
@@ -159,15 +196,22 @@ def _run_step(session: SandboxSession, st: ScanStep, root: Path,
             except (SandboxError, OSError) as exc:
                 note = {"ecosystem": st.cache, "result": "unavailable",
                         "reason": str(exc)[:200]}
+    step_kw: dict[str, Any] = {}
+    if cancel_event is not None and _accepts_kw(session.step, "cancel_event"):
+        step_kw["cancel_event"] = cancel_event
+    if should_cancel is not None and _accepts_kw(session.step, "should_cancel"):
+        step_kw["should_cancel"] = should_cancel
     result = session.step(st.name, st.image, st.script, network=st.network,
                           timeout_s=st.timeout_s, env=use.env if use else None,
-                          mounts=use.mounts if use else ())
-    if (use and cache is not None and not result.ok
+                          mounts=use.mounts if use else (), **step_kw)
+    if (not getattr(result, "cancelled", False) and getattr(result, "exit_code", None) != 130
+            and not _cancelled(cancel_event, should_cancel)
+            and use and cache is not None and not result.ok
             and is_integrity_error(result.stdout + result.stderr)):
         cache.corrupted(use.ecosystem, result.stderr or result.stdout)
         note = {**(note or {}), "result": "corrupt, wiped, retried without cache"}
         result = session.step(st.name, st.image, st.script, network=st.network,
-                              timeout_s=st.timeout_s)
+                              timeout_s=st.timeout_s, **step_kw)
     return result, note
 
 
@@ -194,7 +238,14 @@ def _is_empty_repository(exc: Exception, size_kb: int | None) -> bool:
 
 def scan_repository(settings: Settings, db: Database, full_name: str, *, deep: bool = False,
                     sandbox: DockerSandbox | None = None,
-                    should_cancel: CancelCheck | None = None) -> ScanReport:
+                    should_cancel: CancelCheck | None = None,
+                    cancel_event: threading.Event | None = None,
+                    allow_one_time: bool = False) -> ScanReport:
+    policy = WritePolicy(settings, db)
+    if allow_one_time:
+        policy.check_stop()
+    else:
+        policy.check_scan_repo(full_name)
     with db.session() as s:
         repo = s.scalars(select(Repository).where(Repository.full_name == full_name)).first()
         if repo is None:
@@ -227,8 +278,11 @@ def scan_repository(settings: Settings, db: Database, full_name: str, *, deep: b
         phase("scanning")
         # the shared cache only on the real Docker path (tests inject fake sandboxes)
         cache = DependencyCache(settings, db) if sandbox is None else None
+        analyze_kw: dict[str, object] = {"cache": cache, "repository": full_name}
+        if cancel_event is not None and _accepts_kw(analyze_tree, "cancel_event"):
+            analyze_kw["cancel_event"] = cancel_event
         analysis = analyze_tree(settings, clone.path, deep, sandbox, phase, should_cancel,
-                                cache=cache, repository=full_name)
+                                **analyze_kw)  # type: ignore[arg-type]
         findings, step_log, profile_dict = analysis.findings, analysis.steps, analysis.profile
     except ScanCancelled as exc:
         status, error = "cancelled", str(exc)
@@ -240,6 +294,18 @@ def scan_repository(settings: Settings, db: Database, full_name: str, *, deep: b
         else:
             status, error = "failed", str(exc)
             log.error("scan of %s failed: %s", full_name, exc)
+    except BaseException as exc:
+        with db.session() as s:
+            scan_row = s.get(RepositoryScan, scan_id)
+            if scan_row is not None and scan_row.status == "running":
+                scan_row.finished_at = datetime.now(UTC)
+                scan_row.status = "cancelled" if isinstance(exc, KeyboardInterrupt) else "failed"
+                scan_row.error = f"interrupted: {exc.__class__.__name__}"
+                scan_row.summary = {**(scan_row.summary or {}), "result": scan_row.status,
+                                    "confidence": "none"}
+                audit.append(s, ACTOR, "scan.interrupted", full_name,
+                             {"scan_id": scan_id, "reason": exc.__class__.__name__})
+        raise
 
     findings = dedupe(findings)
     coverage = coverage_of(step_log)

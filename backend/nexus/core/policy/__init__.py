@@ -11,10 +11,13 @@ from nexus.core.policy.autonomy import (
     AutonomyPolicy,
     EffectivePolicy,
     OperationDecision,
+    is_scan_allowed,
+    scan_scope,
+    write_scope,
 )
 from nexus.core.policy.risk import FileChange, RiskAssessment, classify_changes
 from nexus.core.policy.write_policy import PolicyViolation, WritePolicy
 
 __all__ = ["MODES", "OPERATIONS", "AutonomyError", "AutonomyPolicy", "EffectivePolicy",
            "FileChange", "OperationDecision", "PolicyViolation", "RiskAssessment", "WritePolicy",
-           "classify_changes"]
+           "classify_changes", "is_scan_allowed", "scan_scope", "write_scope"]

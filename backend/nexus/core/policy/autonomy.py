@@ -82,13 +82,35 @@ class AutonomyError(ValueError):
     """An invalid autonomy setting (bad mode, operation, permission or missing reason)."""
 
 
+def _normalize_repo(entry: str, owner: str) -> str:
+    return (entry if "/" in entry else f"{owner}/{entry}").strip().lower()
+
+
 def write_scope(settings: Settings) -> frozenset[str]:
     """Repositories the owner has authorised for writes: the fixture plus the allowlist."""
     owner = settings.github_owner
     names = {settings.fixture_full_name.lower()}
     for entry in settings.write_allowlist:
-        names.add((entry if "/" in entry else f"{owner}/{entry}").lower())
+        names.add(_normalize_repo(entry, owner))
     return frozenset(names)
+
+
+def scan_scope(settings: Settings) -> frozenset[str] | None:
+    """Repositories authorised for future scans. None = unrestricted (when NEXUS_SCAN_ALLOWLIST
+    is unset or `*`); empty frozenset = fail closed (when set empty)."""
+    if "*" in settings.scan_allowlist:
+        return None
+    if settings.scan_allowlist or "NEXUS_SCAN_ALLOWLIST" in settings.env:
+        owner = settings.github_owner
+        return frozenset(_normalize_repo(entry, owner) for entry in settings.scan_allowlist)
+    return None
+
+
+def is_scan_allowed(settings: Settings, full_name: str) -> bool:
+    scope = scan_scope(settings)
+    if scope is None:
+        return True
+    return full_name.strip().lower() in scope
 
 
 def _stricter(a: str, b: str) -> str:
@@ -358,7 +380,7 @@ class AutonomyPolicy:
         if override:
             perm = _stricter(perm, override)
             reasons.append(f"global override: {override}")
-        if g["stop"] and op != "scan":
+        if g["stop"]:
             perm = "deny"
             reasons.append("emergency stop is active")
         if op == "create_repo" and perm == "allow":
@@ -391,8 +413,11 @@ class AutonomyPolicy:
                 limits.append((g["operations"][op], f"global override: {g['operations'][op]}"))
             if repo_ops.get(op):
                 limits.append((repo_ops[op], f"repository override: {repo_ops[op]}"))
-            if op != "scan" and g["stop"]:
+            if g["stop"]:
                 limits.append(("deny", "emergency stop is active"))
+            if op == "scan" and not is_scan_allowed(self.settings, key):
+                limits.append(("deny", "hard rule: not in the scan allowlist "
+                                       "(NEXUS_SCAN_ALLOWLIST)"))
             if op in ("propose_patch", "open_pr", "merge") and repo is not None and (
                     repo.is_archived or repo.is_disabled or repo.access_status != "accessible"):
                 limits.append(("deny", "repository is archived, disabled or inaccessible"))

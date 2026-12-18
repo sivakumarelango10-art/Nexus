@@ -19,6 +19,7 @@ from nexus.agents.roles import AGENTS, REPAIR_FOLLOW_UP
 from nexus.agents.runtime import AgentRuntime
 from nexus.agents.store import AgentStore, ClaimedTask, GoalExists, TaskSpec
 from nexus.config import Settings
+from nexus.core.policy import WritePolicy
 from nexus.db.models import AgentGoal, AgentTask
 from nexus.db.session import Database
 
@@ -32,6 +33,7 @@ def start_goal(settings: Settings, db: Database, kind: str, target: str, *,
     """Create a goal (or return the active one doing the same work). → (goal id, created)."""
     if kind not in GOAL_KINDS:
         raise ValueError(f"unknown goal kind {kind!r}; use one of {', '.join(GOAL_KINDS)}")
+    WritePolicy(settings, db).check_scan_repo(target)
     params = dict(params or {})
     key = f"{kind}:{target.lower()}"
     budget = ai_calls if ai_calls is not None else (8 if kind == "repair" else 4)

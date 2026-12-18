@@ -549,11 +549,17 @@ def _autonomy_cmd(settings: Settings, db: Database, args: argparse.Namespace) ->
                 row = approvals.decide(db, args.id, args.action, "cli", args.reason)
                 print(f"approval #{row['id']} {row['status']}: {row['title']}")
                 if row["status"] == "approved":
+                    from nexus.core.policy import PolicyViolation
                     from nexus.orchestrator.queue import JobQueue
 
-                    JobQueue(db).enqueue("approval", f"approval#{row['id']}",
-                                         {"approval_id": row["id"]}, priority=5)
-                    print("queued; it runs with the next `nexus worker` or daily cycle")
+                    try:
+                        JobQueue(db, settings=settings).enqueue(
+                            "approval", f"approval#{row['id']}", {"approval_id": row["id"]},
+                            priority=5)
+                        print("queued; it runs with the next `nexus worker` or daily cycle")
+                    except PolicyViolation as exc:
+                        print(f"approved, but not queued ({exc})", file=sys.stderr)
+                        return 2
                 return 0
             if args.action == "show":
                 row = approvals.get(db, args.id or 0)
@@ -633,6 +639,7 @@ def _autonomy_cmd(settings: Settings, db: Database, args: argparse.Namespace) ->
 
 
 def _fleet_cmd(settings: Settings, db: Database, args: argparse.Namespace) -> int:
+    from nexus.core.policy import is_scan_allowed
     from nexus.intelligence.fleet import fleet_status
 
     report = fleet_status(db, fresh_days=args.days)
@@ -648,13 +655,24 @@ def _fleet_cmd(settings: Settings, db: Database, args: argparse.Namespace) -> in
         print(f"to refresh: {len(report['refresh'])}")
     if not args.refresh:
         return 0
+    if settings.stop_file.exists():
+        print(f"error: emergency stop is active ({settings.stop_file}); "
+              "no scan jobs queued", file=sys.stderr)
+        return 2
     from nexus.orchestrator.queue import JobQueue
 
-    queue = JobQueue(db)
-    queued = [name for name in report["refresh"]
-              if queue.enqueue("scan", name, priority=80) is not None]
+    queue = JobQueue(db, settings=settings)
+    allowed = [name for name in report["refresh"] if is_scan_allowed(settings, name)]
+    skipped_scope = len(report["refresh"]) - len(allowed)
+    queued = [name for name in allowed if queue.enqueue("scan", name, priority=80) is not None]
+    with db.session() as s:
+        audit.append(s, "cli", "fleet.refresh_queued", None, {
+            "queued": len(queued), "skipped_out_of_scope": skipped_scope,
+            "already_active": len(allowed) - len(queued),
+        })
     print(f"queued {len(queued)} scan job(s); already queued or running: "
-          f"{len(report['refresh']) - len(queued)}. Run them with `nexus worker`.")
+          f"{len(allowed) - len(queued)}; outside scan scope: {skipped_scope}. "
+          "Run them with `nexus worker`.")
     return 0
 
 
@@ -743,12 +761,19 @@ async def _agents_cmd(settings: Settings, db: Database, args: argparse.Namespace
         if not args.target:
             print("error: give a repository", file=sys.stderr)
             return 2
+        from nexus.core.policy import PolicyViolation
+
         kind = "repo_review" if args.action == "review" else "repair"
         params = {"rescan": True} if args.rescan else {}
         if args.finding is not None:
             params["finding_id"] = args.finding
-        goal_id, created = workflows.start_goal(settings, db, kind, _full(settings, args.target),
-                                                requested_by="cli", params=params)
+        try:
+            goal_id, created = workflows.start_goal(settings, db, kind,
+                                                    _full(settings, args.target),
+                                                    requested_by="cli", params=params)
+        except PolicyViolation as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         print(f"goal {goal_id} {'created' if created else 'already active'} ({kind})")
         if not args.run:
             print("run it with `nexus agents run` (or the next daily cycle)")
@@ -1010,6 +1035,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(rows, indent=2, default=str) if args.json else render(rows))
             return 0
         if args.command == "scan":
+            from nexus.core.policy import PolicyViolation
             from nexus.intelligence.scan_service import reassess_partial_scans, scan_repository
 
             if args.reassess:
@@ -1018,7 +1044,11 @@ def main(argv: list[str] | None = None) -> int:
             if not args.repo:
                 print("error: give a repository, or --reassess", file=sys.stderr)
                 return 2
-            report = scan_repository(settings, db, _full(settings, args.repo), deep=args.deep)
+            try:
+                report = scan_repository(settings, db, _full(settings, args.repo), deep=args.deep)
+            except PolicyViolation as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 2
             print(json.dumps(report.to_dict(), indent=2, default=str))
             return 0 if report.status == "succeeded" else 1
         if args.command == "keys":

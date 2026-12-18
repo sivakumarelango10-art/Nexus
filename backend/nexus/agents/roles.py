@@ -266,8 +266,11 @@ class Analyst:
         if fresh and ctx.task.checkpoint.get("scan_id"):
             fresh = False  # crash after the scan finished: reuse it instead of scanning again
         if fresh:
-            report = await asyncio.to_thread(scan_repository, ctx.settings, ctx.db,
-                                             repo.full_name, should_cancel=ctx.cancelled)
+            report = await asyncio.to_thread(
+                scan_repository, ctx.settings, ctx.db, repo.full_name,
+                cancel_event=ctx.thread_cancel,
+                should_cancel=lambda: ctx.cancelled() or ctx.settings.stop_file.exists(),
+            )
             if report.status == "cancelled":
                 raise TaskCancelled("scan cancelled")
             ctx.checkpoint(scan_id=report.scan_id)
@@ -629,7 +632,10 @@ class Tester:
             else:
                 ctx.check_cancelled()
                 passed, evidence, problems = await asyncio.to_thread(
-                    verify_patch, ctx.settings, rctx, job_dir, None)
+                    verify_patch, ctx.settings, rctx, job_dir, None,
+                    cancel_event=ctx.thread_cancel,
+                    should_cancel=lambda: ctx.cancelled() or ctx.settings.stop_file.exists(),
+                )
             _update(ctx.db, started.repair_job_id, verification=evidence)
             ctx.send(VerificationReport(
                 repair_job_id=started.repair_job_id, attempt=attempt, passed=passed,
