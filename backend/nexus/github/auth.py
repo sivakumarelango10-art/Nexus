@@ -8,14 +8,32 @@ from __future__ import annotations
 
 import shutil
 import subprocess
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 
 ENV_TOKEN_VARS = ("NEXUS_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
 READ_ENV_TOKEN_VARS = ("NEXUS_GITHUB_READ_TOKEN",)
 CLONE_ENV_TOKEN_VARS = ("NEXUS_GITHUB_CLONE_TOKEN",)
+SUBPROCESS_BLOCKED_GITHUB_ENV_VARS: frozenset[str] = frozenset({
+    *ENV_TOKEN_VARS,
+    *READ_ENV_TOKEN_VARS,
+    *CLONE_ENV_TOKEN_VARS,
+    "_NEXUS_GIT_CLONE_TOKEN",
+    "_NEXUS_GIT_CLONE_HOST",
+    "_NEXUS_GIT_CLONE_SCHEME",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+})
 _SUPPORTED_CREDENTIAL_MODES = frozenset({"auto", "gh_cli", "anonymous", "github_app"})
+
+
+def strip_github_credential_env(
+    env: Mapping[str, str], *, extra_blocked: Iterable[str] = ()
+) -> dict[str, str]:
+    """Return a copy of ``env`` with all GitHub and askpass variables removed."""
+    blocked = SUBPROCESS_BLOCKED_GITHUB_ENV_VARS | frozenset(k.upper() for k in extra_blocked)
+    return {k: v for k, v in env.items() if k.upper() not in blocked}
 
 
 class AuthMode(StrEnum):

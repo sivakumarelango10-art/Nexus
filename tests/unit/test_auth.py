@@ -8,6 +8,7 @@ from nexus.github.auth import (
     resolve_clone_credential,
     resolve_credential,
     resolve_read_credential,
+    strip_github_credential_env,
 )
 from tests.conftest import FAKE_TOKEN
 
@@ -166,3 +167,29 @@ def test_resolve_read_credential_rejects_unsupported_modes(bad_mode: str) -> Non
             {"NEXUS_GITHUB_READ_TOKEN": FAKE_TOKEN, "GH_TOKEN": FAKE_TOKEN},
             fail_runner,
         )
+
+
+def test_strip_github_credential_env_handles_lowercase_and_mixed_case() -> None:
+    raw = {
+        "nexus_github_clone_token": "tok1",
+        "NeXuS_GiThUb_ReAd_ToKeN": "tok2",
+        "nexus_github_token": "tok3",
+        "Github_Token": "tok4",
+        "gh_token": "tok5",
+        "_nexus_git_clone_token": "tok6",
+        "_Nexus_Git_Clone_Host": "github.com",
+        "_nexus_git_clone_scheme": "https",
+        "git_askpass": "/tmp/askpass",
+        "Ssh_AskPass": "/tmp/ssh-askpass",
+        "git_config_parameters": "evil=1",
+        "SystemRoot": r"C:\Windows",
+        "custom_lower": "kept",
+        "NEXUS_TOAST_TITLE": "alert",
+    }
+    cleaned = strip_github_credential_env(raw, extra_blocked=("GIT_CONFIG_PARAMETERS",))
+    assert cleaned == {
+        "SystemRoot": r"C:\Windows",
+        "custom_lower": "kept",
+        "NEXUS_TOAST_TITLE": "alert",
+    }
+    assert "nexus_github_clone_token" in raw  # input mapping is never mutated

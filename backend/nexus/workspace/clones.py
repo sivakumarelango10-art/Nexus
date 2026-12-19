@@ -21,7 +21,14 @@ from pathlib import Path
 from urllib.parse import quote, urlparse
 
 from nexus.execution.process import run
-from nexus.github.auth import AuthMode, CredentialError, GitHubCredential, resolve_clone_credential
+from nexus.github.auth import (
+    SUBPROCESS_BLOCKED_GITHUB_ENV_VARS,
+    AuthMode,
+    CredentialError,
+    GitHubCredential,
+    resolve_clone_credential,
+    strip_github_credential_env,
+)
 from nexus.redaction import MASK, redact
 
 CLONE_DEPTH = 50
@@ -30,12 +37,14 @@ _ALLOWED_GIT_SUBCOMMANDS = frozenset({
     "clone", "fetch", "checkout", "status", "rev-parse", "diff", "log", "show",
 })
 _AUTH_GIT_SUBCOMMANDS = frozenset({"clone", "fetch"})
-_STRIPPED_GIT_ENV = (
-    "GIT_ASKPASS", "SSH_ASKPASS", "GITHUB_TOKEN", "GH_TOKEN",
-    "NEXUS_GITHUB_TOKEN", "NEXUS_GITHUB_CLONE_TOKEN",
-    "_NEXUS_GIT_CLONE_TOKEN", "_NEXUS_GIT_CLONE_HOST", "_NEXUS_GIT_CLONE_SCHEME",
+_GIT_CONFIG_STRIPPED_ENV = (
     "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
 )
+_STRIPPED_GIT_ENV = (
+    *sorted(SUBPROCESS_BLOCKED_GITHUB_ENV_VARS),
+    *_GIT_CONFIG_STRIPPED_ENV,
+)
+_STRIPPED_GIT_ENV_UPPER = frozenset(k.upper() for k in _STRIPPED_GIT_ENV)
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _AUTH_FAILURE_MARKERS = (
     "authentication failed",
@@ -137,7 +146,7 @@ def _validated_clone_base_url(base_url: str) -> tuple[str, str, str]:
 
 
 def _git_env() -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if k not in _STRIPPED_GIT_ENV}
+    env = strip_github_credential_env(os.environ, extra_blocked=_GIT_CONFIG_STRIPPED_ENV)
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GCM_INTERACTIVE"] = "never"
     env["GIT_CONFIG_NOSYSTEM"] = "1"
@@ -214,8 +223,9 @@ def git(
 
     env = dict(_auth_env) if _auth_env is not None else _git_env()
     if cmd not in _AUTH_GIT_SUBCOMMANDS:
-        for key in _STRIPPED_GIT_ENV:
-            env.pop(key, None)
+        for key in list(env):
+            if key.upper() in _STRIPPED_GIT_ENV_UPPER:
+                env.pop(key, None)
 
     result = run(["git", *GIT_SAFE, *args], cwd=cwd, timeout_s=timeout_s, env=env)
     if not result.ok:

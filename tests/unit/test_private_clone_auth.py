@@ -421,18 +421,29 @@ def test_docker_verification_does_not_receive_github_or_clone_tokens(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     secret_clone = "ghp_DockerLeakTestClone1234567890"
+    secret_read = "ghp_DockerLeakTestRead12345678901"
     secret_write = "ghp_DockerLeakTestWrite1234567890"
     monkeypatch.setenv("NEXUS_GITHUB_CLONE_TOKEN", secret_clone)
+    monkeypatch.setenv("NEXUS_GITHUB_READ_TOKEN", secret_read)
     monkeypatch.setenv("NEXUS_GITHUB_TOKEN", secret_write)
     monkeypatch.setenv("GITHUB_TOKEN", secret_write)
     monkeypatch.setenv("GH_TOKEN", secret_write)
     monkeypatch.setenv("GIT_ASKPASS", "C:/nonexistent/askpass.cmd")
+    monkeypatch.setenv("SSH_ASKPASS", "C:/nonexistent/ssh-askpass.cmd")
     monkeypatch.setenv("_NEXUS_GIT_CLONE_TOKEN", secret_clone)
+    monkeypatch.setenv("_NEXUS_GIT_CLONE_HOST", "github.com")
+    monkeypatch.setenv("_NEXUS_GIT_CLONE_SCHEME", "https")
 
     captured_calls: list[tuple[list[str], dict[str, str] | None]] = []
 
     def spy_runner(args: list[str], **kwargs: Any) -> ProcessResult:
         captured_calls.append((list(args), kwargs.get("env")))
+        if args[1:3] == ["volume", "inspect"]:
+            return ProcessResult(tuple(args), 1, "", "missing")
+        if args[1:3] == ["volume", "ls"]:
+            return ProcessResult(tuple(args), 0, "nexus-work-dead\n", "")
+        if "du" in args:
+            return ProcessResult(tuple(args), 0, "42\t/cache\n", "")
         return ProcessResult(tuple(args), 0, "ok", "")
 
     repo_dir = tmp_path / "repo"
@@ -440,6 +451,7 @@ def test_docker_verification_does_not_receive_github_or_clone_tokens(
     (repo_dir / "main.py").write_text("print('hi')\n", encoding="utf-8")
 
     box = DockerSandbox(runner=spy_runner)
+    assert box.available() is True
     vol = box.prepare(repo_dir, PYTHON_IMAGE)
     box.run_step(
         vol,
@@ -449,29 +461,126 @@ def test_docker_verification_does_not_receive_github_or_clone_tokens(
         network=False,
         env={
             "GITHUB_TOKEN": secret_write,
+            "NEXUS_GITHUB_READ_TOKEN": secret_read,
             "NEXUS_GITHUB_CLONE_TOKEN": secret_clone,
             "_NEXUS_GIT_CLONE_TOKEN": secret_clone,
             "GIT_ASKPASS": "/tmp/bad",
             "SAFE_VAR": "1",
         },
     )
+    box.ensure_owned_volume("nexus-cache-pip-v1", PYTHON_IMAGE)
+    assert box.volume_size_mb("nexus-cache-pip-v1", PYTHON_IMAGE) == 0.0
+    box.cleanup_orphans()
+    box.destroy(vol)
 
-    assert len(captured_calls) >= 2
+    assert len(captured_calls) >= 8
+    forbidden_keys = (
+        "NEXUS_GITHUB_CLONE_TOKEN", "NEXUS_GITHUB_READ_TOKEN",
+        "NEXUS_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN",
+        "GIT_ASKPASS", "SSH_ASKPASS",
+        "_NEXUS_GIT_CLONE_TOKEN", "_NEXUS_GIT_CLONE_HOST", "_NEXUS_GIT_CLONE_SCHEME",
+    )
     for args, host_env in captured_calls:
         joined = " ".join(args)
         assert secret_clone not in joined
+        assert secret_read not in joined
         assert secret_write not in joined
         assert "GIT_ASKPASS" not in joined
         assert "_NEXUS_GIT_CLONE_TOKEN" not in joined
-        if host_env is not None:
-            for forbidden in (
-                "NEXUS_GITHUB_CLONE_TOKEN", "NEXUS_GITHUB_TOKEN", "GITHUB_TOKEN",
-                "GH_TOKEN", "GIT_ASKPASS", "SSH_ASKPASS", "_NEXUS_GIT_CLONE_TOKEN",
-            ):
-                assert forbidden not in host_env
-    step_args, _ = captured_calls[-1]
+        assert "NEXUS_GITHUB_READ_TOKEN" not in joined
+        assert host_env is not None, f"Docker call missing sanitized host env: {args}"
+        for forbidden in forbidden_keys:
+            assert forbidden not in host_env
+    step_args = next(a for a, _ in captured_calls if "pytest -q" in a)
     assert "SAFE_VAR=1" in step_args
     assert any("rm -rf /work/.git" in " ".join(a) for a, _ in captured_calls)
+
+
+def test_git_subprocess_env_strips_all_github_and_read_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clear_git_env(monkeypatch)
+    monkeypatch.setenv("NEXUS_GITHUB_CLONE_TOKEN", "ghp_GitEnvCloneSecret1234567890")
+    monkeypatch.setenv("NEXUS_GITHUB_READ_TOKEN", "ghp_GitEnvReadSecret12345678901")
+    monkeypatch.setenv("NEXUS_GITHUB_TOKEN", "ghp_GitEnvWriteSecret1234567890")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_GitEnvGithubSecret123456789")
+    monkeypatch.setenv("GH_TOKEN", "ghp_GitEnvGhSecret1234567890123")
+    monkeypatch.setenv("GIT_ASKPASS", "/tmp/evil-askpass")
+    monkeypatch.setenv("SSH_ASKPASS", "/tmp/evil-ssh-askpass")
+    monkeypatch.setenv("_NEXUS_GIT_CLONE_TOKEN", "ghp_GitEnvEphemeral12345678901")
+
+    assert "NEXUS_GITHUB_READ_TOKEN" in clones._STRIPPED_GIT_ENV  # noqa: SLF001
+    git_env = clones._git_env()  # noqa: SLF001
+    for forbidden in (
+        "NEXUS_GITHUB_CLONE_TOKEN", "NEXUS_GITHUB_READ_TOKEN",
+        "NEXUS_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN",
+        "GIT_ASKPASS", "SSH_ASKPASS", "_NEXUS_GIT_CLONE_TOKEN",
+    ):
+        assert forbidden not in git_env
+
+    captured: list[dict[str, str]] = []
+
+    def spy_run(args: list[str], **kwargs: Any) -> ProcessResult:
+        captured.append(dict(kwargs.get("env") or {}))
+        return ProcessResult(tuple(args), 0, "main", "")
+
+    monkeypatch.setattr(clones, "run", spy_run)
+    assert clones.git("rev-parse", "HEAD", cwd=tmp_path) == "main"
+    assert len(captured) == 1
+    for forbidden in (
+        "NEXUS_GITHUB_CLONE_TOKEN", "NEXUS_GITHUB_READ_TOKEN",
+        "NEXUS_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN",
+        "GIT_ASKPASS", "SSH_ASKPASS", "_NEXUS_GIT_CLONE_TOKEN",
+    ):
+        assert forbidden not in captured[0]
+
+    # Passing explicit _auth_env on non-clone/fetch commands is rejected fail-closed before run()
+    called_with_auth = False
+
+    def fail_if_called(args: list[str], **_kwargs: Any) -> ProcessResult:
+        nonlocal called_with_auth
+        called_with_auth = True
+        return ProcessResult(tuple(args), 0, "", "")
+
+    monkeypatch.setattr(clones, "run", fail_if_called)
+    explicit_auth = {
+        "nexus_github_clone_token": "tok1",
+        "NeXuS_GiThUb_ReAd_ToKeN": "tok2",
+        "Git_AskPass": "/tmp/a",
+        "SAFE": "1",
+    }
+    for subcmd in ("rev-parse", "status", "checkout", "diff", "log", "show"):
+        with pytest.raises(clones.CloneError, match="only for clone/fetch"):
+            clones.git(subcmd, cwd=tmp_path, _auth_env=explicit_auth, _secret="tok1")
+    assert called_with_auth is False
+
+    # Defense-in-depth on non-clone/fetch path: even if _git_env() returned mixed/lowercase
+    # credential keys, clones.git() strips all of them case-insensitively before invoking run().
+    monkeypatch.setattr(
+        clones,
+        "_git_env",
+        lambda: {
+            "nexus_github_clone_token": "tok1",
+            "NeXuS_GiThUb_ReAd_ToKeN": "tok2",
+            "github_token": "tok3",
+            "gh_token": "tok4",
+            "_nexus_git_clone_token": "tok5",
+            "Git_AskPass": "/tmp/a",
+            "Ssh_AskPass": "/tmp/s",
+            "git_config_global": "/tmp/cfg",
+            "safe_keep": "ok",
+        },
+    )
+    captured_mixed: list[dict[str, str]] = []
+
+    def spy_mixed(args: list[str], **kwargs: Any) -> ProcessResult:
+        captured_mixed.append(dict(kwargs.get("env") or {}))
+        return ProcessResult(tuple(args), 0, "clean", "")
+
+    monkeypatch.setattr(clones, "run", spy_mixed)
+    assert clones.git("status", cwd=tmp_path) == "clean"
+    assert len(captured_mixed) == 1
+    assert captured_mixed[0] == {"safe_keep": "ok"}
 
 
 @pytest.mark.anyio
