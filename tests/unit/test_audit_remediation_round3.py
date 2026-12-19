@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +26,7 @@ from nexus.db.models import (
     ScanFinding,
 )
 from nexus.db.session import Database
+from nexus.db.validators import parse_canonical_timestamp
 from nexus.github.auth import AuthMode, GitHubCredential
 from nexus.github.client import GitHubClient, RateLimitExhausted
 from nexus.github.protection import ProtectionError, verify_live_protection
@@ -535,11 +536,26 @@ def test_p1_sqlite_triggers_close_claimed_at_null_and_expiry_escape_hatches(
         branch="nexus/fix/p1a", commit_sha="p" * 40, parent_sha="b" * 40,
         base_sha="b" * 40, diff_hash="d" * 64, title="Pending Expiry Guard",
     ), "agent")
-    for bad_exp in (
+    stored_exp = approvals.get(db, aid_p)
+    assert stored_exp is not None
+    orig_exp = parse_canonical_timestamp(stored_exp["expires_at"])
+    assert orig_exp is not None
+    # Relative +1h extensions formatted as canonical Z and negative offset (-12:00 pushes local
+    # hour/date earlier while advancing the actual UTC instant past orig_exp, any day of year).
+    ext_utc_z = (orig_exp + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ext_tz_neg12 = (
+        (orig_exp + timedelta(hours=1))
+        .astimezone(timezone(timedelta(hours=-12)))
+        .isoformat(timespec="seconds")
+    )
+    bad_expiries = (
         "2099-01-01 00:00:00",
-        "2026-12-25T23:59:59-12:00",
+        ext_utc_z,
+        ext_tz_neg12,
         "never",
-    ):
+        "now",
+    )
+    for bad_exp in bad_expiries:
         with pytest.raises((IntegrityError, OperationalError)), db.session() as s:
             s.execute(
                 text("UPDATE approvals SET expires_at = :exp WHERE id = :id"),
@@ -547,11 +563,12 @@ def test_p1_sqlite_triggers_close_claimed_at_null_and_expiry_escape_hatches(
             )
 
     approvals.decide(db, aid_p, "approve", "owner", "approved")
-    with pytest.raises((IntegrityError, OperationalError)), db.session() as s:
-        s.execute(
-            text("UPDATE approvals SET expires_at = '2099-01-01 00:00:00' WHERE id = :id"),
-            {"id": aid_p},
-        )
+    for bad_exp in bad_expiries:
+        with pytest.raises((IntegrityError, OperationalError)), db.session() as s:
+            s.execute(
+                text("UPDATE approvals SET expires_at = :exp WHERE id = :id"),
+                {"exp": bad_exp, "id": aid_p},
+            )
 
     # 2. Direct SQL cannot reset executing -> approved with claimed_at = NULL when no failed
     # rate-limit OperationIntent exists (no-intent, executing, succeeded, uncertain, non-rl fail)
@@ -561,6 +578,13 @@ def test_p1_sqlite_triggers_close_claimed_at_null_and_expiry_escape_hatches(
         base_sha="b" * 40, diff_hash="d" * 64, intent_operation_id="op-trig-1",
     )
     assert claimed is not None
+
+    for bad_exp in bad_expiries:
+        with pytest.raises((IntegrityError, OperationalError)), db.session() as s:
+            s.execute(
+                text("UPDATE approvals SET expires_at = :exp WHERE id = :id"),
+                {"exp": bad_exp, "id": aid_p},
+            )
 
     # Cannot clear claimed_at while staying executing
     with pytest.raises((IntegrityError, OperationalError)), db.session() as s:
