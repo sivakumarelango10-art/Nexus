@@ -265,6 +265,9 @@ class RepairJob(Base):
         JSON, nullable=True
     )
     last_operation_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    job_kind: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    subject_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    benefit: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class RepositoryPolicy(Base):

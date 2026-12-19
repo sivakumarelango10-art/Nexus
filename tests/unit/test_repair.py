@@ -57,17 +57,17 @@ def fixture_settings_for(tmp_path: Path, **env: str) -> Settings:
     return settings_for(tmp_path, **merged)
 
 
-def credential() -> GitHubCredential:
-    return GitHubCredential(AuthMode.ENV_TOKEN, FAKE_TOKEN)
+def credential(purpose: str = "write") -> GitHubCredential:
+    return GitHubCredential(AuthMode.ENV_TOKEN, FAKE_TOKEN, purpose=purpose)
 
 
 def writer_for(remote: FakeRemote, settings: Settings, db: Database) -> GitHubWriter:
-    return GitHubWriter(credential(), WritePolicy(settings, db), db,
+    return GitHubWriter(credential("write"), WritePolicy(settings, db), db,
                         transport=remote.transport())
 
 
 def reader_for(remote: FakeRemote) -> GitHubClient:
-    return GitHubClient(credential(), transport=remote.transport())
+    return GitHubClient(credential("read"), transport=remote.transport())
 
 
 # ------------------------------------------------------------------ edits

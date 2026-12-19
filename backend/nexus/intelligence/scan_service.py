@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import inspect
 import logging
+import os
 import re
 import threading
 from collections import Counter
@@ -114,6 +115,94 @@ def _cancelled(cancel_event: threading.Event | None,
                 or (should_cancel is not None and should_cancel()))
 
 
+_MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)")
+_DOC_FILE_EXTS = frozenset({".md", ".rst", ".txt", ".adoc"})
+_SKIP_DOC_DIRS = frozenset({".git", "node_modules", ".nexus", ".venv", "venv", "__pycache__"})
+
+
+def _check_documentation_tree(root: Path) -> tuple[dict[str, object], list[Finding]]:
+    """Read-only verification of documentation-only trees (UTF-8, non-empty, local links)."""
+    started_at = datetime.now(UTC).isoformat()
+    root_res = root.resolve()
+    doc_files: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root_res):
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in _SKIP_DOC_DIRS and not d.startswith(".")
+        )
+        for name in sorted(filenames):
+            p = Path(dirpath) / name
+            if p.is_symlink():
+                continue
+            if p.suffix.lower() in _DOC_FILE_EXTS or (
+                name.upper().startswith("README") and p.suffix == ""
+            ):
+                doc_files.append(p)
+
+    doc_findings: list[Finding] = []
+    non_empty = 0
+    for df in doc_files:
+        rel = df.resolve().relative_to(root_res).as_posix()
+        try:
+            raw = df.read_bytes()
+            text = raw.decode("utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            doc_findings.append(Finding(
+                "doc-check", "invalid-encoding", "medium", "confirmed", "lint",
+                f"documentation file is not valid UTF-8: {exc}", rel, 1,
+            ))
+            continue
+        if text.strip():
+            non_empty += 1
+        if df.suffix.lower() == ".md":
+            for lineno, line in enumerate(text.splitlines(), 1):
+                for m in _MD_LINK_RE.finditer(line):
+                    target = m.group(1).strip().strip("<>")
+                    if (
+                        not target
+                        or target.startswith("#")
+                        or "://" in target
+                        or target.startswith(("mailto:", "tel:"))
+                    ):
+                        continue
+                    rel_part = target.split("#", 1)[0].split("?", 1)[0].strip()
+                    if not rel_part:
+                        continue
+                    resolved = (root_res / rel_part[1:] if rel_part.startswith("/")
+                                else (df.parent / rel_part)).resolve()
+                    if not resolved.is_relative_to(root_res) or not resolved.exists():
+                        doc_findings.append(Finding(
+                            "doc-check", "broken-doc-link", "medium", "confirmed", "lint",
+                            f"broken local documentation link target {target!r}", rel, lineno,
+                        ))
+    if not doc_files or non_empty == 0:
+        doc_findings.append(Finding(
+            "doc-check", "empty-docs", "low", "confirmed", "lint",
+            "documentation repository has no non-empty documentation files", None, None,
+        ))
+    completed_at = datetime.now(UTC).isoformat()
+    passed = len(doc_findings) == 0
+    step: dict[str, object] = {
+        "name": "doc-check:.",
+        "tool": "doc-check",
+        "tool_version": "builtin",
+        "category": "documentation",
+        "exit_code": 0 if passed else 1,
+        "timed_out": False,
+        "output_valid": True,
+        "started_at": started_at,
+        "completed_at": completed_at,
+        "duration_s": 0.01,
+        "image": "host-read-only",
+        "output_summary": (
+            f"verified {len(doc_files)} documentation file(s)"
+            if passed
+            else f"{len(doc_findings)} documentation issue(s)"
+        ),
+        "analysis": True,
+    }
+    return step, doc_findings
+
+
 def analyze_tree(settings: Settings, root: Path, deep: bool,
                  sandbox: DockerSandbox | None = None,
                  on_phase: PhaseHook | None = None,
@@ -142,6 +231,10 @@ def analyze_tree(settings: Settings, root: Path, deep: bool,
     for node in profile.node:
         findings += static_node_findings(node)
     step_log: list[dict[str, object]] = []
+    if profile.docs_only:
+        doc_step, doc_findings = _check_documentation_tree(root)
+        step_log.append(doc_step)
+        findings += doc_findings
     steps = plan_steps(profile.python, profile.node, deep)
     if steps:
         box = sandbox or DockerSandbox(SandboxLimits(

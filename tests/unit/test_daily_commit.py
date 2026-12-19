@@ -25,7 +25,7 @@ from nexus.timeutil import IST
 from tests.conftest import FAKE_TOKEN, OWNER
 from tests.unit.test_repair import settings_for
 
-CRED = GitHubCredential(AuthMode.ENV_TOKEN, FAKE_TOKEN)
+CRED = GitHubCredential(AuthMode.ENV_TOKEN, FAKE_TOKEN, purpose="write")
 API = "https://api.github.com"
 EVENING = datetime(2026, 12, 12, 21, 30, tzinfo=IST)
 REPO = f"{OWNER}/nexus-daily-log"

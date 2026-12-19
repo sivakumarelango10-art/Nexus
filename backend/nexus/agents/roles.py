@@ -119,7 +119,7 @@ class Manager:
         if kind == "repo_review":
             return self._plan_review(ctx)
         if kind == "repair":
-            return await asyncio.to_thread(self._plan_repair, ctx)
+            return await self._plan_repair(ctx)
         raise PermanentError(f"no plan for goal kind {kind!r}")
 
     def _plan_review(self, ctx: AgentContext) -> dict[str, Any]:
@@ -141,9 +141,14 @@ class Manager:
         ctx.checkpoint(planned=planned)
         return {"status": "planned", "tasks": planned}
 
-    def _plan_repair(self, ctx: AgentContext) -> dict[str, Any]:
+    async def _plan_repair(self, ctx: AgentContext) -> dict[str, Any]:
         from nexus.repair.fixture import next_fixable
-        from nexus.repair.service import RepairError, context_to_dict, start_repair
+        from nexus.repair.service import (
+            RepairError,
+            context_to_dict,
+            start_improvement_job,
+            start_repair,
+        )
 
         if ctx.task.checkpoint.get("planned"):
             return {"status": "planned", "tasks": ctx.task.checkpoint["planned"]}
@@ -151,18 +156,38 @@ class Manager:
         job_id = ctx.task.checkpoint.get("repair_job_id")
         if job_id is None:
             finding = ctx.task.goal_params.get("finding_id") or next_fixable(ctx.db, ctx.target)
-            if finding is None:
-                return {"status": "nothing_to_fix"}
-            self._release_orphans(ctx, int(finding))
-            try:
-                repair_ctx, job_id = start_repair(ctx.db, int(finding))
-            except RepairError as exc:
-                raise PermanentError(str(exc)) from exc
-            ctx.checkpoint(repair_job_id=job_id, finding_id=int(finding),
-                           context=context_to_dict(repair_ctx))
-        ctx.send(RepairStarted(repair_job_id=int(job_id),
-                               finding_id=int(ctx.task.checkpoint["finding_id"]),
-                               context=ctx.task.checkpoint["context"]))
+            if finding is not None:
+                self._release_orphans(ctx, int(finding))
+                try:
+                    repair_ctx, job_id = start_repair(ctx.db, int(finding))
+                except RepairError as exc:
+                    raise PermanentError(str(exc)) from exc
+                ctx.checkpoint(
+                    repair_job_id=job_id,
+                    finding_id=int(finding),
+                    context=context_to_dict(repair_ctx),
+                )
+            else:
+                self._release_improvement_orphans(ctx)
+                imp_ctx, job_id, decline = await start_improvement_job(
+                    ctx.settings, ctx.db, ctx.target, router=ctx.router()
+                )
+                if imp_ctx is None or job_id is None:
+                    return {
+                        "status": "no_worthwhile_improvement",
+                        "reason": decline or "no worthwhile improvement identified",
+                    }
+                ctx.checkpoint(
+                    repair_job_id=job_id,
+                    finding_id=None,
+                    context=context_to_dict(imp_ctx),
+                )
+        raw_fid = ctx.task.checkpoint.get("finding_id")
+        ctx.send(RepairStarted(
+            repair_job_id=int(job_id),
+            finding_id=int(raw_fid) if raw_fid is not None else None,
+            context=ctx.task.checkpoint["context"],
+        ))
         res = (f"clone:{ctx.target.lower()}",)
         ids = ctx.add_tasks([
             TaskSpec("research", "repair_brief", (ctx.task.id,)),
@@ -176,6 +201,24 @@ class Manager:
         ])
         ctx.checkpoint(planned=ids)
         return {"status": "planned", "repair_job_id": job_id, "tasks": ids}
+
+    @staticmethod
+    def _release_improvement_orphans(ctx: AgentContext) -> None:
+        """Release crashed `generating` (attempts == 0) improvement jobs left by a planner."""
+        from nexus.repair.improvements import release_stale_improvement_orphans
+
+        with ctx.db.session() as s:
+            repo_id = s.scalars(
+                select(Repository.id).where(Repository.full_name == ctx.target)
+            ).first()
+        if repo_id is not None:
+            release_stale_improvement_orphans(
+                ctx.db,
+                repo_id,
+                ctx.target,
+                stale_minutes=0,
+                exclude_goal_id=ctx.task.goal_id,
+            )
 
     @staticmethod
     def _release_orphans(ctx: AgentContext, finding_id: int) -> None:
@@ -215,17 +258,23 @@ class Research:
             "last_scanned": repo.last_scanned_at.isoformat() if repo.last_scanned_at else None,
             "last_commit": repo.last_commit_at.isoformat() if repo.last_commit_at else None}
         findings = _finding_refs(ctx, scan.id) if scan else []
-        fingerprint, topic = None, " ".join(f"{f.rule} {f.path or ''}" for f in findings[:8])
+        fingerprint: str | None = None
+        imp_mode = False
+        topic = " ".join(f"{f.rule} {f.path or ''}" for f in findings[:8])
         if ctx.task.step == "repair_brief":
             _, rctx = _repair(ctx)
             fingerprint = rctx.fingerprint
+            imp_mode = rctx.job_kind == "improvement"
             topic = f"{rctx.finding.tool} {rctx.finding.rule} {rctx.finding.message}"
         with ctx.db.session() as s:
             q = select(RepairJob, ScanFinding).outerjoin(
                 ScanFinding, ScanFinding.id == RepairJob.finding_id).where(
                 RepairJob.repository_id == repo.id)
             if fingerprint:
-                q = q.where(ScanFinding.fingerprint == fingerprint)
+                if imp_mode:
+                    q = q.where(RepairJob.subject_key == fingerprint)
+                else:
+                    q = q.where(ScanFinding.fingerprint == fingerprint)
             rows = s.execute(q.order_by(RepairJob.id.desc()).limit(10)).all()
             history = [PastRepair(job_id=j.id, status=j.status, rule=f.rule if f else None,
                                   error=redact(j.error or "")[:200] or None) for j, f in rows]
@@ -541,6 +590,7 @@ class Developer:
             RepairOutcome,
             block_critical,
             checked_clone,
+            develop_improvement_patch,
             develop_patch,
         )
 
@@ -561,7 +611,12 @@ class Developer:
             clone = await checked_clone(ctx.settings, rctx)
             ctx.check_cancelled()
             try:
-                patch, proposal = await develop_patch(
+                dev_fn = (
+                    develop_improvement_patch
+                    if rctx.job_kind == "improvement"
+                    else develop_patch
+                )
+                patch, proposal = await dev_fn(
                     ctx.settings, ctx.db, rctx, job.id, router=ctx.router(), clone_path=clone,
                     job_dir=job_dir, attempt=attempt,
                     feedback=_with_memory(ctx, rctx, ctx.task.input.get("feedback")))
@@ -632,9 +687,11 @@ class Tester:
                     "the stored patch is not the one the developer proposed")
             else:
                 ctx.check_cancelled()
+                job = _job(ctx, started.repair_job_id)
                 passed, evidence, problems = await asyncio.to_thread(
                     verify_patch, ctx.settings, rctx, job_dir, None,
                     diff_hash=digest,
+                    changed_paths=sorted(job.patch or {}),
                     cancel_event=ctx.thread_cancel,
                     should_cancel=lambda: ctx.cancelled() or ctx.settings.stop_file.exists(),
                 )
@@ -682,7 +739,7 @@ class Reviewer:
         weakened = [f"{p}: {t.strip()[:60]}" for p, t in _removed_lines(diff)
                     if _TEST_PATH.search(p) and _WEAKEN.search(t)]
         touched = [line[6:] for line in diff.splitlines() if line.startswith("+++ b/")]
-        allowed = {rctx.finding.path, *rctx.related}
+        allowed = {p for p in (rctx.finding.path, *rctx.related, *rctx.allowed_paths) if p}
         outside = [p for p in touched if p not in allowed and not _TEST_PATH.search(p)]
         checks = [
             ReviewCheck(name="pinned", ok=verification.diff_hash == job.diff_hash
@@ -705,6 +762,35 @@ class Reviewer:
                         detail="touches " + ", ".join(outside[:3]) if outside else
                         "only the finding's file(s)"),
         ]
+        if rctx.job_kind == "improvement" and rctx.improvement:
+            from nexus.repair.edits import PatchResult
+            from nexus.repair.improvements import (
+                ImprovementCandidate,
+                changes_from_diff,
+                validate_meaningful_improvement_diff,
+            )
+
+            imp = rctx.improvement
+            cand = ImprovementCandidate(
+                actionable=True,
+                category=str(imp.get("category") or rctx.category),
+                title=str(imp.get("title") or rctx.finding.rule),
+                target_path=str(imp.get("target_path") or rctx.finding.path or ""),
+                expected_benefit=str(imp.get("expected_benefit") or rctx.finding.message),
+                scope_paths=tuple(imp.get("scope_paths") or rctx.allowed_paths or ()),
+                rationale=str(imp.get("rationale") or ""),
+                subject_key=str(imp.get("subject_key") or rctx.fingerprint),
+            )
+            meaningful_ok, why_not = validate_meaningful_improvement_diff(
+                PatchResult(changes_from_diff(diff), dict(job.patch or {}), diff),
+                cand,
+            )
+            checks.append(ReviewCheck(
+                name="meaningful",
+                ok=meaningful_ok,
+                blocking=True,
+                detail="; ".join(why_not[:3]) or "scoped, non-trivial improvement",
+            ))
         concerns: list[str] = []
         model, independent = None, None
         if _ai_allowed(ctx) and all(c.ok for c in checks if c.blocking):
@@ -720,14 +806,35 @@ class Reviewer:
     @staticmethod
     async def _ai_review(ctx: AgentContext, rctx: Any, job: RepairJob) -> tuple[list[str],
                                                                                  str | None]:
-        prompt = ("You are reviewing a minimal automated fix. Reply with JSON "
-                  '{"verdict": "approve" | "request_changes", "concerns": [short strings]}. '
-                  "Request changes only for a concrete defect: the fix is wrong, incomplete, "
-                  "changes behaviour beyond the finding, or hides the problem.\n\n"
-                  f"Finding: {rctx.finding.tool} {rctx.finding.rule} at "
-                  f"{rctx.finding.path}:{rctx.finding.line}: {rctx.finding.message[:300]}\n"
-                  f"Explanation given: {(job.explanation or '')[:400]}\n\nDiff:\n"
-                  f"{(job.diff or '')[:6000]}")
+        if rctx.job_kind == "improvement":
+            imp = dict(rctx.improvement or {})
+            expected_benefit = str(
+                imp.get("expected_benefit") or job.benefit or rctx.finding.message or ""
+            )[:400]
+            rationale = str(imp.get("rationale") or "")[:300]
+            prompt = (
+                "You are reviewing a scoped autonomous repository improvement. Reply with JSON "
+                '{"verdict": "approve" | "request_changes", "concerns": [short strings]}. '
+                "Evaluate whether the diff genuinely delivers the stated expected benefit, "
+                "stays strictly within scope, and avoids speculative, cosmetic-only, or "
+                "test-weakening changes. Request changes for any concrete flaw or "
+                "hollow change.\n\n"
+                f"Improvement ({rctx.category}): {rctx.finding.rule} at "
+                f"{rctx.finding.path or 'repository'}\n"
+                f"Expected benefit: {expected_benefit}\n"
+                + (f"Rationale: {rationale}\n" if rationale else "")
+                + f"Explanation given: {(job.explanation or '')[:400]}\n\nDiff:\n"
+                + f"{(job.diff or '')[:6000]}"
+            )
+        else:
+            prompt = ("You are reviewing a minimal automated fix. Reply with JSON "
+                      '{"verdict": "approve" | "request_changes", "concerns": [short strings]}. '
+                      "Request changes only for a concrete defect: the fix is wrong, incomplete, "
+                      "changes behaviour beyond the finding, or hides the problem.\n\n"
+                      f"Finding: {rctx.finding.tool} {rctx.finding.rule} at "
+                      f"{rctx.finding.path}:{rctx.finding.line}: {rctx.finding.message[:300]}\n"
+                      f"Explanation given: {(job.explanation or '')[:400]}\n\nDiff:\n"
+                      f"{(job.diff or '')[:6000]}")
         request = AIRequest("review", prompt, complexity="medium",
                             privacy="private" if rctx.private else "public",
                             max_output_tokens=400, temperature=0.0, timeout_s=240)

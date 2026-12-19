@@ -551,7 +551,7 @@ async def test_22_daily_commit_and_fixture_isolation(tmp_path: Path, db: Databas
         with pytest.raises(RuntimeError, match="private"):
             await daily_commit._commit_day(
                 db, settings, datetime.now(UTC).date(), datetime.now(UTC),
-                GitHubCredential(AuthMode.ENV_TOKEN, FAKE_TOKEN), w,
+                GitHubCredential(AuthMode.ENV_TOKEN, FAKE_TOKEN, purpose="write"), w,
             )
 
     # Single-worker lock rejects concurrent second worker

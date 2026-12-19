@@ -19,6 +19,30 @@ from nexus.github.client import GitHubClient
 OWNER = "sivakumarelango10-art"
 FAKE_TOKEN = "ghp_" + "A1b2C3d4E5f6G7h8I9j0" * 2  # 40 chars, fake
 
+_ISOLATED_HOST_ENV_VARS = (
+    "NEXUS_ROOT",
+    "NEXUS_DATA_DIR",
+    "NEXUS_DATABASE_URL",
+    "NEXUS_GITHUB_TOKEN",
+    "NEXUS_GITHUB_CLONE_TOKEN",
+    "NEXUS_GITHUB_READ_TOKEN",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "NEXUS_SCAN_ALLOWLIST",
+    "NEXUS_WRITE_ALLOWLIST",
+    "NEXUS_BRANCH_PUSH_ENABLED",
+    "NEXUS_BRANCH_PUSH_ALLOWLIST",
+    "NEXUS_DAILY_COMMIT",
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_host_nexus_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent host-level NEXUS/GitHub env vars (e.g. scratch NEXUS_DATABASE_URL) from leaking
+    into tests or test subprocesses that only override NEXUS_DATA_DIR."""
+    for name in _ISOLATED_HOST_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+
 
 @pytest.fixture(autouse=True)
 def _no_real_alerts(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, str]]:
@@ -234,8 +258,11 @@ class FakeGitHub:
         return self._resp(404, {"message": "Not Found"})
 
     def client(self, authenticated: bool = True) -> GitHubClient:
-        cred = (GitHubCredential(AuthMode.ENV_TOKEN, FAKE_TOKEN) if authenticated
-                else GitHubCredential(AuthMode.ANONYMOUS))
+        cred = (
+            GitHubCredential(AuthMode.ENV_TOKEN, FAKE_TOKEN, purpose="read")
+            if authenticated
+            else GitHubCredential(AuthMode.ANONYMOUS)
+        )
 
         async def no_sleep(_s: float) -> None:
             return None

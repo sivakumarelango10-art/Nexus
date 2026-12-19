@@ -28,7 +28,7 @@ from nexus.core.policy import PolicyViolation, WritePolicy, is_scan_allowed
 from nexus.db.models import Approval, AuditLog, OperationIntent, RepairJob, Repository
 from nexus.db.session import Database
 from nexus.execution.sandbox import SandboxUnavailable
-from nexus.github.auth import resolve_credential, resolve_read_credential
+from nexus.github.auth import resolve_read_credential, resolve_write_credential
 from nexus.github.client import GitHubClient, RateLimitExhausted
 from nexus.github.writer import GitHubWriter
 from nexus.notify.service import Category, Event, Severity, notify
@@ -58,7 +58,7 @@ class Services:
 
     async def writer(self) -> GitHubWriter:
         if self._writer is None:
-            cred = resolve_credential(self.settings.github_auth_mode, os.environ)
+            cred = resolve_write_credential(self.settings.github_auth_mode, os.environ)
             self._writer = await self._stack.enter_async_context(GitHubWriter(
                 cred, WritePolicy(self.settings, self.db), self.db, self.settings.github_api_url))
             login = await self._writer.login()
@@ -214,21 +214,26 @@ def _alert_critical_findings(sv: Services, job: ClaimedJob, scan_id: int) -> Non
 
 
 async def h_repair(sv: Services, job: ClaimedJob) -> dict[str, Any]:
-    from nexus.repair.fixture import next_fixable
-    from nexus.repair.service import repair_finding
+    from nexus.repair.service import repair_or_improve_repository
 
     if not job.target:
         raise ValueError("repair job needs a target")
     # the autonomy policy decides whether NEXUS may even prepare a patch for this repository
     WritePolicy(sv.settings, sv.db).check_operation("propose_patch", job.target)
-    finding = job.params.get("finding_id") or next_fixable(sv.db, job.target)
-    if finding is None:
-        return {"status": "nothing_to_fix"}
     eff = WritePolicy(sv.settings, sv.db).autonomy.effective(job.target)
     authorized = eff.write_authorized or eff.branch_push_authorized
-    out = await repair_finding(sv.settings, sv.db, int(finding), router=sv.router(),
-                               writer=await sv.writer() if authorized else None,
-                               reader=await sv.reader() if authorized else None)
+    finding_arg = job.params.get("finding_id")
+    _, out = await repair_or_improve_repository(
+        sv.settings,
+        sv.db,
+        job.target,
+        finding_id=int(finding_arg) if finding_arg is not None else None,
+        router=sv.router(),
+        writer=await sv.writer() if authorized else None,
+        reader=await sv.reader() if authorized else None,
+    )
+    if out.status == "no_worthwhile_improvement":
+        return {"status": "no_worthwhile_improvement", "reasons": out.reasons}
     if out.status == "blocked":
         notify(sv.db, sv.settings, Event(
             Category.APPROVAL_REQUIRED, Severity.WARNING,

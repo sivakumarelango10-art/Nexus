@@ -435,7 +435,7 @@ async def test_r4_p0_cancellation_and_network_timeouts_never_reject_or_duplicate
     settings3, idea3, ap3, _full3 = await _seed_approved_idea(
         tmp_path / "to", db, idea={**IDEA, "name": "repo-timeout-case"}
     )
-    cred = GitHubCredential(AuthMode.ENV_TOKEN, FAKE_TOKEN)
+    cred = GitHubCredential(AuthMode.ENV_TOKEN, FAKE_TOKEN, purpose="write")
     async with (
         GitHubWriter(
             cred, repair_service.WritePolicy(settings3, db), db,
@@ -803,7 +803,7 @@ async def test_r4_p2_reconcile_merged_pr_missing_merge_commit_sha(
             })
         return remote.handle(request)
 
-    cred = GitHubCredential(AuthMode.ENV_TOKEN, FAKE_TOKEN)
+    cred = GitHubCredential(AuthMode.ENV_TOKEN, FAKE_TOKEN, purpose="read")
     async with repair_service.GitHubClient(
         cred, transport=httpx.MockTransport(list_then_detail_handler)
     ) as reader:
@@ -830,7 +830,7 @@ async def test_r4_p2_writer_rate_limit_recognizes_abuse_detection_and_429(
 ) -> None:
     settings = settings_for(tmp_path)
     policy = repair_service.WritePolicy(settings, db)
-    cred = GitHubCredential(AuthMode.ENV_TOKEN, FAKE_TOKEN)
+    cred = GitHubCredential(AuthMode.ENV_TOKEN, FAKE_TOKEN, purpose="write")
 
     canned = [
         httpx.Response(
@@ -929,14 +929,15 @@ async def test_r4_residual_non_dict_json_errors_and_finite_retry_after(
 ) -> None:
     settings = settings_for(tmp_path)
     policy = repair_service.WritePolicy(settings, db)
-    cred = GitHubCredential(AuthMode.ENV_TOKEN, FAKE_TOKEN)
+    write_cred = GitHubCredential(AuthMode.ENV_TOKEN, FAKE_TOKEN, purpose="write")
+    read_cred = GitHubCredential(AuthMode.ENV_TOKEN, FAKE_TOKEN, purpose="read")
 
     writer_responses = [
         httpx.Response(403, json=["You have exceeded a secondary rate limit"]),
         httpx.Response(422, json=123),
     ]
     async with GitHubWriter(
-        cred, policy, db, transport=httpx.MockTransport(lambda _r: writer_responses.pop(0))
+        write_cred, policy, db, transport=httpx.MockTransport(lambda _r: writer_responses.pop(0))
     ) as writer:
         with pytest.raises(RateLimitExhausted):
             await writer._call("POST", "/user/repos", {"name": "x"})  # noqa: SLF001
@@ -951,7 +952,7 @@ async def test_r4_residual_non_dict_json_errors_and_finite_retry_after(
 
     # Non-dict JSON list errors and bad Retry-After must not AttributeError or spin
     async with GitHubClient(
-        cred,
+        read_cred,
         transport=httpx.MockTransport(
             lambda _r: httpx.Response(403, json=["You have triggered an abuse detection mechanism"])
         ),
@@ -961,7 +962,7 @@ async def test_r4_residual_non_dict_json_errors_and_finite_retry_after(
             await c_list_rl.get_json("/repos/o/r")
 
     async with GitHubClient(
-        cred,
+        read_cred,
         transport=httpx.MockTransport(lambda _r: httpx.Response(400, json=["bad payload"])),
         sleep=fake_sleep,
     ) as c_list_400:
@@ -972,7 +973,7 @@ async def test_r4_residual_non_dict_json_errors_and_finite_retry_after(
     for bad_retry in ("NaN", "inf", "-inf", "-5", "abc"):
         sleeps.clear()
         async with GitHubClient(
-            cred,
+            read_cred,
             transport=httpx.MockTransport(
                 lambda _r, ra=bad_retry: httpx.Response(
                     403, headers={"Retry-After": ra}, json={"message": "Wait"}
@@ -988,7 +989,7 @@ async def test_r4_residual_non_dict_json_errors_and_finite_retry_after(
     # Valid finite 0s / short Retry-After retries max_attempts - 1 times cleanly then raises
     sleeps.clear()
     async with GitHubClient(
-        cred,
+        read_cred,
         transport=httpx.MockTransport(
             lambda _r: httpx.Response(403, headers={"Retry-After": "1"}, json={"message": "Wait"})
         ),

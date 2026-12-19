@@ -14,10 +14,10 @@ from typing import Any
 from sqlalchemy import select
 
 from nexus import __version__, audit
-from nexus.config import Settings
+from nexus.config import PROJECT_ROOT, Settings
 from nexus.db.models import Repository
 from nexus.db.session import Database
-from nexus.github.auth import CredentialError, resolve_credential, resolve_read_credential
+from nexus.github.auth import CredentialError, resolve_read_credential, resolve_write_credential
 from nexus.github.client import GitHubClient
 from nexus.inventory.service import run_discovery
 from nexus.logging_setup import configure_logging
@@ -175,88 +175,129 @@ async def _ai(settings: Settings, db: Database, args: argparse.Namespace) -> int
 
 async def _repair_cmd(settings: Settings, db: Database, args: argparse.Namespace) -> int:
     from nexus.ai.router import AIRouter
-    from nexus.core.policy import WritePolicy
+    from nexus.core.policy import PolicyViolation, WritePolicy
     from nexus.github.writer import GitHubWriter
-    from nexus.intelligence.scan_service import scan_repository
-    from nexus.repair.fixture import ensure_fixture, next_fixable, seed_defect
-    from nexus.repair.service import merge_approved_pr, repair_finding
+
+    policy = WritePolicy(settings, db)
+    try:
+        policy.check_stop()
+        if args.command == "repair":
+            policy.check_operation("propose_patch", _full(settings, args.repo))
+    except PolicyViolation as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
     read_credential = resolve_read_credential(settings.github_auth_mode, os.environ)
-    credential = resolve_credential(settings.github_auth_mode, os.environ)
-    if not credential.authenticated:
-        print("GitHub authentication is required (run `gh auth login`)", file=sys.stderr)
-        return 4
+    dry_run = args.command == "repair" and bool(args.dry_run)
     reader = GitHubClient(read_credential, settings.github_api_url, settings.http_timeout_s)
-    writer = GitHubWriter(credential, WritePolicy(settings, db), db, settings.github_api_url)
-    async with reader, writer:
-        login = await writer.login()
-        if login.lower() != settings.github_owner.lower():
+    writer: GitHubWriter | None = None
+    if not dry_run:
+        credential = resolve_write_credential(settings.github_auth_mode, os.environ)
+        writer = GitHubWriter(credential, policy, db, settings.github_api_url)
+    async with reader:
+        if writer is not None:
+            async with writer:
+                login = await writer.login()
+                if login.lower() != settings.github_owner.lower():
+                    print(
+                        f"authenticated as {login}, expected {settings.github_owner}",
+                        file=sys.stderr,
+                    )
+                    return 2
+                router = AIRouter(settings, db)
+                return await _dispatch_repair_cmd(
+                    settings, db, args, writer=writer, reader=reader, router=router
+                )
+        login = await reader.authenticated_login() or ""
+        if login and login.lower() != settings.github_owner.lower():
             print(f"authenticated as {login}, expected {settings.github_owner}", file=sys.stderr)
             return 2
         router = AIRouter(settings, db)
+        return await _dispatch_repair_cmd(
+            settings, db, args, writer=None, reader=None, router=router
+        )
 
-        async def repair(full_name: str, finding_id: int | None, dry: bool) -> dict[str, object]:
-            fid = finding_id or next_fixable(db, full_name)
-            if fid is None:
-                return {"status": "nothing_to_fix", "repository": full_name}
-            out = await repair_finding(settings, db, fid, router=router,
-                                       writer=None if dry else writer,
-                                       reader=None if dry else reader)
-            return {"finding_id": fid, **out.to_dict()}
 
-        if args.command == "repair":
-            result = await repair(_full(settings, args.repo), args.finding, args.dry_run)
-            print(json.dumps(result, indent=2, default=str))
-            return 0 if result.get("status") in ("merged", "pr_opened", "proposed",
-                                                 "nothing_to_fix") else 1
-        if args.command == "merge-pending":
-            from nexus.db.models import RepairJob
+async def _dispatch_repair_cmd(
+    settings: Settings,
+    db: Database,
+    args: argparse.Namespace,
+    *,
+    writer: Any,
+    reader: Any,
+    router: Any,
+) -> int:
+    from nexus.intelligence.scan_service import scan_repository
+    from nexus.inventory.service import run_discovery
+    from nexus.repair.fixture import ensure_fixture, seed_defect
+    from nexus.repair.service import merge_approved_pr, repair_or_improve_repository
 
-            with db.session() as s:
-                ids = list(s.scalars(select(RepairJob.id).where(RepairJob.status == "pr_opened")))
-            for job_id in ids:
-                out = await merge_approved_pr(settings, db, job_id, writer=writer, reader=reader)
-                print(json.dumps(out.to_dict(), default=str))
-            print(f"{len(ids)} open NEXUS PRs evaluated")
-            return 0
+    async def repair(full_name: str, finding_id: int | None, dry: bool) -> dict[str, object]:
+        fid, out = await repair_or_improve_repository(
+            settings,
+            db,
+            full_name,
+            finding_id=finding_id,
+            router=router,
+            writer=None if dry else writer,
+            reader=None if dry else reader,
+        )
+        return {"finding_id": fid, "repository": full_name, **out.to_dict()}
 
-        # fixture create | seed | e2e
-        if not settings.fixture_mode_enabled:
-            print("fixture mode is disabled (set NEXUS_FIXTURE_MODE_ENABLED=true)",
-                  file=sys.stderr)
-            return 2
-        full = settings.fixture_full_name
-        created = await ensure_fixture(writer, reader, settings)
-        print(f"fixture {full}: {'created (private)' if created else 'exists'}")
-        if args.action == "create":
-            return 0
-        sha = await seed_defect(writer, settings)
-        print(f"seeded known defect at {sha[:12]}")
-        if args.action == "seed":
-            return 0
-        summary = await run_discovery(db, reader, settings.github_owner, enrich=True,
-                                      rate_reserve=settings.rate_limit_reserve)
-        print(f"inventory refreshed: {summary.status}, {summary.repos_seen} repositories")
-        before = await asyncio.to_thread(scan_repository, settings, db, full)
-        print(f"scan before: {before.status} health={before.health_score} {before.counts}")
-        result = await repair(full, None, False)
-        for _ in range(20):  # third-party checks (e.g. security apps) may still be running
-            if result.get("status") != "pr_opened" or not result.get("job_id"):
-                break
-            await asyncio.sleep(15)
-            merged = await merge_approved_pr(settings, db, int(str(result["job_id"])),
-                                             writer=writer, reader=reader)
-            result = {**result, **{k: v for k, v in merged.to_dict().items() if v is not None}}
+    if args.command == "repair":
+        result = await repair(_full(settings, args.repo), args.finding, args.dry_run)
         print(json.dumps(result, indent=2, default=str))
-        after = await asyncio.to_thread(scan_repository, settings, db, full)
-        print(f"scan after : {after.status} health={after.health_score} {after.counts}")
-        report = settings.data_dir / "reports" / "fixture_e2e.json"
-        report.parent.mkdir(parents=True, exist_ok=True)
-        report.write_text(json.dumps({"before": before.to_dict(), "repair": result,
-                                      "after": after.to_dict()}, indent=2, default=str),
-                          encoding="utf-8")
-        print(f"report: {report}")
-        return 0 if result.get("status") == "merged" else 1
+        return 0 if result.get("status") in ("merged", "pr_opened", "proposed",
+                                             "branch_pushed", "awaiting_approval",
+                                             "no_worthwhile_improvement", "nothing_to_fix") else 1
+    if args.command == "merge-pending":
+        from nexus.db.models import RepairJob
+
+        with db.session() as s:
+            ids = list(s.scalars(select(RepairJob.id).where(RepairJob.status == "pr_opened")))
+        for job_id in ids:
+            out = await merge_approved_pr(settings, db, job_id, writer=writer, reader=reader)
+            print(json.dumps(out.to_dict(), default=str))
+        print(f"{len(ids)} open NEXUS PRs evaluated")
+        return 0
+
+    # fixture create | seed | e2e
+    if not settings.fixture_mode_enabled:
+        print("fixture mode is disabled (set NEXUS_FIXTURE_MODE_ENABLED=true)",
+              file=sys.stderr)
+        return 2
+    full = settings.fixture_full_name
+    created = await ensure_fixture(writer, reader, settings)
+    print(f"fixture {full}: {'created (private)' if created else 'exists'}")
+    if args.action == "create":
+        return 0
+    sha = await seed_defect(writer, settings)
+    print(f"seeded known defect at {sha[:12]}")
+    if args.action == "seed":
+        return 0
+    summary = await run_discovery(db, reader, settings.github_owner, enrich=True,
+                                  rate_reserve=settings.rate_limit_reserve)
+    print(f"inventory refreshed: {summary.status}, {summary.repos_seen} repositories")
+    before = await asyncio.to_thread(scan_repository, settings, db, full)
+    print(f"scan before: {before.status} health={before.health_score} {before.counts}")
+    result = await repair(full, None, False)
+    for _ in range(20):  # third-party checks (e.g. security apps) may still be running
+        if result.get("status") != "pr_opened" or not result.get("job_id"):
+            break
+        await asyncio.sleep(15)
+        merged = await merge_approved_pr(settings, db, int(str(result["job_id"])),
+                                         writer=writer, reader=reader)
+        result = {**result, **{k: v for k, v in merged.to_dict().items() if v is not None}}
+    print(json.dumps(result, indent=2, default=str))
+    after = await asyncio.to_thread(scan_repository, settings, db, full)
+    print(f"scan after : {after.status} health={after.health_score} {after.counts}")
+    report = settings.data_dir / "reports" / "fixture_e2e.json"
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.write_text(json.dumps({"before": before.to_dict(), "repair": result,
+                                  "after": after.to_dict()}, indent=2, default=str),
+                      encoding="utf-8")
+    print(f"report: {report}")
+    return 0 if result.get("status") == "merged" else 1
 
 
 async def _ops(settings: Settings, db: Database, args: argparse.Namespace) -> int:
@@ -370,9 +411,13 @@ def _notify_cmd(settings: Settings, db: Database, args: argparse.Namespace) -> i
 
             published = snapshot.publish(settings, db).to_dict()
             # restart the API or dashboard if either has stopped (owner saw a 502, 2026-12-12)
+            # only from the primary code root (never let scratch runs touch live services)
             from nexus.ops import services as services_mod
 
-            services = services_mod.ensure_services(settings, db)
+            if settings.project_root.resolve() == PROJECT_ROOT.resolve():
+                services = services_mod.ensure_services(settings, db)
+            else:
+                services = {"action": "skipped_scratch_root"}
         # Zero counts are only a clean bill of health when every check actually ran.
         print(json.dumps({"status": "check_failed" if errors else "ok", "health": health,
                           "errors": errors, "recovery": recovery, "daily_commit": daily,
@@ -446,7 +491,7 @@ def _notify_setup(settings: Settings, db: Database) -> int:
     from pathlib import Path
 
     from nexus.ai.keys import keyring_set
-    from nexus.config import PROJECT_ROOT, load_dotenv
+    from nexus.config import load_dotenv
     from nexus.db.models import Notification
     from nexus.notify.channels import secret
     from nexus.notify.service import Category, Event, Severity, notify, to_dict

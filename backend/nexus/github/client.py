@@ -62,6 +62,15 @@ class GitHubClient:
         sleep: Sleep = asyncio.sleep,
         max_attempts: int = 3,
     ) -> None:
+        if credential.purpose in ("clone", "write"):
+            raise ReadOnlyViolation(
+                f"GitHub {credential.purpose}-scoped credential cannot be used with read client"
+            )
+        if credential.authenticated and credential.purpose != "read":
+            raise ReadOnlyViolation(
+                "authenticated GitHub read client requires an explicit 'read'-scoped "
+                "credential (legacy untagged credentials are prohibited)"
+            )
         headers = {
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": API_VERSION,

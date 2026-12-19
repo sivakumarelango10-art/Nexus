@@ -94,3 +94,11 @@ def test_restart_evidence_collector_is_read_only_and_one_shot() -> None:
     assert 'Move-Item -LiteralPath $armFile -Destination "$armFile.done"' in text
     assert "Remove-Item -LiteralPath $shortcutPath" in text
     assert "InvariantCulture" in text  # boot times compare the same in every locale
+
+
+def test_scratch_daily_task_registration_isolates_from_production() -> None:
+    reg = (WRAPPER.parent / "register_daily_task.ps1").read_text(encoding="utf-8")
+    assert "[switch]$Scratch" in reg
+    assert "01:00" in reg
+    assert "NEXUS AI Scratch daily cycle" in reg
+    assert "refuses the production root" in reg

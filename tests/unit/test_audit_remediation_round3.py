@@ -366,7 +366,7 @@ async def test_p0_pr_reconciliation_distinguishes_all_states(
 async def test_p0_rate_limit_detection_retries_and_never_waives_private_repo(
     tmp_path: Path, db: Database
 ) -> None:
-    cred = GitHubCredential(AuthMode.ENV_TOKEN, FAKE_TOKEN)
+    cred = GitHubCredential(AuthMode.ENV_TOKEN, FAKE_TOKEN, purpose="read")
     priv_repo = f"{OWNER}/priv-rl"
     settings = settings_for(
         tmp_path,

@@ -30,7 +30,7 @@ import httpx
 from nexus import __version__, audit
 from nexus.core.policy import PolicyViolation, WritePolicy
 from nexus.db.session import Database
-from nexus.github.auth import GitHubCredential
+from nexus.github.auth import AuthMode, GitHubCredential
 from nexus.github.client import (
     API_VERSION,
     RATE_LIMIT_BODY_TOKENS,
@@ -69,6 +69,17 @@ class GitHubWriter:
                  transport: httpx.AsyncBaseTransport | None = None) -> None:
         if not credential.authenticated:
             raise PolicyViolation("writes require an authenticated GitHub credential")
+        if credential.mode is not AuthMode.ENV_TOKEN:
+            raise PolicyViolation(
+                "autonomous GitHub writes require NEXUS_GITHUB_TOKEN (gh_cli and anonymous "
+                "credentials are prohibited)"
+            )
+        if credential.purpose != "write":
+            scope = f"{credential.purpose}-only" if credential.purpose else "untagged"
+            raise PolicyViolation(
+                f"GitHub {scope} credential cannot be used for write operations "
+                "(explicit write credential required)"
+            )
         self.policy = policy
         self.db = db
         self._created: set[str] = set()
@@ -81,8 +92,11 @@ class GitHubWriter:
     async def __aenter__(self) -> GitHubWriter:
         return self
 
-    async def __aexit__(self, *_exc: object) -> None:
+    async def aclose(self) -> None:
         await self._http.aclose()
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.aclose()
 
     # ------------------------------------------------------------------ plumbing
     async def _call(self, method: str, path: str, json: dict[str, Any] | None = None,

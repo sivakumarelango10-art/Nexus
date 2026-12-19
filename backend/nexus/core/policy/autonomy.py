@@ -77,8 +77,25 @@ MODE_DEFAULTS: dict[int, dict[str, str]] = {
         "open_pr": _A, "merge": _A, "create_repo": _P},
 }
 APPROVAL_KINDS = ("open_pr", "merge", "create_repo")
-REPAIR_CATEGORIES = ("build", "type", "lint", "security", "test", "dependency", "secret",
-                     "environment")
+IMPROVEMENT_CATEGORIES = (
+    "tests",
+    "maintainability",
+    "accessibility",
+    "performance",
+    "documentation",
+    "reliability",
+)
+REPAIR_CATEGORIES = (
+    "build",
+    "type",
+    "lint",
+    "security",
+    "test",
+    "dependency",
+    "secret",
+    "environment",
+    *IMPROVEMENT_CATEGORIES,
+)
 DEFAULT_REPAIR_CATEGORIES = ("lint", "type", "test", "build")
 AUTO_RISKS = ("low", "medium")  # the loosest automatic risk ceiling a policy may set
 ROLLBACKS = ("delete_branch", "keep_branch")

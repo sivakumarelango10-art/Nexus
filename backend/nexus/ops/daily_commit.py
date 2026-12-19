@@ -42,7 +42,7 @@ from nexus.db.models import (
     SystemState,
 )
 from nexus.db.session import Database
-from nexus.github.auth import GitHubCredential, resolve_credential
+from nexus.github.auth import GitHubCredential, resolve_write_credential
 from nexus.notify.service import Category, Event, Severity, notify
 from nexus.timeutil import IST, fmt_clock, fmt_ist, now_ist, parse_clock
 
@@ -150,8 +150,17 @@ def build_report(db: Database, settings: Settings, day: date, now: datetime) -> 
         lines += ["", "## Repairs", ""]
         if repairs:
             for r in repairs:
+                r_name = names.get(r.repository_id, "?")
+                sha_note = f", commit {r.head_sha[:12]}" if r.head_sha else ""
+                br_note = (
+                    f", branch https://github.com/{r_name}/tree/{r.branch}"
+                    if r.branch and r.head_sha
+                    else ""
+                )
                 pr = f", PR {r.pr_url}" if r.pr_url else ""
-                lines.append(f"- {names.get(r.repository_id, '?')}: {r.status}{pr}")
+                lines.append(
+                    f"- {r_name} ({r.job_kind or 'defect'}): {r.status}{sha_note}{br_note}{pr}"
+                )
         else:
             lines.append("No repair changed this day.")
         lines += ["", "## Alerts", ""]
@@ -161,7 +170,9 @@ def build_report(db: Database, settings: Settings, day: date, now: datetime) -> 
         else:
             lines.append("No alert.")
     lines.append("")
-    return "\n".join(lines)
+    from nexus.ops.contribution_report import sanitize_text
+
+    return sanitize_text("\n".join(lines))
 
 
 # ---------------------------------------------------------------------------- state helpers
@@ -286,7 +297,7 @@ async def _check(db: Database, settings: Settings, *, now: datetime | None,
         last = _get(db, LAST_CHECK_KEY)
         if last and now - datetime.fromisoformat(last) < CHECK_COOLDOWN:
             return {"action": "recently_checked"}
-    credential = credential or resolve_credential(settings.github_auth_mode, os.environ)
+    credential = credential or resolve_write_credential(settings.github_auth_mode, os.environ)
     _put(db, LAST_CHECK_KEY, now.isoformat())
     outcome: dict[str, Any] = {"day": today.isoformat(), "after": fmt_clock(after)}
     missed = await _report_missed_yesterday(db, settings, today, now, credential, transport)

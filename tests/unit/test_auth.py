@@ -1,4 +1,5 @@
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -8,6 +9,7 @@ from nexus.github.auth import (
     resolve_clone_credential,
     resolve_credential,
     resolve_read_credential,
+    resolve_write_credential,
     strip_github_credential_env,
 )
 from tests.conftest import FAKE_TOKEN
@@ -193,3 +195,182 @@ def test_strip_github_credential_env_handles_lowercase_and_mixed_case() -> None:
         "NEXUS_TOAST_TITLE": "alert",
     }
     assert "nexus_github_clone_token" in raw  # input mapping is never mutated
+
+
+def test_resolve_write_credential_accepts_only_explicit_write_token() -> None:
+    def fail_runner(args: list[str]) -> subprocess.CompletedProcess[str]:
+        raise AssertionError(f"gh auth token must never be called for writes: {args}")
+
+    write_tok = "ghp_DedicatedWriteTokenValue_01234567890"
+    clone_tok = "github_pat_DedicatedCloneTokenValue_0123"
+    read_tok = "github_pat_DedicatedReadTokenValue_01234"
+    env = {
+        "NEXUS_GITHUB_TOKEN": f"  {write_tok}  ",
+        "NEXUS_GITHUB_CLONE_TOKEN": clone_tok,
+        "NEXUS_GITHUB_READ_TOKEN": read_tok,
+        "GH_TOKEN": "ghp_IgnoredGhToken_012345678901234567",
+        "GITHUB_TOKEN": "ghp_IgnoredGithubToken_0123456789012",
+    }
+    cred = resolve_write_credential("auto", env, fail_runner)
+    assert cred.mode is AuthMode.ENV_TOKEN
+    assert cred.purpose == "write"
+    assert cred.authenticated
+    assert cred.secret_value() == write_tok
+    assert write_tok not in repr(cred)
+    assert resolve_read_credential("auto", env, fail_runner).secret_value() == read_tok
+    assert resolve_clone_credential("auto", env, fail_runner).secret_value() == clone_tok
+
+
+@pytest.mark.parametrize("env_map", [
+    {},
+    {"NEXUS_GITHUB_TOKEN": ""},
+    {"NEXUS_GITHUB_TOKEN": "  \t\n "},
+    {"GH_TOKEN": FAKE_TOKEN, "GITHUB_TOKEN": FAKE_TOKEN},
+    {"NEXUS_GITHUB_CLONE_TOKEN": FAKE_TOKEN, "NEXUS_GITHUB_READ_TOKEN": FAKE_TOKEN},
+])
+def test_resolve_write_credential_fails_closed_when_missing_or_blank(
+    env_map: dict[str, str],
+) -> None:
+    def fail_runner(args: list[str]) -> subprocess.CompletedProcess[str]:
+        raise AssertionError(f"gh auth token must never be called for writes: {args}")
+
+    with pytest.raises(CredentialError, match="NEXUS_GITHUB_TOKEN") as exc_info:
+        resolve_write_credential("auto", env_map, fail_runner)
+    assert FAKE_TOKEN not in str(exc_info.value)
+
+
+@pytest.mark.parametrize("other_var", [
+    "NEXUS_GITHUB_CLONE_TOKEN",
+    "NEXUS_GITHUB_READ_TOKEN",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+])
+def test_resolve_write_credential_rejects_conflicting_reused_credentials(
+    other_var: str,
+) -> None:
+    shared_tok = "ghp_SharedSecretShouldConflict_012345678"
+    with pytest.raises(CredentialError, match="conflicting GitHub credentials") as exc_info:
+        resolve_write_credential(
+            "auto",
+            {"NEXUS_GITHUB_TOKEN": shared_tok, other_var: shared_tok},
+        )
+    assert shared_tok not in str(exc_info.value)
+
+
+@pytest.mark.parametrize("bad_mode", ["gh_cli", "anonymous", "github_app", "unknown", ""])
+def test_resolve_write_credential_rejects_unsupported_modes(bad_mode: str) -> None:
+    def fail_runner(args: list[str]) -> subprocess.CompletedProcess[str]:
+        raise AssertionError(f"gh auth token must never be called for writes: {args}")
+
+    with pytest.raises(CredentialError):
+        resolve_write_credential(
+            bad_mode,
+            {"NEXUS_GITHUB_TOKEN": FAKE_TOKEN, "GH_TOKEN": FAKE_TOKEN},
+            fail_runner,
+        )
+
+
+def test_scoped_credentials_reject_cross_boundary_clients(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    from nexus.core.policy import PolicyViolation, WritePolicy
+    from nexus.db.session import Database
+    from nexus.github.auth import GitHubCredential
+    from nexus.github.client import GitHubClient, ReadOnlyViolation
+    from nexus.github.writer import GitHubWriter
+    from nexus.workspace import clones
+    from tests.unit.test_repair import settings_for
+
+    settings = settings_for(tmp_path)
+    db = Database(settings.database_url)
+    db.create_all()
+    try:
+        policy = WritePolicy(settings, db)
+        clone_cred = resolve_clone_credential(
+            "auto", {"NEXUS_GITHUB_CLONE_TOKEN": "tok_clone_12345"}
+        )
+        read_cred = resolve_read_credential("auto", {"NEXUS_GITHUB_READ_TOKEN": "tok_read_123456"})
+        write_cred = resolve_write_credential("auto", {"NEXUS_GITHUB_TOKEN": "tok_write_12345"})
+        gh_cli_cred = GitHubCredential(AuthMode.GH_CLI, "tok_gh_cli_12345")
+        untagged_cred = resolve_credential("auto", {"GH_TOKEN": "tok_legacy_12345"})
+
+        for bad_writer_cred in (clone_cred, read_cred, gh_cli_cred, untagged_cred):
+            with pytest.raises(PolicyViolation):
+                GitHubWriter(bad_writer_cred, policy, db)
+
+        for bad_reader_cred in (clone_cred, write_cred, gh_cli_cred, untagged_cred):
+            with pytest.raises(ReadOnlyViolation):
+                GitHubClient(bad_reader_cred)
+
+        for bad_clone_cred in (read_cred, write_cred, gh_cli_cred, untagged_cred):
+            with pytest.raises(clones.CloneError, match="clone token credential"):
+                clones.ensure_clone(
+                    tmp_path / "ws",
+                    "sivakumarelango10-art/app",
+                    "main",
+                    10,
+                    500,
+                    credential=bad_clone_cred,
+                )
+    finally:
+        db.dispose()
+
+
+def test_missing_or_conflicting_write_token_prevents_autonomous_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from nexus import cli
+    from nexus.core.policy.autonomy import AutonomyPolicy
+    from nexus.db.session import Database
+    from nexus.ops import daily_commit
+    from nexus.orchestrator.worker import Services
+    from tests.conftest import OWNER
+    from tests.unit.test_repair import settings_for
+
+    for var in (
+        "NEXUS_GITHUB_TOKEN",
+        "NEXUS_GITHUB_CLONE_TOKEN",
+        "NEXUS_GITHUB_READ_TOKEN",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(
+        "nexus.github.auth.token_from_gh_cli",
+        lambda *_a: (_ for _ in ()).throw(AssertionError("gh auth token must never be invoked")),
+    )
+    monkeypatch.setenv("GH_TOKEN", "ghp_BroadGhTokenMustNeverPush_1234567890")
+    monkeypatch.setenv("NEXUS_GITHUB_READ_TOKEN", "github_pat_ReadOnlyMustNotPush_123456789")
+
+    settings = settings_for(tmp_path)
+    monkeypatch.setenv("NEXUS_ROOT", str(tmp_path))
+    monkeypatch.setenv("NEXUS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("NEXUS_DATABASE_URL", settings.database_url)
+    db = Database(settings.database_url)
+    db.create_all()
+    try:
+        async def check_sv() -> None:
+            sv = Services(settings, db)
+            try:
+                with pytest.raises(CredentialError, match="NEXUS_GITHUB_TOKEN"):
+                    await sv.writer()
+            finally:
+                await sv.aclose()
+
+        asyncio.run(check_sv())
+
+        # Mode 2 denies `nexus repair` before resolving write credentials (exit 2)
+        assert cli.main(["repair", "clean-app"]) == 2
+
+        # When policy permits repair, missing NEXUS_GITHUB_TOKEN still fails with exit 4
+        AutonomyPolicy(settings, db).set_repository(
+            f"{OWNER}/clean-app", "owner", "permit repair for credential check", fields={"mode": 3}
+        )
+        assert cli.main(["repair", "clean-app"]) == 4
+
+        # Autonomous daily commit also fails closed cleanly without GH_TOKEN/gh fallback
+        res = asyncio.run(daily_commit.check_daily_commit(db, settings, force=True, test=True))
+        assert res["action"] == "error"
+        assert "NEXUS_GITHUB_TOKEN" in res["error"]
+    finally:
+        db.dispose()

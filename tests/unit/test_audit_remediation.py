@@ -632,7 +632,7 @@ async def test_f06_uncertain_repo_blocks_other_jobs_and_rejects_empty_msg_foreig
 async def test_f04_rulesets_require_protective_rules_org_parents_and_403_ratelimit(
     tmp_path: Path, db: Database
 ) -> None:
-    cred = GitHubCredential(AuthMode.ENV_TOKEN, FAKE_TOKEN)
+    cred = GitHubCredential(AuthMode.ENV_TOKEN, FAKE_TOKEN, purpose="read")
     settings = settings_for(tmp_path)
     AutonomyPolicy(settings, db).set_repository(
         f"{OWNER}/priv", "owner", "waive private protection",

@@ -101,7 +101,7 @@ class RepairStarted(_Message):
     """Manager → developer, tester, security, reviewer, devops: the repair being worked on."""
 
     repair_job_id: int
-    finding_id: int
+    finding_id: int | None = None
     context: dict[str, Any]
 
 

@@ -9,6 +9,7 @@ import logging
 import re
 import shutil
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
@@ -105,6 +106,9 @@ class _Context:
     baseline_coverage: float
     related: list[str]
     category: str = "lint"
+    job_kind: str = "defect"
+    improvement: dict[str, Any] | None = None
+    allowed_paths: tuple[str, ...] = ()
 
 
 def _slug(text: str) -> str:
@@ -157,7 +161,9 @@ def announce(settings: Settings | None, db: Database, job_id: int, status: str,
     notify(db, settings, event)
 
 
-def _set_finding(db: Database, finding_id: int, status: str) -> None:
+def _set_finding(db: Database, finding_id: int | None, status: str) -> None:
+    if finding_id is None:
+        return
     with db.session() as s:
         row = s.get(ScanFinding, finding_id)
         if row is not None:
@@ -232,6 +238,7 @@ def _accepts_kw(fn: object, name: str) -> bool:
 def _verify(settings: Settings, ctx: _Context, root: Path,
             sandbox: DockerSandbox | None, *,
             diff_hash: str = "",
+            changed_paths: Iterable[str] | None = None,
             cancel_event: Any = None,
             should_cancel: Any = None) -> tuple[bool, dict[str, Any], str]:
     kw: dict[str, Any] = {}
@@ -255,6 +262,7 @@ def _verify(settings: Settings, ctx: _Context, root: Path,
         coverage=analysis.coverage,
         baseline_coverage=ctx.baseline_coverage,
         secret_scan_meta=getattr(analysis, "secret_scan_meta", None),
+        changed_paths=changed_paths,
     )
     if introduced:
         msgs = [f"{f.tool} {f.rule} {f.path}:{f.line} {f.message[:120]}"
@@ -288,14 +296,20 @@ def pr_body_from_job(finding: FindingContext, job: RepairJob, risk: Any) -> str:
 def context_to_dict(ctx: _Context) -> dict[str, Any]:
     """A repair context as plain JSON, so separate agents (and processes) can pass it on."""
     f = ctx.finding
-    return {"full_name": ctx.full_name, "repo_id": ctx.repo_id,
-            "default_branch": ctx.default_branch, "private": ctx.private,
-            "size_kb": ctx.size_kb,
-            "finding": {"tool": f.tool, "rule": f.rule, "severity": f.severity,
-                        "message": f.message, "path": f.path, "line": f.line},
-            "fingerprint": ctx.fingerprint, "scan_head": ctx.scan_head,
-            "baseline": sorted(ctx.baseline), "baseline_coverage": ctx.baseline_coverage,
-            "related": list(ctx.related), "category": ctx.category}
+    out: dict[str, Any] = {
+        "full_name": ctx.full_name, "repo_id": ctx.repo_id,
+        "default_branch": ctx.default_branch, "private": ctx.private,
+        "size_kb": ctx.size_kb,
+        "finding": {"tool": f.tool, "rule": f.rule, "severity": f.severity,
+                    "message": f.message, "path": f.path, "line": f.line},
+        "fingerprint": ctx.fingerprint, "scan_head": ctx.scan_head,
+        "baseline": sorted(ctx.baseline), "baseline_coverage": ctx.baseline_coverage,
+        "related": list(ctx.related), "category": ctx.category,
+        "job_kind": ctx.job_kind, "allowed_paths": list(ctx.allowed_paths),
+    }
+    if ctx.improvement is not None:
+        out["improvement"] = dict(ctx.improvement)
+    return out
 
 
 def context_from_dict(data: dict[str, Any]) -> _Context:
@@ -306,13 +320,138 @@ def context_from_dict(data: dict[str, Any]) -> _Context:
                                    f.get("path"), f.get("line")),
                     str(data["fingerprint"]), str(data["scan_head"]), set(data["baseline"]),
                     float(data["baseline_coverage"]), list(data["related"]),
-                    str(data.get("category") or "lint"))
+                    str(data.get("category") or "lint"),
+                    str(data.get("job_kind") or "defect"),
+                    dict(data["improvement"]) if data.get("improvement") else None,
+                    tuple(str(p) for p in (data.get("allowed_paths") or ())))
 
 
 def start_repair(db: Database, finding_id: int) -> tuple[_Context, int]:
     """Claim an open finding for repair: checks it is fixable and not already in flight,
     creates the repair job and marks the finding `fixing`."""
     return _load(db, finding_id)
+
+
+async def start_improvement_job(
+    settings: Settings,
+    db: Database,
+    full_name: str,
+    *,
+    router: AIRouter,
+) -> tuple[_Context | None, int | None, str | None]:
+    """Inspect a clean repository, justify at most one non-duplicate improvement, and open a job.
+
+    Returns ``(ctx, job_id, None)`` when a scoped improvement is justified and recorded with its
+    expected benefit, or ``(None, None, reason)`` when no worthwhile change should be made.
+    """
+    from nexus.repair.improvements import (
+        release_stale_improvement_orphans,
+        select_improvement,
+    )
+
+    WritePolicy(settings, db).check_operation("propose_patch", full_name)
+
+    with db.session() as s:
+        repo = s.scalars(select(Repository).where(Repository.full_name == full_name)).first()
+        if repo is None or not repo.default_branch:
+            return None, None, "repository missing or has no default branch"
+        latest = s.scalars(
+            select(RepositoryScan)
+            .where(
+                RepositoryScan.repository_id == repo.id,
+                RepositoryScan.status.in_(("succeeded", "partial")),
+            )
+            .order_by(RepositoryScan.id.desc())
+            .limit(1)
+        ).first()
+        if latest is None or not latest.head_sha:
+            return None, None, "repository has no completed baseline scan; run a scan first"
+        siblings = list(s.scalars(select(ScanFinding).where(ScanFinding.scan_id == latest.id)))
+        baseline = {x.fingerprint for x in siblings if x.confidence in FIXABLE}
+        baseline_cov = float((latest.summary or {}).get("coverage", 1.0))
+        repo_id = repo.id
+        default_branch = repo.default_branch
+        is_private = repo.is_private
+        size_kb = repo.size_kb
+
+    release_stale_improvement_orphans(
+        db, repo_id, full_name, stale_minutes=settings.cycle_stale_minutes
+    )
+
+    clone = await asyncio.to_thread(
+        ensure_clone,
+        settings.workspace_dir,
+        full_name,
+        default_branch,
+        size_kb,
+        settings.max_repo_size_mb,
+        auth_mode=settings.github_auth_mode,
+    )
+    if clone.head_sha != latest.head_sha:
+        return None, None, "repository moved since the scan; rescan before selecting improvements"
+
+    candidate, decline_reason = await select_improvement(
+        settings,
+        db,
+        full_name=full_name,
+        repo_id=repo_id,
+        root=clone.path,
+        head_sha=clone.head_sha,
+        private=is_private,
+        router=router,
+    )
+    if candidate is None:
+        return None, None, decline_reason or "no worthwhile improvement identified"
+
+    cand_dict = candidate.to_dict()
+    with db.session() as s:
+        job = RepairJob(
+            repository_id=repo_id,
+            finding_id=None,
+            base_sha=clone.head_sha,
+            job_kind="improvement",
+            subject_key=candidate.subject_key,
+            benefit=candidate.expected_benefit,
+            explanation=candidate.expected_benefit,
+            gate=cand_dict,
+        )
+        s.add(job)
+        s.flush()
+        audit.append(s, ACTOR, "improvement.selected", full_name, {
+            "job_id": job.id,
+            "subject_key": candidate.subject_key,
+            "category": candidate.category,
+            "target_path": candidate.target_path,
+            "expected_benefit": candidate.expected_benefit[:300],
+            "base_sha": clone.head_sha,
+        })
+        job_id = job.id
+
+    ctx = _Context(
+        full_name=full_name,
+        repo_id=repo_id,
+        default_branch=default_branch,
+        private=is_private,
+        size_kb=size_kb,
+        finding=FindingContext(
+            tool="improve",
+            rule=candidate.title,
+            severity="info",
+            message=candidate.expected_benefit,
+            path=candidate.target_path,
+            line=None,
+        ),
+        fingerprint=candidate.subject_key,
+        scan_head=clone.head_sha,
+        baseline=baseline,
+        baseline_coverage=baseline_cov,
+        related=[p for p in candidate.scope_paths if p != candidate.target_path][:3],
+        category=candidate.category,
+        job_kind="improvement",
+        improvement=cand_dict,
+        allowed_paths=candidate.scope_paths,
+    )
+    return ctx, job_id, None
 
 
 async def checked_clone(settings: Settings, ctx: _Context) -> Path:
@@ -346,7 +485,71 @@ async def develop_patch(settings: Settings, db: Database, ctx: _Context, job_id:
     return patch, proposal
 
 
-def block_critical(db: Database, finding_id: int, job_id: int, patch: PatchResult,
+async def develop_improvement_patch(
+    settings: Settings,
+    db: Database,
+    ctx: _Context,
+    job_id: int,
+    *,
+    router: AIRouter,
+    clone_path: Path,
+    job_dir: Path,
+    attempt: int,
+    feedback: str | None,
+) -> tuple[PatchResult, Proposal]:
+    """Developer step for improvements: edit only in isolated job_dir and reject trivial diffs."""
+    from nexus.repair.improvements import (
+        ImprovementCandidate,
+        propose_improvement_edits,
+        validate_meaningful_improvement_diff,
+    )
+
+    WritePolicy(settings, db).check_stop()
+    _update(db, job_id, status="generating", attempts=attempt)
+    await asyncio.to_thread(_fresh_copy, clone_path, job_dir)
+    imp = dict(ctx.improvement or {})
+    candidate = ImprovementCandidate(
+        actionable=True,
+        category=str(imp.get("category") or ctx.category),
+        title=str(imp.get("title") or ctx.finding.rule),
+        target_path=str(imp.get("target_path") or ctx.finding.path or ""),
+        expected_benefit=str(imp.get("expected_benefit") or ctx.finding.message),
+        scope_paths=tuple(imp.get("scope_paths") or ctx.allowed_paths or ()),
+        rationale=str(imp.get("rationale") or ""),
+        subject_key=str(imp.get("subject_key") or ctx.fingerprint),
+    )
+    edits, explanation, provider, model = await propose_improvement_edits(
+        router, job_dir, candidate, ctx.full_name, ctx.private, feedback
+    )
+    patch = apply_edits(job_dir, edits)
+    meaningful, reject_reasons = validate_meaningful_improvement_diff(patch, candidate)
+    if not meaningful:
+        raise EditError("; ".join(reject_reasons[:4]))
+    risk = classify_changes(patch.changes)
+    combined_explanation = (
+        f"{explanation} (Benefit: {candidate.expected_benefit})"
+        if candidate.expected_benefit and candidate.expected_benefit not in explanation
+        else explanation
+    )[:500]
+    _update(
+        db,
+        job_id,
+        status="verifying",
+        diff=patch.diff,
+        diff_hash=patch.diff_hash,
+        patch=dict(patch.contents),
+        provider=provider,
+        model=model,
+        explanation=combined_explanation,
+        risk_tier=risk.tier,
+        risk_reasons=risk.reasons,
+        change_stats={"files": len(patch.changes),
+                      "lines": sum(c.added + c.removed for c in patch.changes)},
+    )
+    return patch, Proposal(edits, combined_explanation, provider, model)
+
+
+def block_critical(db: Database, finding_id: int | None, job_id: int, patch: PatchResult,
                    proposal: Proposal, outcome: RepairOutcome) -> bool:
     """Critical-risk changes are never automated: record and stop. True when blocked."""
     risk = classify_changes(patch.changes)
@@ -385,21 +588,25 @@ async def materialize(job_id: int, db: Database, clone_path: Path, job_dir: Path
 def verify_patch(settings: Settings, ctx: _Context, root: Path,
                  sandbox: DockerSandbox | None, *,
                  diff_hash: str = "",
+                 changed_paths: Iterable[str] | None = None,
                  cancel_event: Any = None,
                  should_cancel: Any = None) -> tuple[bool, dict[str, Any], str]:
     """Tester step: rescan the patched tree in the sandbox (see `_verify`)."""
     return _verify(settings, ctx, root, sandbox, diff_hash=diff_hash,
+                   changed_paths=changed_paths,
                    cancel_event=cancel_event, should_cancel=should_cancel)
 
 
-def give_up(db: Database, job_id: int, finding_id: int, evidence: dict[str, Any],
+def give_up(db: Database, job_id: int, finding_id: int | None, evidence: dict[str, Any],
             feedback: str | None, outcome: RepairOutcome, *,
-            settings: Settings | None = None) -> RepairOutcome:
-    _update(db, job_id, status="failed", verification=evidence,
+            settings: Settings | None = None,
+            terminal_status: str = "failed") -> RepairOutcome:
+    _update(db, job_id, status=terminal_status, verification=evidence,
             error=feedback or "no valid patch")
     _set_finding(db, finding_id, "open")
-    outcome.status, outcome.reasons = "failed", [feedback or "no valid patch"]
-    announce(settings, db, job_id, "failed", feedback or "no valid patch")
+    outcome.status, outcome.reasons = terminal_status, [feedback or "no valid patch"]
+    if terminal_status == "failed":
+        announce(settings, db, job_id, "failed", feedback or "no valid patch")
     return outcome
 
 
@@ -443,10 +650,29 @@ def _deterministic_branch(namespace: str, rule: str, fingerprint: str, job_id: i
     return f"nexus/{ns}/{_slug(rule)}-{fingerprint[:8]}-{job_id}"
 
 
+def _job_metadata(job: RepairJob, finding: ScanFinding | None) -> tuple[str, str, str | None, str]:
+    """Extract (rule, tool, target_path, message) uniformly for defect or improvement jobs."""
+    if finding is not None:
+        return finding.rule, finding.tool, finding.path, finding.message
+    gate = dict(job.gate or {})
+    if job.job_kind == "improvement":
+        return (
+            str(gate.get("title") or "improvement"),
+            str(gate.get("category") or "improve"),
+            gate.get("target_path"),
+            str(job.benefit or job.explanation or ""),
+        )
+    return "finding", "nexus", None, ""
+
+
 def _commit_message(tool: str, rule: str, path: str | None, job: RepairJob) -> str:
+    prefix = f"improve({tool})" if job.job_kind == "improvement" else f"fix({tool})"
+    body = job.explanation or ""
+    if job.job_kind == "improvement" and job.benefit and job.benefit not in body:
+        body = f"{body}\n\nBenefit: {job.benefit}".strip()
     return (
-        f"fix({tool}): {rule} in {path or 'repository'}\n\n"
-        f"{job.explanation or ''}\n\n"
+        f"{prefix}: {rule} in {path or 'repository'}\n\n"
+        f"{body}\n\n"
         f"NEXUS repair job {job.id}\n"
         f"NEXUS-Job: {job.id}\n"
         f"NEXUS-Base: {job.base_sha}\n"
@@ -509,13 +735,13 @@ def prepare_feature_branch(
         head = run_git("rev-parse", "HEAD", cwd=clone_path).strip()
         if head != job.base_sha:
             raise RepairError(f"worktree HEAD {head} != verified base_sha {job.base_sha}")
-    rule = finding.rule if finding else "finding"
-    tool = finding.tool if finding else "nexus"
-    fp = finding.fingerprint if finding else "00000000"
-    branch = _deterministic_branch(namespace, rule, fp, job_id)
+    rule, tool, target_path, _ = _job_metadata(job, finding)
+    fp = finding.fingerprint if finding else (job.subject_key or "00000000")
+    ns = "improve" if job.job_kind == "improvement" else namespace
+    branch = _deterministic_branch(ns, rule, fp, job_id)
     base = repo.default_branch or "main"
     policy.check_branch(branch, base)
-    msg = _commit_message(tool, rule, finding.path if finding else None, job)
+    msg = _commit_message(tool, rule, target_path, job)
     with db.session() as s:
         row = s.get(RepairJob, job_id)
         if row is not None:
@@ -536,7 +762,7 @@ def prepare_feature_branch(
     }
 
 
-async def route_proposal(settings: Settings, db: Database, ctx: _Context, finding_id: int,
+async def route_proposal(settings: Settings, db: Database, ctx: _Context, finding_id: int | None,
                          job_id: int, outcome: RepairOutcome, *, risk: RiskAssessment,
                          files: int, lines: int, writer: GitHubWriter | None,
                          reader: GitHubClient | None) -> RepairOutcome:
@@ -563,7 +789,10 @@ async def route_proposal(settings: Settings, db: Database, ctx: _Context, findin
         outcome.reasons = ["dry run: no GitHub writer configured"]
         _set_finding(db, finding_id, "open")
         return outcome
-    pushed = await push_feature_branch(settings, db, job_id, writer=writer, reader=reader)
+    ns = "improve" if ctx.job_kind == "improvement" else "fix"
+    pushed = await push_feature_branch(
+        settings, db, job_id, writer=writer, reader=reader, namespace=ns
+    )
     if pushed.status != "branch_pushed" or not pushed.branch or not pushed.head_sha:
         return pushed
     decision = policy.autonomy.decide_publish(
@@ -571,15 +800,22 @@ async def route_proposal(settings: Settings, db: Database, ctx: _Context, findin
     if decision.permission == "deny":
         return pushed
     if decision.permission == "approval":
+        action_verb = (
+            f"improving {ctx.improvement['title']}"
+            if ctx.job_kind == "improvement" and ctx.improvement
+            else f"fixing {ctx.finding.rule}"
+        )
         approval_id = _ask(db, settings, ctx.full_name, ApprovalRequest(
             kind="open_pr", repository=ctx.full_name, pin=pushed.head_sha,
             subject_id=job_id, subject_key=ctx.fingerprint,
             branch=pushed.branch, commit_sha=pushed.head_sha,
             parent_sha=base_sha, base_sha=base_sha, diff_hash=job.diff_hash,
             risk_tier=risk.tier,
-            title=f"Open a PR fixing {ctx.finding.rule} in "
+            title=f"Open a PR {action_verb} in "
                   f"{ctx.finding.path or ctx.full_name}",
-            details={"finding_id": finding_id, "category": ctx.category,
+            details={"finding_id": finding_id, "job_kind": ctx.job_kind,
+                     "category": ctx.category,
+                     "benefit": (ctx.improvement or {}).get("expected_benefit"),
                      "branch": pushed.branch, "commit_sha": pushed.head_sha,
                      "diff_hash": job.diff_hash,
                      "files": files, "lines": lines,
@@ -594,7 +830,7 @@ async def route_proposal(settings: Settings, db: Database, ctx: _Context, findin
     return await open_approved_pr(settings, db, job_id, writer=writer, reader=reader)
 
 
-def record_failure(db: Database, ctx: _Context, finding_id: int, job_id: int,
+def record_failure(db: Database, ctx: _Context, finding_id: int | None, job_id: int,
                    exc: BaseException, outcome: RepairOutcome, *,
                    settings: Settings | None = None) -> RepairOutcome:
     log.warning("repair job %s failed: %s", job_id, exc)
@@ -619,6 +855,7 @@ async def repair_finding(settings: Settings, db: Database, finding_id: int, *,
                          max_attempts: int = 2) -> RepairOutcome:
     """The whole repair in one call (CLI, fixture E2E, `repair` jobs). The agent workflow runs
     the same steps as separate developer / tester / security / reviewer / devops tasks."""
+    WritePolicy(settings, db).check_stop()
     ctx, job_id = start_repair(db, finding_id)
     job_dir = settings.workspace_dir / "jobs" / f"job-{job_id}"
     outcome = RepairOutcome(job_id, "failed")
@@ -638,7 +875,8 @@ async def repair_finding(settings: Settings, db: Database, finding_id: int, *,
             if block_critical(db, finding_id, job_id, patch, proposal, outcome):
                 return outcome
             passed, evidence, problems = await asyncio.to_thread(
-                verify_patch, settings, ctx, job_dir, sandbox, diff_hash=patch.diff_hash)
+                verify_patch, settings, ctx, job_dir, sandbox, diff_hash=patch.diff_hash,
+                changed_paths=[c.path for c in patch.changes])
             if passed:
                 break
             feedback, patch = problems, None
@@ -655,6 +893,114 @@ async def repair_finding(settings: Settings, db: Database, finding_id: int, *,
     finally:
         if job_dir.exists():
             await asyncio.to_thread(shutil.rmtree, job_dir, True)
+
+
+async def improve_repository(
+    settings: Settings,
+    db: Database,
+    full_name: str,
+    *,
+    router: AIRouter,
+    writer: GitHubWriter | None = None,
+    reader: GitHubClient | None = None,
+    sandbox: DockerSandbox | None = None,
+    max_attempts: int = 2,
+) -> RepairOutcome:
+    """Controlled defect-free improvement flow: inspect -> justify -> patch -> verify -> route."""
+    WritePolicy(settings, db).check_operation("propose_patch", full_name)
+    ctx, job_id, decline_reason = await start_improvement_job(
+        settings, db, full_name, router=router
+    )
+    if ctx is None or job_id is None:
+        return RepairOutcome(
+            0,
+            "no_worthwhile_improvement",
+            reasons=[decline_reason or "no worthwhile improvement identified"],
+        )
+    job_dir = settings.workspace_dir / "jobs" / f"job-{job_id}"
+    outcome = RepairOutcome(job_id, "failed")
+    rejected_meaningless = False
+    try:
+        clone_path = await checked_clone(settings, ctx)
+        feedback: str | None = None
+        patch: PatchResult | None = None
+        evidence: dict[str, Any] = {}
+        for attempt in range(1, max_attempts + 1):
+            rejected_meaningless = False
+            try:
+                patch, proposal = await develop_improvement_patch(
+                    settings, db, ctx, job_id,
+                    router=router, clone_path=clone_path, job_dir=job_dir,
+                    attempt=attempt, feedback=feedback,
+                )
+            except EditError as exc:
+                rejected_meaningless = True
+                feedback, patch = f"the edits could not be applied or were rejected: {exc}", None
+                continue
+            if block_critical(db, None, job_id, patch, proposal, outcome):
+                return outcome
+            passed, evidence, problems = await asyncio.to_thread(
+                verify_patch,
+                settings,
+                ctx,
+                job_dir,
+                sandbox,
+                diff_hash=patch.diff_hash,
+                changed_paths=[c.path for c in patch.changes],
+            )
+            if passed:
+                break
+            feedback, patch = problems, None
+        if patch is None:
+            terminal = "skipped" if rejected_meaningless else "failed"
+            with db.session() as s:
+                audit.append(
+                    s,
+                    ACTOR,
+                    "improvement.rejected" if rejected_meaningless else "improvement.failed",
+                    full_name,
+                    {"job_id": job_id, "reason": (feedback or "no valid patch")[:300]},
+                )
+            return give_up(
+                db, job_id, None, evidence, feedback, outcome,
+                settings=settings, terminal_status=terminal,
+            )
+        risk = record_proposal(db, job_id, evidence)
+        return await route_proposal(
+            settings, db, ctx, None, job_id, outcome, risk=risk,
+            files=len(patch.changes), lines=sum(c.added + c.removed for c in patch.changes),
+            writer=writer, reader=reader,
+        )
+    except REPAIR_ERRORS as exc:
+        return record_failure(db, ctx, None, job_id, exc, outcome, settings=settings)
+    finally:
+        if job_dir.exists():
+            await asyncio.to_thread(shutil.rmtree, job_dir, True)
+
+
+async def repair_or_improve_repository(
+    settings: Settings,
+    db: Database,
+    full_name: str,
+    *,
+    finding_id: int | None = None,
+    router: AIRouter,
+    writer: GitHubWriter | None = None,
+    reader: GitHubClient | None = None,
+    sandbox: DockerSandbox | None = None,
+) -> tuple[int | None, RepairOutcome]:
+    """Prioritize genuine defects first; otherwise run justified improvement selection."""
+    from nexus.repair.fixture import next_fixable
+
+    WritePolicy(settings, db).check_operation("propose_patch", full_name)
+    fid = finding_id if finding_id is not None else next_fixable(db, full_name)
+    if fid is not None:
+        return int(fid), await repair_finding(
+            settings, db, int(fid), router=router, writer=writer, reader=reader, sandbox=sandbox
+        )
+    return None, await improve_repository(
+        settings, db, full_name, router=router, writer=writer, reader=reader, sandbox=sandbox
+    )
 
 
 def _ask(db: Database, settings: Settings, full_name: str, req: ApprovalRequest) -> int:
@@ -817,10 +1163,10 @@ async def push_feature_branch(
         )
 
     policy.check_branch_push_repo(full)
-    rule = finding.rule if finding else "finding"
-    tool = finding.tool if finding else "nexus"
-    fp = finding.fingerprint if finding else "00000000"
-    branch = job.branch or _deterministic_branch(namespace, rule, fp, job_id)
+    rule, tool, target_path, _ = _job_metadata(job, finding)
+    fp = finding.fingerprint if finding else (job.subject_key or "00000000")
+    ns = "improve" if job.job_kind == "improvement" else namespace
+    branch = job.branch or _deterministic_branch(ns, rule, fp, job_id)
     policy.check_branch(branch, base)
 
     prot = await verify_live_protection(reader, settings, db, full, branch)
@@ -838,7 +1184,7 @@ async def push_feature_branch(
         )
     await check_patch_integrity(reader, full, job)
 
-    commit_msg = _commit_message(tool, rule, finding.path if finding else None, job)
+    commit_msg = _commit_message(tool, rule, target_path, job)
     operation_id = uuid.uuid4().hex
     policy_snap = {
         "effective": policy.autonomy.effective(full).to_dict(),
@@ -2017,9 +2363,18 @@ async def open_approved_pr(
         )
 
     stats = job.change_stats or {}
+    gate_data = dict(job.gate or {})
+    job_category = (
+        finding.category
+        if finding is not None
+        else str(
+            gate_data.get("category")
+            or ("tests" if job.job_kind == "improvement" else "lint")
+        )
+    )
     decision = policy.autonomy.decide_publish(
         full,
-        category=finding.category if finding else "lint",
+        category=job_category,
         risk_tier=job.risk_tier or "critical",
         files=int(stats.get("files", 0)),
         lines=int(stats.get("lines", 0)),
@@ -2077,25 +2432,25 @@ async def open_approved_pr(
             if jr is not None:
                 jr.last_operation_id = operation_id
 
-    rule = finding.rule if finding else "finding"
-    tool = finding.tool if finding else "nexus"
-    path = finding.path if finding else None
+    is_imp = job.job_kind == "improvement"
+    rule, tool, path, summary_msg = _job_metadata(job, finding)
     risk = RiskAssessment(job.risk_tier or "critical", list(job.risk_reasons or []))
     ctx_finding = FindingContext(
         tool, rule, finding.severity if finding else "info",
-        finding.message if finding else "", path, finding.line if finding else None,
+        summary_msg, path, finding.line if finding else None,
     )
     body = pr_body_from_job(ctx_finding, job, risk)
     outcome = RepairOutcome(
         job_id, job.status, job.risk_tier, branch=job.branch, head_sha=job.head_sha,
         operation_id=operation_id,
     )
+    pr_prefix = f"improve({tool})" if is_imp else "fix"
     try:
         pr = await writer.open_pull_request(
             full,
             job.branch,
             base,
-            f"fix: {rule} in {path or full} (NEXUS)",
+            f"{pr_prefix}: {rule} in {path or full} (NEXUS)"[:240],
             body,
             pin=claimed_pin,
             head_sha=job.head_sha,

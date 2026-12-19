@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from nexus.intelligence.coverage import CATEGORY_OF
@@ -67,6 +68,17 @@ def build_check_profile(
         kind = "javascript"
     elif has_java:
         kind = "java"
+    elif (
+        bool(profile.get("docs_only"))
+        and not profile.get("languages")
+        and not profile.get("dockerfile")
+        and not profile.get("has_non_doc_files")
+        and not profile.get("python")
+        and not profile.get("node")
+        and not profile.get("java")
+    ):
+        kind = "documentation"
+        specs.append(CheckSpec("doc-check:.", "documentation", required=True))
     else:
         return CheckProfile("empty", (), database_dependent=db_dep,
                             unsupported_reason="no recognised language/project stack")
@@ -198,6 +210,8 @@ def _category_of(name: str) -> str:
         return CATEGORY_OF[prefix]
     if prefix == "secrets":
         return "security"
+    if prefix == "doc-check":
+        return "documentation"
     if prefix in ("python-typecheck",):
         return "typecheck"
     if prefix in ("java-compile",):
@@ -279,6 +293,17 @@ def _step_to_check_record(
     )
 
 
+def _is_doc_only_path(raw: str) -> bool:
+    norm = raw.strip().replace("\\", "/").lstrip("./")
+    if not norm:
+        return False
+    p = Path(norm)
+    ext = p.suffix.lower()
+    return ext in {".md", ".rst", ".txt", ".adoc"} or (
+        ext == "" and p.name.lower().startswith("readme")
+    )
+
+
 def build_verification_evidence(
     *,
     profile: dict[str, Any],
@@ -292,6 +317,7 @@ def build_verification_evidence(
     baseline_coverage: float,
     waivers: dict[str, dict[str, Any]] | None = None,
     secret_scan_meta: dict[str, Any] | None = None,
+    changed_paths: Iterable[str] | None = None,
 ) -> tuple[bool, dict[str, Any], list[str]]:
     """Build strict schema v2 VerificationEvidence and evaluate pass/fail."""
     waivers = waivers or {}
@@ -419,6 +445,8 @@ def build_verification_evidence(
         "baseline_coverage": baseline_coverage,
         "steps": step_list,
     }
+    if changed_paths is not None:
+        evidence["changed_paths"] = [str(p) for p in changed_paths]
     valid, reasons = validate_verification_evidence(
         evidence,
         expected_base_sha=base_sha,
@@ -465,6 +493,15 @@ def validate_verification_evidence(
     profile_kind = str(evidence.get("profile_kind") or "")
     if profile_kind == "empty":
         reasons.append("zero-check / empty verification profile cannot pass")
+    if profile_kind == "documentation":
+        cpaths = evidence.get("changed_paths")
+        if isinstance(cpaths, list):
+            bad_docs = [str(p) for p in cpaths if not _is_doc_only_path(str(p))]
+            if bad_docs:
+                reasons.append(
+                    "documentation verification cannot approve non-documentation files: "
+                    + ", ".join(bad_docs[:3])
+                )
 
     required = [str(x) for x in (evidence.get("required_checks") or [])]
     checks = evidence.get("checks") or []

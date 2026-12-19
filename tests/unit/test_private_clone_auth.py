@@ -243,7 +243,7 @@ def test_private_repo_authentication_failure_redacts_token_and_cleans_up(
         with pytest.raises(clones.CloneError, match="authentication failed") as exc_info:
             clones.ensure_clone(
                 ws, f"{OWNER}/priv-auth-fail", "main", 1, 100, min_free_gb=0.0,
-                credential=GitHubCredential(AuthMode.ENV_TOKEN, wrong_secret),
+                credential=GitHubCredential(AuthMode.ENV_TOKEN, wrong_secret, purpose="clone"),
                 clone_base_url=srv.base_url,
             )
         msg = str(exc_info.value)
@@ -328,7 +328,7 @@ def test_token_redaction_in_logs_and_exceptions(
         test_log.setLevel(logging.ERROR)
         test_log.addHandler(handler)
         try:
-            cred = GitHubCredential(AuthMode.ENV_TOKEN, secret)
+            cred = GitHubCredential(AuthMode.ENV_TOKEN, secret, purpose="clone")
             with (
                 clones._clone_askpass_env(cred, "https://github.com") as (env, sec),  # noqa: SLF001
                 pytest.raises(clones.CloneError) as exc_info,
@@ -361,7 +361,7 @@ def test_askpass_host_check_and_cleanup_after_subprocess_failure_or_interrupt(
     monkeypatch.setenv("TEMP", str(tmp_path / "sys_tmp"))
     (tmp_path / "sys_tmp").mkdir()
 
-    cred = GitHubCredential(AuthMode.ENV_TOKEN, secret)
+    cred = GitHubCredential(AuthMode.ENV_TOKEN, secret, purpose="clone")
     with clones._clone_askpass_env(cred, "https://github.com") as (env, _sec):  # noqa: SLF001
         askpass = Path(env["GIT_ASKPASS"])
         assert askpass.exists()
@@ -606,7 +606,7 @@ async def test_clone_authentication_cannot_authorize_push_pr_merge_or_create(
     try:
         with pytest.raises(CredentialError, match="NEXUS_GITHUB_READ_TOKEN"):
             await sv.reader()
-        with pytest.raises(PolicyViolation, match="authenticated GitHub credential"):
+        with pytest.raises(CredentialError, match="NEXUS_GITHUB_TOKEN"):
             await sv.writer()
     finally:
         await sv.aclose()
@@ -722,7 +722,7 @@ async def test_metadata_reads_reject_gh_cli_fallback_and_clone_token(
     monkeypatch.setattr("nexus.github.auth.token_from_gh_cli", lambda *_a: None)
     sv_no_write = Services(settings, db)
     try:
-        with pytest.raises(PolicyViolation, match="authenticated GitHub credential"):
+        with pytest.raises(CredentialError, match="NEXUS_GITHUB_TOKEN"):
             await sv_no_write.writer()
     finally:
         await sv_no_write.aclose()

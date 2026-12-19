@@ -277,10 +277,14 @@ def ensure_clone(
         except CredentialError as exc:
             raise CloneError(str(exc)) from exc
     else:
-        if credential.mode is not AuthMode.ENV_TOKEN or not credential.authenticated:
+        if (
+            credential.mode is not AuthMode.ENV_TOKEN
+            or not credential.authenticated
+            or credential.purpose != "clone"
+        ):
             raise CloneError(
                 "clone/fetch authentication requires an explicit clone token credential "
-                "(gh_cli and anonymous credentials are prohibited)"
+                "(gh_cli, anonymous, read, write, and untagged credentials are prohibited)"
             )
         cred = credential
 

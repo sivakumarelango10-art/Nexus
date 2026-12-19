@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 
 ENV_TOKEN_VARS = ("NEXUS_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
+WRITE_ENV_TOKEN_VARS = ("NEXUS_GITHUB_TOKEN",)
 READ_ENV_TOKEN_VARS = ("NEXUS_GITHUB_READ_TOKEN",)
 CLONE_ENV_TOKEN_VARS = ("NEXUS_GITHUB_CLONE_TOKEN",)
 SUBPROCESS_BLOCKED_GITHUB_ENV_VARS: frozenset[str] = frozenset({
@@ -50,6 +51,7 @@ class CredentialError(RuntimeError):
 class GitHubCredential:
     mode: AuthMode
     _token: str | None = field(default=None, repr=False)
+    purpose: str | None = None
 
     @property
     def authenticated(self) -> bool:
@@ -63,7 +65,11 @@ class GitHubCredential:
         return {"Authorization": f"Bearer {self._token}"} if self._token else {}
 
     def __repr__(self) -> str:  # never expose the token
-        return f"GitHubCredential(mode={self.mode.value}, token={'<set>' if self._token else None})"
+        scope = f", purpose={self.purpose}" if self.purpose else ""
+        return (
+            f"GitHubCredential(mode={self.mode.value}, "
+            f"token={'<set>' if self._token else None}{scope})"
+        )
 
     __str__ = __repr__
 
@@ -98,7 +104,9 @@ def _resolve_strict_env_token(
     env_vars: tuple[str, ...],
     *,
     purpose: str,
+    purpose_tag: str,
     missing_error: str,
+    distinct_from: tuple[str, ...] = (),
 ) -> GitHubCredential:
     """Resolve an explicit env-var token with no fallback to ``gh auth token`` or other scopes."""
     normalized = (mode or "").strip().lower()
@@ -116,7 +124,14 @@ def _resolve_strict_env_token(
     for var in env_vars:
         value = (env.get(var) or "").strip()
         if value:
-            return GitHubCredential(AuthMode.ENV_TOKEN, value)
+            for other in distinct_from:
+                other_val = (env.get(other) or "").strip()
+                if other_val and other_val == value:
+                    raise CredentialError(
+                        f"conflicting GitHub credentials: {var} must not reuse the same token "
+                        f"as {other}"
+                    )
+            return GitHubCredential(AuthMode.ENV_TOKEN, value, purpose=purpose_tag)
     raise CredentialError(missing_error)
 
 
@@ -165,6 +180,8 @@ def resolve_read_credential(
         env,
         READ_ENV_TOKEN_VARS,
         purpose="metadata read",
+        purpose_tag="read",
+        distinct_from=("NEXUS_GITHUB_CLONE_TOKEN", "NEXUS_GITHUB_TOKEN"),
         missing_error=(
             "metadata read authentication requires NEXUS_GITHUB_READ_TOKEN; implicit fallback to "
             "gh auth token, clone tokens, or general GitHub tokens is disabled"
@@ -186,8 +203,38 @@ def resolve_clone_credential(
         env,
         CLONE_ENV_TOKEN_VARS,
         purpose="clone/fetch",
+        purpose_tag="clone",
+        distinct_from=("NEXUS_GITHUB_READ_TOKEN", "NEXUS_GITHUB_TOKEN"),
         missing_error=(
             "clone/fetch authentication requires NEXUS_GITHUB_CLONE_TOKEN; fallback to "
             "gh auth token or other GitHub tokens is disabled"
+        ),
+    )
+
+
+def resolve_write_credential(
+    mode: str, env: Mapping[str, str], runner: Runner | None = None
+) -> GitHubCredential:
+    """Resolve dedicated fail-closed credential for autonomous GitHub write operations.
+
+    Accepts only ``NEXUS_GITHUB_TOKEN`` in ``auto`` mode and fails closed without any fallback
+    to ``gh auth token``, ``GH_TOKEN``, ``GITHUB_TOKEN``, clone, or read-only tokens.
+    """
+    _ = runner
+    return _resolve_strict_env_token(
+        mode,
+        env,
+        WRITE_ENV_TOKEN_VARS,
+        purpose="write",
+        purpose_tag="write",
+        distinct_from=(
+            "NEXUS_GITHUB_CLONE_TOKEN",
+            "NEXUS_GITHUB_READ_TOKEN",
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+        ),
+        missing_error=(
+            "write authentication requires NEXUS_GITHUB_TOKEN; fallback to gh auth token, "
+            "GH_TOKEN, GITHUB_TOKEN, clone tokens, or read tokens is disabled"
         ),
     )

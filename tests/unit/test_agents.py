@@ -547,7 +547,7 @@ async def test_repo_review_goal(tmp_path: Path, db: Database,
 
 
 def test_duplicate_repair_goal_is_not_started(tmp_path: Path, db: Database) -> None:
-    settings = settings_for(tmp_path)
+    settings = fixture_settings_for(tmp_path)
     first, created = workflows.start_goal(settings, db, "repair", FIXTURE, requested_by="a")
     again, created_again = workflows.start_goal(settings, db, "repair", FIXTURE.upper(),
                                                 requested_by="b")
