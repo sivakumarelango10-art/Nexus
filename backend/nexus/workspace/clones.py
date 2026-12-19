@@ -21,7 +21,7 @@ from pathlib import Path
 from urllib.parse import quote, urlparse
 
 from nexus.execution.process import run
-from nexus.github.auth import CredentialError, GitHubCredential, resolve_clone_credential
+from nexus.github.auth import AuthMode, CredentialError, GitHubCredential, resolve_clone_credential
 from nexus.redaction import MASK, redact
 
 CLONE_DEPTH = 50
@@ -229,7 +229,7 @@ def git(
                 )
             raise CloneError(
                 f"git {args[0]} failed: authentication required; configure "
-                "NEXUS_GITHUB_CLONE_TOKEN or GitHub CLI credentials"
+                "NEXUS_GITHUB_CLONE_TOKEN"
             )
         raise CloneError(f"git {args[0]} failed: {raw_err[:400]}")
     return _scrub_secret(result.stdout.strip(), _secret)
@@ -267,6 +267,11 @@ def ensure_clone(
         except CredentialError as exc:
             raise CloneError(str(exc)) from exc
     else:
+        if credential.mode is not AuthMode.ENV_TOKEN or not credential.authenticated:
+            raise CloneError(
+                "clone/fetch authentication requires an explicit clone token credential "
+                "(gh_cli and anonymous credentials are prohibited)"
+            )
         cred = credential
 
     url = f"{clean_base}/{full_name}.git"

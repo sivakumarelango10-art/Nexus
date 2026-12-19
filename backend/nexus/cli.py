@@ -17,7 +17,7 @@ from nexus import __version__, audit
 from nexus.config import Settings
 from nexus.db.models import Repository
 from nexus.db.session import Database
-from nexus.github.auth import CredentialError, resolve_credential
+from nexus.github.auth import CredentialError, resolve_credential, resolve_read_credential
 from nexus.github.client import GitHubClient
 from nexus.inventory.service import run_discovery
 from nexus.logging_setup import configure_logging
@@ -30,7 +30,7 @@ HEALTH_NOT_CHECKED = 5
 
 
 def _client(settings: Settings) -> GitHubClient:
-    credential = resolve_credential(settings.github_auth_mode, os.environ)
+    credential = resolve_read_credential(settings.github_auth_mode, os.environ)
     return GitHubClient(credential, settings.github_api_url, settings.http_timeout_s)
 
 
@@ -181,11 +181,12 @@ async def _repair_cmd(settings: Settings, db: Database, args: argparse.Namespace
     from nexus.repair.fixture import ensure_fixture, next_fixable, seed_defect
     from nexus.repair.service import merge_approved_pr, repair_finding
 
+    read_credential = resolve_read_credential(settings.github_auth_mode, os.environ)
     credential = resolve_credential(settings.github_auth_mode, os.environ)
     if not credential.authenticated:
         print("GitHub authentication is required (run `gh auth login`)", file=sys.stderr)
         return 4
-    reader = GitHubClient(credential, settings.github_api_url, settings.http_timeout_s)
+    reader = GitHubClient(read_credential, settings.github_api_url, settings.http_timeout_s)
     writer = GitHubWriter(credential, WritePolicy(settings, db), db, settings.github_api_url)
     async with reader, writer:
         login = await writer.login()

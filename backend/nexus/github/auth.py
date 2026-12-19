@@ -13,7 +13,9 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 
 ENV_TOKEN_VARS = ("NEXUS_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
+READ_ENV_TOKEN_VARS = ("NEXUS_GITHUB_READ_TOKEN",)
 CLONE_ENV_TOKEN_VARS = ("NEXUS_GITHUB_CLONE_TOKEN",)
+_SUPPORTED_CREDENTIAL_MODES = frozenset({"auto", "gh_cli", "anonymous", "github_app"})
 
 
 class AuthMode(StrEnum):
@@ -72,18 +74,50 @@ def token_from_gh_cli(runner: Runner | None = None) -> str | None:
     return token
 
 
+def _resolve_strict_env_token(
+    mode: str,
+    env: Mapping[str, str],
+    env_vars: tuple[str, ...],
+    *,
+    purpose: str,
+    missing_error: str,
+) -> GitHubCredential:
+    """Resolve an explicit env-var token with no fallback to ``gh auth token`` or other scopes."""
+    normalized = (mode or "").strip().lower()
+    expected = " or ".join(env_vars)
+    if normalized == "github_app":
+        raise CredentialError(
+            f"GITHUB_AUTH_MODE=github_app is planned for Phase 9 and not implemented yet; "
+            f"{purpose} requires mode 'auto' with {expected}."
+        )
+    if normalized != "auto":
+        raise CredentialError(
+            f"unsupported {purpose} auth mode {mode!r}; only 'auto' with {expected} is "
+            "allowed (fallback to gh auth token or anonymous mode is disabled)"
+        )
+    for var in env_vars:
+        value = (env.get(var) or "").strip()
+        if value:
+            return GitHubCredential(AuthMode.ENV_TOKEN, value)
+    raise CredentialError(missing_error)
+
+
 def resolve_credential(
     mode: str, env: Mapping[str, str], runner: Runner | None = None
 ) -> GitHubCredential:
-    if mode == "github_app":
+    """Resolve general/write GitHub credentials (never reads clone-only or read-only vars)."""
+    normalized = (mode or "").strip().lower()
+    if normalized == "github_app":
         raise CredentialError(
             "GITHUB_AUTH_MODE=github_app is planned for Phase 9 and not implemented yet; "
             "use 'auto' or 'gh_cli'."
         )
-    if mode == "anonymous":
+    if normalized not in _SUPPORTED_CREDENTIAL_MODES:
+        raise CredentialError(f"unsupported GitHub authentication mode {mode!r}")
+    if normalized == "anonymous":
         return GitHubCredential(AuthMode.ANONYMOUS)
 
-    if mode == "auto":
+    if normalized == "auto":
         for var in ENV_TOKEN_VARS:
             value = (env.get(var) or "").strip()
             if value:
@@ -92,25 +126,50 @@ def resolve_credential(
     token = token_from_gh_cli(runner)
     if token:
         return GitHubCredential(AuthMode.GH_CLI, token)
-    if mode == "gh_cli":
+    if normalized == "gh_cli":
         raise CredentialError(
             "GitHub CLI is not authenticated. Run `gh auth login` (browser flow) and retry."
         )
     return GitHubCredential(AuthMode.ANONYMOUS)
 
 
+def resolve_read_credential(
+    mode: str, env: Mapping[str, str], runner: Runner | None = None
+) -> GitHubCredential:
+    """Resolve an explicitly configured read-only credential for GitHub metadata reads.
+
+    Accepts only ``NEXUS_GITHUB_READ_TOKEN`` in ``auto`` mode. Never falls back to
+    ``gh auth token``, ``NEXUS_GITHUB_CLONE_TOKEN``, or general/write environment tokens.
+    """
+    _ = runner
+    return _resolve_strict_env_token(
+        mode,
+        env,
+        READ_ENV_TOKEN_VARS,
+        purpose="metadata read",
+        missing_error=(
+            "metadata read authentication requires NEXUS_GITHUB_READ_TOKEN; implicit fallback to "
+            "gh auth token, clone tokens, or general GitHub tokens is disabled"
+        ),
+    )
+
+
 def resolve_clone_credential(
     mode: str, env: Mapping[str, str], runner: Runner | None = None
 ) -> GitHubCredential:
-    """Resolve read credential for git clone/fetch only.
+    """Resolve dedicated read-only credential for git clone/fetch only.
 
-    Checks ``CLONE_ENV_TOKEN_VARS`` (e.g. ``NEXUS_GITHUB_CLONE_TOKEN``) first so a dedicated
-    read-only clone token can be provided without ever qualifying as a write credential in
-    ``resolve_credential()``.
+    Accepts only ``NEXUS_GITHUB_CLONE_TOKEN`` in ``auto`` mode and fails closed without any
+    fallback to ``resolve_credential()``, general GitHub tokens, or ``gh auth token``.
     """
-    if mode == "auto":
-        for var in CLONE_ENV_TOKEN_VARS:
-            value = (env.get(var) or "").strip()
-            if value:
-                return GitHubCredential(AuthMode.ENV_TOKEN, value)
-    return resolve_credential(mode, env, runner)
+    _ = runner
+    return _resolve_strict_env_token(
+        mode,
+        env,
+        CLONE_ENV_TOKEN_VARS,
+        purpose="clone/fetch",
+        missing_error=(
+            "clone/fetch authentication requires NEXUS_GITHUB_CLONE_TOKEN; fallback to "
+            "gh auth token or other GitHub tokens is disabled"
+        ),
+    )

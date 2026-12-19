@@ -15,18 +15,26 @@ from typing import Any
 from urllib.parse import parse_qs, quote, urlparse
 
 import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import select
 
+from nexus import cli
+from nexus.api.app import create_app, default_client_factory
 from nexus.core.policy import PolicyViolation, WritePolicy
+from nexus.db.models import AuditLog
 from nexus.db.session import Database
 from nexus.execution.process import ProcessResult
 from nexus.execution.sandbox import PYTHON_IMAGE, DockerSandbox
 from nexus.github.auth import (
     AuthMode,
+    CredentialError,
     GitHubCredential,
     resolve_clone_credential,
     resolve_credential,
+    resolve_read_credential,
 )
 from nexus.github.writer import GitHubWriter
+from nexus.orchestrator.worker import Services
 from nexus.redaction import MASK, RedactingFilter
 from nexus.repair import service as repair_service
 from nexus.workspace import clones
@@ -140,7 +148,8 @@ class _PrivateGitServer:
 
 def _clear_git_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for var in (
-        "NEXUS_GITHUB_CLONE_TOKEN", "NEXUS_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN",
+        "NEXUS_GITHUB_CLONE_TOKEN", "NEXUS_GITHUB_READ_TOKEN",
+        "NEXUS_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN",
         "GIT_ASKPASS", "SSH_ASKPASS", "_NEXUS_GIT_CLONE_TOKEN",
     ):
         monkeypatch.delenv(var, raising=False)
@@ -244,25 +253,49 @@ def test_private_repo_authentication_failure_redacts_token_and_cleans_up(
         srv.close()
 
 
-def test_private_repo_missing_credentials_fails_cleanly(
+def test_private_repo_missing_credentials_and_unsupported_modes_fail_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    def fail_gh(*_a: Any, **_k: Any) -> str:
+        raise AssertionError("gh auth token must never be invoked for clone/fetch")
+
     _clear_git_env(monkeypatch)
-    monkeypatch.setattr("nexus.github.auth.token_from_gh_cli", lambda *_a: None)
+    monkeypatch.setattr("nexus.github.auth.token_from_gh_cli", fail_gh)
 
     srv = _PrivateGitServer(tmp_path, "ghp_ServerSecretOnly1234567890ab")
     try:
         ws = tmp_path / "workspace"
-        with pytest.raises(clones.CloneError, match="authentication required"):
+        # Missing NEXUS_GITHUB_CLONE_TOKEN fails closed even when write/read tokens exist
+        monkeypatch.setenv("NEXUS_GITHUB_TOKEN", "ghp_WriteTokenShouldNotClone123456789")
+        monkeypatch.setenv("GH_TOKEN", "ghp_GhTokenShouldNotClone1234567890123")
+        monkeypatch.setenv("GITHUB_TOKEN", "ghp_GithubTokenShouldNotClone12345678")
+        monkeypatch.setenv("NEXUS_GITHUB_READ_TOKEN", "ghp_ReadTokenShouldNotClone1234567890")
+        with pytest.raises(clones.CloneError, match="NEXUS_GITHUB_CLONE_TOKEN"):
             clones.ensure_clone(
                 ws, f"{OWNER}/priv-no-creds", "main", 1, 100, min_free_gb=0.0,
                 auth_mode="auto", clone_base_url=srv.base_url,
             )
-        with pytest.raises(clones.CloneError, match="gh auth login"):
-            clones.ensure_clone(
-                ws, f"{OWNER}/priv-gh-cli", "main", 1, 100, min_free_gb=0.0,
-                auth_mode="gh_cli", clone_base_url=srv.base_url,
-            )
+
+        # Unsupported auth modes fail closed even with NEXUS_GITHUB_CLONE_TOKEN configured
+        monkeypatch.setenv("NEXUS_GITHUB_CLONE_TOKEN", "ghp_CloneTokenPresent123456789012")
+        for bad_mode in ("gh_cli", "anonymous", "github_app", "invalid"):
+            with pytest.raises(clones.CloneError, match=r"(unsupported clone|not implemented yet)"):
+                clones.ensure_clone(
+                    ws, f"{OWNER}/priv-{bad_mode}", "main", 1, 100, min_free_gb=0.0,
+                    auth_mode=bad_mode, clone_base_url=srv.base_url,
+                )
+
+        # Direct credential overrides using gh_cli or anonymous are also refused
+        for bad_cred in (
+            GitHubCredential(AuthMode.GH_CLI, "gho_BroadOAuthShouldNotClone1234567890"),
+            GitHubCredential(AuthMode.ANONYMOUS),
+        ):
+            with pytest.raises(clones.CloneError, match="prohibited"):
+                clones.ensure_clone(
+                    ws, f"{OWNER}/priv-direct-bad", "main", 1, 100, min_free_gb=0.0,
+                    credential=bad_cred, clone_base_url=srv.base_url,
+                )
+        assert srv.requests == []
     finally:
         srv.close()
 
@@ -450,14 +483,25 @@ async def test_clone_authentication_cannot_authorize_push_pr_merge_or_create(
     monkeypatch.setenv("NEXUS_GITHUB_CLONE_TOKEN", clone_secret)
     monkeypatch.setattr("nexus.github.auth.token_from_gh_cli", lambda *_a: None)
 
-    # 1. Dedicated clone token resolves for clone/fetch ONLY, never for GitHubWriter
+    # 1. Dedicated clone token resolves for clone/fetch ONLY, never for metadata read or writer
     clone_cred = resolve_clone_credential("auto", os.environ)
+    with pytest.raises(CredentialError, match="NEXUS_GITHUB_READ_TOKEN"):
+        resolve_read_credential("auto", os.environ)
     write_cred = resolve_credential("auto", os.environ)
     assert clone_cred.authenticated is True
     assert write_cred.authenticated is False
     assert write_cred.mode is AuthMode.ANONYMOUS
 
     settings = settings_for(tmp_path)  # BRANCH_PUSH_ENABLED=false, WRITE_ALLOWLIST=()
+    sv = Services(settings, db)
+    try:
+        with pytest.raises(CredentialError, match="NEXUS_GITHUB_READ_TOKEN"):
+            await sv.reader()
+        with pytest.raises(PolicyViolation, match="authenticated GitHub credential"):
+            await sv.writer()
+    finally:
+        await sv.aclose()
+
     policy = WritePolicy(settings, db)
     with pytest.raises(PolicyViolation, match="authenticated GitHub credential"):
         GitHubWriter(write_cred, policy, db)
@@ -490,3 +534,126 @@ async def test_clone_authentication_cannot_authorize_push_pr_merge_or_create(
         with pytest.raises(PolicyViolation, match="requires an atomically claimed approval"):
             await w.create_private_repository("unauthorized-repo", "desc")
     assert remote.writes() == []
+
+
+@pytest.mark.anyio
+async def test_metadata_reads_reject_gh_cli_fallback_and_clone_token(
+    tmp_path: Path, db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_gh(*_a: Any, **_k: Any) -> str:
+        raise AssertionError("gh auth token must never be invoked for metadata reads")
+
+    _clear_git_env(monkeypatch)
+    monkeypatch.setattr("nexus.github.auth.token_from_gh_cli", fail_gh)
+    clone_secret = "github_pat_CloneOnlyMustNotReadMeta_012345"
+    monkeypatch.setenv("NEXUS_GITHUB_CLONE_TOKEN", clone_secret)
+    monkeypatch.setenv("NEXUS_GITHUB_TOKEN", "ghp_GeneralTokenNotExplicitReadOnly_12345")
+    monkeypatch.setenv("GH_TOKEN", "ghp_GhEnvTokenNotExplicitReadOnly_1234567")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_GithubEnvNotExplicitReadOnly_12345678")
+
+    settings = settings_for(tmp_path, NEXUS_API_TOKEN="api-tok")
+    monkeypatch.setenv("NEXUS_ROOT", str(tmp_path))
+    monkeypatch.setenv("NEXUS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("NEXUS_DATABASE_URL", settings.database_url)
+
+    # Services.reader(), cli._client(), default_client_factory() all fail closed without READ token
+    sv = Services(settings, db)
+    try:
+        with pytest.raises(CredentialError, match="NEXUS_GITHUB_READ_TOKEN"):
+            await sv.reader()
+    finally:
+        await sv.aclose()
+
+    with pytest.raises(CredentialError, match="NEXUS_GITHUB_READ_TOKEN"):
+        cli._client(settings)  # noqa: SLF001
+    with pytest.raises(CredentialError, match="NEXUS_GITHUB_READ_TOKEN"):
+        default_client_factory(settings)
+
+    # Unsupported modes reject even if NEXUS_GITHUB_READ_TOKEN IS configured
+    read_secret = "github_pat_ReadOnlyMetadataToken_0123456789"
+    monkeypatch.setenv("NEXUS_GITHUB_READ_TOKEN", read_secret)
+    for bad_mode in ("gh_cli", "anonymous", "github_app"):
+        bad_settings = settings_for(tmp_path, GITHUB_AUTH_MODE=bad_mode)
+        bad_sv = Services(bad_settings, db)
+        try:
+            with pytest.raises(CredentialError):
+                await bad_sv.reader()
+        finally:
+            await bad_sv.aclose()
+        with pytest.raises(CredentialError):
+            cli._client(bad_settings)  # noqa: SLF001
+        with pytest.raises(CredentialError):
+            default_client_factory(bad_settings)
+
+    # Explicit NEXUS_GITHUB_READ_TOKEN succeeds cleanly in Services.reader(), CLI, and API factory
+    sv_ok = Services(settings, db)
+    try:
+        reader = await sv_ok.reader()
+        assert reader.credential.secret_value() == read_secret
+        assert reader.credential.secret_value() != clone_secret
+    finally:
+        await sv_ok.aclose()
+
+    cli_client = cli._client(settings)  # noqa: SLF001
+    try:
+        assert cli_client.credential.secret_value() == read_secret
+    finally:
+        await cli_client.aclose()
+
+    api_client = default_client_factory(settings)
+    try:
+        assert api_client.credential.secret_value() == read_secret
+    finally:
+        await api_client.aclose()
+
+    # And neither NEXUS_GITHUB_CLONE_TOKEN nor NEXUS_GITHUB_READ_TOKEN can authenticate GitHubWriter
+    _clear_git_env(monkeypatch)
+    monkeypatch.setenv("NEXUS_GITHUB_CLONE_TOKEN", clone_secret)
+    monkeypatch.setenv("NEXUS_GITHUB_READ_TOKEN", read_secret)
+    monkeypatch.setattr("nexus.github.auth.token_from_gh_cli", lambda *_a: None)
+    sv_no_write = Services(settings, db)
+    try:
+        with pytest.raises(PolicyViolation, match="authenticated GitHub credential"):
+            await sv_no_write.writer()
+    finally:
+        await sv_no_write.aclose()
+
+
+def test_cli_and_api_metadata_discovery_fail_closed_without_read_token(
+    tmp_path: Path, db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_gh(*_a: Any, **_k: Any) -> str:
+        raise AssertionError("gh auth token must never be invoked for metadata reads")
+
+    _clear_git_env(monkeypatch)
+    monkeypatch.setattr("nexus.github.auth.token_from_gh_cli", fail_gh)
+    monkeypatch.setenv("NEXUS_GITHUB_CLONE_TOKEN", "github_pat_CloneTokenCannotDiscover123456")
+    monkeypatch.setenv("GH_TOKEN", "ghp_BroadGhTokenMustNotReadMeta123456789")
+
+    settings = settings_for(tmp_path, NEXUS_API_TOKEN="api-tok")
+    monkeypatch.setenv("NEXUS_ROOT", str(tmp_path))
+    monkeypatch.setenv("NEXUS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("NEXUS_DATABASE_URL", settings.database_url)
+    monkeypatch.setenv("NEXUS_API_TOKEN", "api-tok")
+
+    assert cli.main(["discover", "--no-enrich"]) == 4
+    assert cli.main(["status"]) == 4
+
+    app = create_app(settings, db, health_interval_s=0)
+    with TestClient(app) as http:
+        resp_disc = http.post("/api/discovery/runs", headers={"X-Nexus-Token": "api-tok"})
+        assert resp_disc.status_code == 503
+        assert "NEXUS_GITHUB_READ_TOKEN" in resp_disc.json()["detail"]
+
+        resp_test = http.post(
+            "/api/integrations/github/test", headers={"X-Nexus-Token": "api-tok"}
+        )
+        assert resp_test.status_code == 200
+        body = resp_test.json()
+        assert body["ok"] is False
+        assert "NEXUS_GITHUB_READ_TOKEN" in body["error"]
+    with db.session() as s:
+        logged = s.scalars(
+            select(AuditLog.details).where(AuditLog.action == "integration.test")
+        ).one()
+        assert logged["ok"] is False

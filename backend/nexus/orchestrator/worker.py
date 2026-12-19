@@ -28,7 +28,7 @@ from nexus.core.policy import PolicyViolation, WritePolicy, is_scan_allowed
 from nexus.db.models import Approval, AuditLog, OperationIntent, RepairJob, Repository
 from nexus.db.session import Database
 from nexus.execution.sandbox import SandboxUnavailable
-from nexus.github.auth import resolve_credential
+from nexus.github.auth import resolve_credential, resolve_read_credential
 from nexus.github.client import GitHubClient, RateLimitExhausted
 from nexus.github.writer import GitHubWriter
 from nexus.notify.service import Category, Event, Severity, notify
@@ -51,7 +51,7 @@ class Services:
 
     async def reader(self) -> GitHubClient:
         if self._reader is None:
-            cred = resolve_credential(self.settings.github_auth_mode, os.environ)
+            cred = resolve_read_credential(self.settings.github_auth_mode, os.environ)
             self._reader = await self._stack.enter_async_context(GitHubClient(
                 cred, self.settings.github_api_url, self.settings.http_timeout_s))
         return self._reader
@@ -575,7 +575,8 @@ def _alert_failure(settings: Settings, db: Database, job: ClaimedJob, exc: Excep
             isinstance(exc, GitHubError) and not isinstance(exc, RateLimitExhausted)
             and exc.status in (401, 403) and "rate limit" not in str(exc).lower()):
         event = Event(Category.GITHUB_AUTH, Severity.ERROR, "GitHub authentication failed",
-                      f"{text}. Run `gh auth status` and `gh auth login` if it expired.",
+                      f"{text}. Check your configured GitHub token "
+                      "(NEXUS_GITHUB_READ_TOKEN for metadata reads or writer credentials).",
                       source="github", dedupe_key="github-auth")
     elif isinstance(exc, (RoutingFailure, ProviderError)):
         quota = "429" in text or "quota" in text.lower() or "rate" in text.lower()

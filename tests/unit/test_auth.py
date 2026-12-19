@@ -2,7 +2,13 @@ import subprocess
 
 import pytest
 
-from nexus.github.auth import AuthMode, CredentialError, resolve_credential
+from nexus.github.auth import (
+    AuthMode,
+    CredentialError,
+    resolve_clone_credential,
+    resolve_credential,
+    resolve_read_credential,
+)
 from tests.conftest import FAKE_TOKEN
 
 
@@ -51,3 +57,112 @@ def test_token_never_in_repr_or_str() -> None:
     assert FAKE_TOKEN not in repr(cred)
     assert FAKE_TOKEN not in str(cred)
     assert FAKE_TOKEN not in f"{cred}"
+
+
+def test_resolve_credential_rejects_unknown_mode() -> None:
+    def fail_runner(args: list[str]) -> subprocess.CompletedProcess[str]:
+        raise AssertionError(f"runner must not be called: {args}")
+
+    with pytest.raises(CredentialError, match="unsupported"):
+        resolve_credential("bogus", {"GH_TOKEN": FAKE_TOKEN}, fail_runner)
+
+
+def test_resolve_credential_ignores_clone_and_read_only_tokens() -> None:
+    cred = resolve_credential(
+        "auto",
+        {
+            "NEXUS_GITHUB_CLONE_TOKEN": FAKE_TOKEN,
+            "NEXUS_GITHUB_READ_TOKEN": FAKE_TOKEN,
+        },
+        runner_returning(1, ""),
+    )
+    assert cred.mode is AuthMode.ANONYMOUS
+    assert not cred.authenticated
+
+
+def test_resolve_clone_credential_accepts_only_clone_token_in_auto_mode() -> None:
+    def fail_runner(args: list[str]) -> subprocess.CompletedProcess[str]:
+        raise AssertionError(f"gh auth token must never be called for clone: {args}")
+
+    cred = resolve_clone_credential(
+        "auto",
+        {"NEXUS_GITHUB_CLONE_TOKEN": f"  {FAKE_TOKEN}  "},
+        fail_runner,
+    )
+    assert cred.mode is AuthMode.ENV_TOKEN
+    assert cred.authenticated
+    assert cred.secret_value() == FAKE_TOKEN
+
+
+@pytest.mark.parametrize("env_map", [
+    {},
+    {"NEXUS_GITHUB_CLONE_TOKEN": "   "},
+    {"NEXUS_GITHUB_TOKEN": FAKE_TOKEN, "GH_TOKEN": FAKE_TOKEN, "GITHUB_TOKEN": FAKE_TOKEN},
+    {"NEXUS_GITHUB_READ_TOKEN": FAKE_TOKEN},
+])
+def test_resolve_clone_credential_fails_closed_without_clone_token(
+    env_map: dict[str, str],
+) -> None:
+    def fail_runner(args: list[str]) -> subprocess.CompletedProcess[str]:
+        raise AssertionError(f"gh auth token must never be called for clone: {args}")
+
+    with pytest.raises(CredentialError, match="NEXUS_GITHUB_CLONE_TOKEN"):
+        resolve_clone_credential("auto", env_map, fail_runner)
+
+
+@pytest.mark.parametrize("bad_mode", ["gh_cli", "anonymous", "github_app", "unknown", ""])
+def test_resolve_clone_credential_rejects_unsupported_modes_and_never_calls_gh(
+    bad_mode: str,
+) -> None:
+    def fail_runner(args: list[str]) -> subprocess.CompletedProcess[str]:
+        raise AssertionError(f"gh auth token must never be called for clone: {args}")
+
+    with pytest.raises(CredentialError):
+        resolve_clone_credential(
+            bad_mode,
+            {"NEXUS_GITHUB_CLONE_TOKEN": FAKE_TOKEN, "GH_TOKEN": FAKE_TOKEN},
+            fail_runner,
+        )
+
+
+def test_resolve_read_credential_accepts_only_explicit_read_token() -> None:
+    def fail_runner(args: list[str]) -> subprocess.CompletedProcess[str]:
+        raise AssertionError(f"gh auth token must never be called for metadata reads: {args}")
+
+    cred = resolve_read_credential(
+        "auto",
+        {"NEXUS_GITHUB_READ_TOKEN": f"  {FAKE_TOKEN}  "},
+        fail_runner,
+    )
+    assert cred.mode is AuthMode.ENV_TOKEN
+    assert cred.authenticated
+    assert cred.headers() == {"Authorization": f"Bearer {FAKE_TOKEN}"}
+
+
+@pytest.mark.parametrize("env_map", [
+    {},
+    {"NEXUS_GITHUB_READ_TOKEN": "  \t "},
+    {"NEXUS_GITHUB_CLONE_TOKEN": FAKE_TOKEN},
+    {"NEXUS_GITHUB_TOKEN": FAKE_TOKEN, "GH_TOKEN": FAKE_TOKEN, "GITHUB_TOKEN": FAKE_TOKEN},
+])
+def test_resolve_read_credential_fails_closed_and_ignores_clone_or_write_tokens(
+    env_map: dict[str, str],
+) -> None:
+    def fail_runner(args: list[str]) -> subprocess.CompletedProcess[str]:
+        raise AssertionError(f"gh auth token must never be called for metadata reads: {args}")
+
+    with pytest.raises(CredentialError, match="NEXUS_GITHUB_READ_TOKEN"):
+        resolve_read_credential("auto", env_map, fail_runner)
+
+
+@pytest.mark.parametrize("bad_mode", ["gh_cli", "anonymous", "github_app", "unknown", ""])
+def test_resolve_read_credential_rejects_unsupported_modes(bad_mode: str) -> None:
+    def fail_runner(args: list[str]) -> subprocess.CompletedProcess[str]:
+        raise AssertionError(f"gh auth token must never be called for metadata reads: {args}")
+
+    with pytest.raises(CredentialError):
+        resolve_read_credential(
+            bad_mode,
+            {"NEXUS_GITHUB_READ_TOKEN": FAKE_TOKEN, "GH_TOKEN": FAKE_TOKEN},
+            fail_runner,
+        )

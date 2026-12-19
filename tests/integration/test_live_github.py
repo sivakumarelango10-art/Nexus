@@ -6,7 +6,7 @@ import pytest
 
 from nexus.config import Settings
 from nexus.db.session import Database
-from nexus.github.auth import resolve_credential
+from nexus.github.auth import resolve_read_credential
 from nexus.github.client import GitHubClient
 from nexus.inventory.service import run_discovery
 
@@ -17,7 +17,7 @@ async def test_live_list_only_discovery(tmp_path) -> None:  # type: ignore[no-un
     settings = Settings.load()
     db = Database(f"sqlite:///{(tmp_path / 'live.db').as_posix()}")
     db.create_all()
-    cred = resolve_credential(settings.github_auth_mode, os.environ)
+    cred = resolve_read_credential(settings.github_auth_mode, os.environ)
     async with GitHubClient(cred, settings.github_api_url) as client:
         result = await run_discovery(db, client, settings.github_owner, enrich=False)
     db.dispose()
