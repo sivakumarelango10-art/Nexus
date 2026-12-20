@@ -683,6 +683,8 @@ def test_all_notification_channels_isolated_and_secret_safe(
         lambda name: fake_smtp_pw if name == channels_mod.SMTP_PASSWORD else fake_tg_tok,
     )
     monkeypatch.setenv("NEXUS_GITHUB_TOKEN", FAKE_TOKEN)
+    # Desktop notifications are Windows-only; simulate that platform in this isolated test.
+    monkeypatch.setattr(channels_mod.sys, "platform", "win32")
 
     seen: dict[str, Any] = {"desktop_env": None, "smtp_sent": None, "tg_url": None}
 
