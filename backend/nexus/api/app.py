@@ -16,7 +16,7 @@ from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import or_, select
 
@@ -321,6 +321,24 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
             database.dispose()
 
     app = FastAPI(title="NEXUS AI", version=__version__, lifespan=lifespan)
+    allowed_api_hosts = {
+        "127.0.0.1", "localhost", "::1", "[::1]", "testserver",
+        settings.api_host.strip().lower(),
+    }
+
+    @app.middleware("http")
+    async def reject_dns_rebinding(request: Request, call_next: Callable[..., Any]) -> Any:
+        raw_host = (request.headers.get("host") or "").strip().lower()
+        if raw_host:
+            host_only = (
+                raw_host[: raw_host.index("]") + 1]
+                if raw_host.startswith("[") and "]" in raw_host
+                else raw_host.split(":", 1)[0]
+            )
+            if host_only not in allowed_api_hosts:
+                return JSONResponse(status_code=403, content={"detail": "host not allowed"})
+        return await call_next(request)
+
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],

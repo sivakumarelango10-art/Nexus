@@ -663,12 +663,31 @@ def java_steps(project: JavaProject, *, image: str = JAVA_IMAGE) -> list[ScanSte
     d = shlex.quote(label)
     group = f"java:{label}"
     m2 = "/work/.nexus/m2"
-    mvn = f"mvn -B -Dmaven.repo.local={m2} -Duser.home=/tmp"
+    mvn_env = f"MAVEN_CONFIG={m2}"
+    mvn = f"{mvn_env} mvn -B -Dmaven.repo.local={m2} -Duser.home=/tmp"
+    deps_cmd = f"mkdir -p {m2} && cd {d} && {mvn} -q dependency:go-offline"
+    if project.has_tests:
+        # `dependency:go-offline` omits Surefire's dynamically selected JUnit provider JARs;
+        # prefetch the matching provider version found in /work/.nexus/m2 without compiling or
+        # executing repository code while network access is enabled.
+        deps_cmd += (
+            f" && sf_ver=$(ls {m2}/org/apache/maven/plugins/maven-surefire-plugin "
+            "2>/dev/null | grep -E '^[0-9]' | sort -V | tail -n 1)"
+            ' && if [ -n "$sf_ver" ]; then'
+            f' if [ -d {m2}/junit/junit ]; then'
+            f' {mvn} -q org.apache.maven.plugins:maven-dependency-plugin:get'
+            ' -Dartifact="org.apache.maven.surefire:surefire-junit4:${sf_ver}:jar"'
+            " -Dtransitive=true; fi;"
+            f' if [ -d {m2}/org/junit/platform ] || [ -d {m2}/org/junit/jupiter ]; then'
+            f' {mvn} -q org.apache.maven.plugins:maven-dependency-plugin:get'
+            ' -Dartifact="org.apache.maven.surefire:surefire-junit-platform:${sf_ver}:jar"'
+            " -Dtransitive=true; fi; fi"
+        )
     steps = [
         ScanStep(
             f"java-deps:{label}",
             image,
-            f"mkdir -p {m2} && cd {d} && {mvn} -q dependency:go-offline",
+            deps_cmd,
             network=True,
             required=True,
             group=group,
@@ -751,6 +770,12 @@ def parse_java_compile(step: StepResult, project: str) -> list[Finding]:
     return out
 
 
+_JAVA_OFFLINE_ARTIFACT = re.compile(
+    r"Cannot access .+ in offline mode|has not been downloaded from it before",
+    re.IGNORECASE,
+)
+
+
 def parse_java_test(step: StepResult, project: str) -> list[Finding]:
     if step.ok:
         return []
@@ -760,6 +785,12 @@ def parse_java_test(step: StepResult, project: str) -> list[Finding]:
             "Java test suite exceeded the sandbox time limit", project or None,
         )]
     text = step.stdout + "\n" + step.stderr
+    if _JAVA_OFFLINE_ARTIFACT.search(text):
+        return [Finding(
+            "java-test", "offline-artifact-missing", "low", "info", "environment",
+            _msg(f"Maven test provider or artifact missing offline: {_tail(step)}"),
+            project or None,
+        )]
     out: list[Finding] = []
     for m in _JAVA_TEST_FAIL.finditer(text):
         out.append(Finding(

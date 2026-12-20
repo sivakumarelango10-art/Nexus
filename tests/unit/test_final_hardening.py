@@ -382,11 +382,27 @@ def test_java_maven_sandbox_pass_and_failed_compile_or_test(tmp_path: Path) -> N
         "",
     )
     assert len(tf) == 1 and tf[0].rule == "test-failure"
+    tf_off = parse_java_test(
+        StepResult(
+            "java-test:.",
+            1,
+            "Cannot access central (https://repo.maven.apache.org/maven2) in offline mode",
+            "",
+            False,
+            0.2,
+            False,
+        ),
+        "",
+    )
+    assert len(tf_off) == 1 and tf_off[0].rule == "offline-artifact-missing"
     cf = parse_java_compile(
         StepResult("java-compile:.", 1, "BUILD FAILURE", "", False, 0.2, False), ""
     )
     assert cf and cf[0].rule == "compile-error"
-    assert java_steps(build_profile(repo).java_projects[0])
+    built_steps = java_steps(build_profile(repo).java_projects[0])
+    assert built_steps and "MAVEN_CONFIG=/work/.nexus/m2" in built_steps[0].script
+    assert "surefire-junit4" in built_steps[0].script
+    assert "surefire-junit-platform" in built_steps[0].script
     assert static_java_findings(repo, build_profile(repo).java_projects[0]) == []
 
 
@@ -767,3 +783,25 @@ def test_all_notification_channels_isolated_and_secret_safe(
     assert fake_tg_tok not in (by_ch["telegram"].last_error or "")
     assert fake_smtp_pw not in (by_ch["email"].last_error or "")
     assert deliver_pending(db, settings, channels=ch, now=now + timedelta(minutes=10))["sent"] == 1
+
+
+def test_api_rejects_dns_rebinding_host_header(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from nexus.api.app import create_app
+
+    settings = _settings(tmp_path)
+    db = Database(settings.database_url)
+    db.create_all()
+    try:
+        app = create_app(settings, db, health_interval_s=0)
+        with TestClient(app) as client:
+            assert client.get("/api/health").status_code == 200
+            assert client.get("/api/health", headers={"Host": "127.0.0.1:8765"}).status_code == 200
+            assert client.get("/api/health", headers={"Host": "localhost:8765"}).status_code == 200
+            assert client.get("/api/health", headers={"Host": "[::1]:8765"}).status_code == 200
+            bad = client.get("/api/health", headers={"Host": "evil.example"})
+            assert bad.status_code == 403
+            assert bad.json()["detail"] == "host not allowed"
+    finally:
+        db.dispose()

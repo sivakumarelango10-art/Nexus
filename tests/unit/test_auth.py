@@ -270,7 +270,11 @@ def test_resolve_write_credential_rejects_unsupported_modes(bad_mode: str) -> No
         )
 
 
-def test_scoped_credentials_reject_cross_boundary_clients(tmp_path) -> None:  # type: ignore[no-untyped-def]
+def test_scoped_credentials_reject_cross_boundary_clients(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
     from nexus.core.policy import PolicyViolation, WritePolicy
     from nexus.db.session import Database
     from nexus.github.auth import GitHubCredential
@@ -278,6 +282,13 @@ def test_scoped_credentials_reject_cross_boundary_clients(tmp_path) -> None:  # 
     from nexus.github.writer import GitHubWriter
     from nexus.workspace import clones
     from tests.unit.test_repair import settings_for
+
+    # Force low disk space so tests stay host-independent and prove credential checks run first.
+    monkeypatch.setattr(
+        clones.shutil,
+        "disk_usage",
+        lambda _path: SimpleNamespace(total=10 * 1024**3, used=9 * 1024**3, free=1 * 1024**3),
+    )
 
     settings = settings_for(tmp_path)
     db = Database(settings.database_url)
@@ -300,16 +311,29 @@ def test_scoped_credentials_reject_cross_boundary_clients(tmp_path) -> None:  # 
             with pytest.raises(ReadOnlyViolation):
                 GitHubClient(bad_reader_cred)
 
+        ws = tmp_path / "ws"
         for bad_clone_cred in (read_cred, write_cred, gh_cli_cred, untagged_cred):
             with pytest.raises(clones.CloneError, match="clone token credential"):
                 clones.ensure_clone(
-                    tmp_path / "ws",
+                    ws,
                     "sivakumarelango10-art/app",
                     "main",
                     10,
                     500,
                     credential=bad_clone_cred,
                 )
+        assert not (ws / "repositories").exists()
+
+        # Valid clone credentials still enforce the minimum disk-space requirement.
+        with pytest.raises(clones.CloneError, match=r"only 1\.0 GB free; need 5\.0 GB to clone"):
+            clones.ensure_clone(
+                ws,
+                "sivakumarelango10-art/app",
+                "main",
+                10,
+                500,
+                credential=clone_cred,
+            )
     finally:
         db.dispose()
 

@@ -929,9 +929,11 @@ def test_m06_commit_prefix_and_documentation_only_verification(
 
 # ------------------------------------------------------------------ L-01: Untagged Rejections
 def test_l01_untagged_legacy_credentials_fail_closed_at_every_boundary(
-    tmp_path: Path, db: Database
+    tmp_path: Path, db: Database, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Untagged GitHubCredential / resolve_credential() fail at Client, Writer, and Clone."""
+    from types import SimpleNamespace
+
     legacy = resolve_credential("auto", {"GH_TOKEN": FAKE_TOKEN})
     assert legacy.purpose is None and legacy.authenticated is True
 
@@ -942,6 +944,11 @@ def test_l01_untagged_legacy_credentials_fail_closed_at_every_boundary(
     with pytest.raises(PolicyViolation, match="untagged"):
         GitHubWriter(legacy, policy, db)
 
+    monkeypatch.setattr(
+        clones.shutil,
+        "disk_usage",
+        lambda _path: SimpleNamespace(total=10 * 1024**3, used=9 * 1024**3, free=1 * 1024**3),
+    )
     with pytest.raises(clones.CloneError, match="untagged"):
         clones.ensure_clone(tmp_path / "ws", APP, "main", 5, 100, credential=legacy)
 

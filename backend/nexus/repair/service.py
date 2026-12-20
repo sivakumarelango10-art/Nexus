@@ -643,10 +643,12 @@ async def develop_improvement_patch(
     job_dir: Path,
     attempt: int,
     feedback: str | None,
+    ignore_job_ids: Iterable[int] = (),
 ) -> tuple[PatchResult, Proposal]:
     """Developer step for improvements: edit only in isolated job_dir and reject trivial diffs."""
     from nexus.repair.improvements import (
         ImprovementCandidate,
+        has_duplicate_patch,
         propose_improvement_edits,
         validate_meaningful_improvement_diff,
     )
@@ -672,6 +674,11 @@ async def develop_improvement_patch(
     meaningful, reject_reasons = validate_meaningful_improvement_diff(patch, candidate)
     if not meaningful:
         raise EditError("; ".join(reject_reasons[:4]))
+    dup_patch, dup_reason = has_duplicate_patch(
+        db, ctx.repo_id, patch, ignore_job_ids=(job_id, *ignore_job_ids)
+    )
+    if dup_patch:
+        raise EditError(dup_reason or "duplicate patch already exists in repository history")
     risk = classify_changes(patch.changes)
     combined_explanation = (
         f"{explanation} (Benefit: {candidate.expected_benefit})"
@@ -1082,6 +1089,7 @@ async def improve_repository(
                     settings, db, ctx, job_id,
                     router=router, clone_path=clone_path, job_dir=job_dir,
                     attempt=attempt, feedback=feedback,
+                    ignore_job_ids=ignore_job_ids,
                 )
             except EditError as exc:
                 rejected_meaningless = True

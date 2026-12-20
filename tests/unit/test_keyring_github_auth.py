@@ -126,6 +126,14 @@ def test_role_tokens_resolve_from_keyring_with_env_precedence_and_purpose_isolat
             GitHubWriter(r_cred, policy, db)
         with pytest.raises(PolicyViolation):
             GitHubWriter(c_cred, policy, db)
+        # Force insufficient disk space to keep test deterministic and verify ordering.
+        from types import SimpleNamespace
+
+        monkeypatch.setattr(
+            clones.shutil,
+            "disk_usage",
+            lambda _path: SimpleNamespace(total=10 * 1024**3, used=9 * 1024**3, free=1 * 1024**3),
+        )
         with pytest.raises(clones.CloneError, match="clone token credential"):
             clones.ensure_clone(
                 tmp_path / "ws", f"{OWNER}/app", "main", 5, 100, credential=r_cred

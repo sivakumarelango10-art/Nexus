@@ -19,11 +19,19 @@ from nexus import audit
 from nexus.ai.models import AIRequest
 from nexus.ai.router import AIRouter
 from nexus.ai.structured import generate_json
-from nexus.autonomy.approvals import recently_rejected
+from nexus.autonomy.approvals import REJECTION_MEMORY_DAYS, recently_rejected
 from nexus.config import Settings
 from nexus.core.policy import FileChange, WritePolicy
 from nexus.core.policy.autonomy import HARD_MAX_FILES, HARD_MAX_LINES
-from nexus.db.models import AgentGoal, Job, RepairJob, Repository, RepositoryScan, ScanFinding
+from nexus.db.models import (
+    AgentGoal,
+    Approval,
+    Job,
+    RepairJob,
+    Repository,
+    RepositoryScan,
+    ScanFinding,
+)
 from nexus.db.session import Database
 from nexus.intelligence.profile import build_profile
 from nexus.redaction import redact
@@ -145,6 +153,53 @@ _TEST_DEF_RE = re.compile(r"\bdef test_[A-Za-z0-9_]+\s*\(|\b(?:it|test)\s*\(")
 _SELF_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\1$")
 _MD_PREFIX_RE = re.compile(r"^(?:[#\-*+>`]|\d+\.)+")
 _HTML_COMMENT_RE = re.compile(r"^<!--.*-->$")
+_IN_FLIGHT_OR_DONE_STATUSES = (
+    "generating",
+    "verifying",
+    "proposed",
+    "branch_pushed",
+    "awaiting_approval",
+    "pr_opened",
+    "merged",
+    "blocked",
+    "uncertain",
+)
+_SEMANTIC_STOPWORDS = frozenset({
+    "a", "an", "the", "for", "of", "with", "to", "in", "on", "at", "by", "from", "into", "onto",
+    "and", "or", "as", "is", "are", "be", "this", "that", "these", "those", "it", "its", "via",
+    "over", "under", "about", "when", "where", "while", "against", "without", "using", "use",
+    "add", "added", "adding", "create", "created", "write", "implement", "ensure", "verify",
+    "check", "checks", "handle", "handling", "improve", "improved", "improving", "improvement",
+    "update", "updated", "fix", "fixed", "refactor", "refactored", "test", "tests", "testing",
+    "unit", "case", "cases", "coverage", "cover", "covers", "covering", "suite", "spec",
+    "function", "func", "method", "module", "file", "class", "code", "helper", "behavior",
+    "behaviour", "robustness", "robust", "input", "inputs", "value", "values", "number",
+    "numbers", "item", "items", "result", "results", "properly", "correctly", "safely",
+    "missing", "new", "existing", "basic", "simple", "extra", "more", "better", "note", "notes",
+    "section", "entry", "support", "prevent", "avoid", "make", "give", "keep",
+})
+_DOC_CATEGORY_WORDS = frozenset({"doc", "docs", "document", "documentation", "guide", "readme"})
+_BRANCH_SLUG_RE = re.compile(r"^nexus/(?:improve|fix)/(.+)-([0-9a-f]{8})-\d+$", re.I)
+_ADDED_SYMBOL_PATTERNS = (
+    re.compile(r"^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("),
+    re.compile(r"^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)\s*[:(]"),
+    re.compile(r"^\s*(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\("),
+    re.compile(r"^\s*(?:export\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)\b"),
+    re.compile(
+        r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*="
+        r"\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>"
+    ),
+    re.compile(r"^\s*(?:func|fn)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("),
+    re.compile(r"""^\s*(?:it|test)\s*\(\s*['"]([^'"]{3,120})['"]"""),
+)
+_IMPORT_OR_TRIVIAL_LINE_RE = re.compile(
+    r"^(?:import\s+\S+|from\s+\S+\s+import\s+.+|export\s+\{.*\}|pass|return|break|continue|"
+    r"[{}\[\](),:;]+)$"
+)
+_SEMANTIC_MIN_JACCARD = 0.70
+_SEMANTIC_CROSS_CAT_JACCARD = 0.80
+_SEMANTIC_CROSS_SCOPE_JACCARD = 0.85
+_PRIOR_JOB_LOOKBACK = 200
 
 _SELECTION_SYSTEM = (
     "You are a careful senior engineer evaluating a repository after defect scanning. "
@@ -198,6 +253,183 @@ class ImprovementCandidate:
 
 def _slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:48] or "improve"
+
+
+def _stem_token(tok: str) -> str:
+    """Normalize simple English plural/tense inflections without collapsing unrelated words."""
+    if len(tok) >= 5 and tok.endswith("ies"):
+        return f"{tok[:-3]}y"
+    if len(tok) >= 5 and tok.endswith("ied"):
+        return f"{tok[:-3]}y"
+    if len(tok) >= 5 and tok.endswith(("ches", "shes", "xes", "zes", "ses")):
+        return tok[:-2]
+    if len(tok) >= 5 and tok.endswith("s") and not tok.endswith(("ss", "us", "is", "os")):
+        return tok[:-1]
+    return tok
+
+
+def _path_stem_tokens(path: str | None) -> frozenset[str]:
+    if not path:
+        return frozenset()
+    stem = Path(path.replace("\\", "/")).stem.lower()
+    raw = re.split(r"[^a-z0-9]+", stem)
+    out = {_stem_token(t) for t in raw if len(t) >= 3 and t not in ("test", "tests", "spec")}
+    return frozenset(out)
+
+
+def _semantic_tokens(
+    text: str,
+    *,
+    category: str = "",
+    target_path: str | None = None,
+    ordered: bool = False,
+) -> list[str]:
+    """Extract normalized, behavior-bearing tokens (lowercased, split, stemmed, stopword-free)."""
+    split = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
+    raw = re.findall(r"[a-z0-9]+", split.lower())
+    drop = set(_SEMANTIC_STOPWORDS)
+    if category.strip().lower() == "documentation":
+        drop.update(_DOC_CATEGORY_WORDS)
+    elif target_path and target_path.lower().endswith("readme.md"):
+        drop.add("readme")
+    drop.update(_path_stem_tokens(target_path))
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for part in raw:
+        if len(part) < 2 and not part.isdigit():
+            continue
+        stemmed = _stem_token(part)
+        if part in drop or stemmed in drop:
+            continue
+        if ordered or stemmed not in seen:
+            tokens.append(stemmed)
+            seen.add(stemmed)
+    return tokens
+
+
+def _semantic_token_match(
+    cand_tokens: frozenset[str],
+    prior_tokens: frozenset[str],
+    *,
+    same_scope: bool,
+    same_category: bool,
+    truncated_last: str | None = None,
+) -> bool:
+    """Return True when two behavior token sets represent substantially the same improvement."""
+    if not cand_tokens or not prior_tokens:
+        return False
+    matched_prior: set[str] = set()
+    matched_cand: set[str] = set()
+    for p in prior_tokens:
+        if p in cand_tokens:
+            matched_prior.add(p)
+            matched_cand.add(p)
+        elif truncated_last and p == truncated_last and len(p) >= 4:
+            hit = next((c for c in cand_tokens if c not in matched_cand and c.startswith(p)), None)
+            if hit is not None:
+                matched_prior.add(p)
+                matched_cand.add(hit)
+    matched = len(matched_prior)
+    if matched == 0:
+        return False
+    union_size = len(cand_tokens) + len(prior_tokens) - matched
+    jaccard = matched / union_size if union_size else 0.0
+    if same_scope and same_category:
+        if matched == len(cand_tokens) == len(prior_tokens):
+            return True
+        if matched >= 2 and jaccard >= _SEMANTIC_MIN_JACCARD:
+            return True
+        # Catch shorter reworded proposals that narrow onto an already-covered behavior
+        # (e.g. "Add test for negative numbers" vs "Add test for average with negative numbers").
+        return len(cand_tokens) == 1 and len(prior_tokens) == 2 and matched == 1
+    if same_scope:
+        return matched >= 2 and jaccard >= _SEMANTIC_CROSS_CAT_JACCARD
+    return same_category and matched >= 2 and jaccard >= _SEMANTIC_CROSS_SCOPE_JACCARD
+
+
+def _is_test_symbol(name: str) -> bool:
+    low = name.strip().lower()
+    return low.startswith("test_") or low.endswith("_test") or " " in low
+
+
+def extract_added_symbols(diff: str, target_path: str | None = None) -> dict[str, set[str]]:
+    """Parse a unified diff and return newly added symbol/test names per file path."""
+    added: dict[str, set[str]] = {}
+    removed: dict[str, set[str]] = {}
+    cur = ""
+    norm_filter = _normalize_rel(target_path) if target_path else ""
+    for line in diff.splitlines():
+        if line.startswith("+++ b/"):
+            cur = _normalize_rel(line[6:])
+            continue
+        if line.startswith(("--- ", "@@ ")):
+            continue
+        if not cur or (norm_filter and cur != norm_filter):
+            continue
+        if line.startswith("+") and not line.startswith("+++"):
+            body = line[1:]
+            for pat in _ADDED_SYMBOL_PATTERNS:
+                m = pat.match(body)
+                if m:
+                    added.setdefault(cur, set()).add(m.group(1).strip())
+                    break
+        elif line.startswith("-") and not line.startswith("---"):
+            body = line[1:]
+            for pat in _ADDED_SYMBOL_PATTERNS:
+                m = pat.match(body)
+                if m:
+                    removed.setdefault(cur, set()).add(m.group(1).strip())
+                    break
+    return {
+        fp: names - removed.get(fp, set())
+        for fp, names in added.items()
+        if names - removed.get(fp, set())
+    }
+
+
+def _extract_substantive_added_lines(diff: str) -> dict[str, set[str]]:
+    """Collect normalized substantive body lines (excluding comments, imports, and def headers)."""
+    raw_by_file: dict[str, list[tuple[str, str]]] = {}
+    cur = ""
+    for line in diff.splitlines():
+        if line.startswith("+++ b/"):
+            cur = _normalize_rel(line[6:])
+            continue
+        if line.startswith(("--- ", "@@ ")):
+            continue
+        if cur and line.startswith("+") and not line.startswith("+++"):
+            raw_by_file.setdefault(cur, []).append((cur, line[1:]))
+    out: dict[str, set[str]] = {}
+    for fp, pairs in raw_by_file.items():
+        cleaned = _strip_comments_and_docstrings(pairs)
+        norm_set: set[str] = set()
+        for _p, text in cleaned:
+            s = re.sub(r"\s+", " ", text.strip())
+            if (
+                len(s) < 6
+                or _IMPORT_OR_TRIVIAL_LINE_RE.match(s)
+                or any(pat.match(s) for pat in _ADDED_SYMBOL_PATTERNS)
+            ):
+                continue
+            norm_set.add(s)
+        if norm_set:
+            out[fp] = norm_set
+    return out
+
+
+def _branch_semantic_info(branch: str) -> tuple[str | None, list[str], str | None]:
+    """Parse ``nexus/improve/<slug>-<8hex>-<jobid>`` into hash, slug tokens, and truncation."""
+    br_low = branch.strip().lower()
+    m = _BRANCH_SLUG_RE.match(br_low)
+    if not m:
+        return None, [], None
+    slug_part, short_hash = m.group(1), m.group(2)
+    raw_parts = [p for p in slug_part.split("-") if p]
+    truncated_last: str | None = None
+    if len(slug_part) >= 28 and raw_parts and len(raw_parts[-1]) >= 4:
+        truncated_last = _stem_token(raw_parts[-1])
+    toks = _semantic_tokens(" ".join(raw_parts))
+    return short_hash, toks, truncated_last
 
 
 def make_subject_key(category: str, target_path: str, title: str) -> str:
@@ -282,6 +514,8 @@ def inspect_repository_signals(
     head_sha: str | None = None,
     *,
     ignore_job_ids: Collection[int] = (),
+    remote_open_branches: Collection[str] = (),
+    remote_open_pr_heads: Collection[str] = (),
 ) -> dict[str, Any]:
     """Collect structured findings, TODOs, test/doc gaps, quality cues, and prior job history."""
     profile = build_profile(root)
@@ -413,13 +647,24 @@ def inspect_repository_signals(
             ):
                 if job.id in ignored:
                     continue
+                gate = dict(job.gate or {})
+                added_syms = extract_added_symbols(job.diff or "")
+                sym_summary = [
+                    f"{fp}:{sym}"
+                    for fp, syms in sorted(added_syms.items())
+                    for sym in sorted(syms)
+                ][:8]
                 prior_jobs.append({
                     "id": job.id,
                     "kind": job.job_kind or "defect",
+                    "category": gate.get("category"),
+                    "title": gate.get("title"),
+                    "target_path": gate.get("target_path"),
                     "subject_key": job.subject_key,
                     "status": job.status,
                     "base_sha": job.base_sha,
                     "branch": job.branch,
+                    "added_symbols": sym_summary,
                     "explanation": redact(job.explanation or "")[:140],
                 })
 
@@ -455,6 +700,8 @@ def inspect_repository_signals(
         "documentation": doc_cues[:8],
         "existing_findings": existing_findings,
         "prior_jobs": prior_jobs,
+        "remote_open_branches": list(remote_open_branches)[:20],
+        "remote_open_pr_heads": list(remote_open_pr_heads)[:20],
         "candidate_files": candidate_files,
         "all_paths": rel_paths,
     }
@@ -533,53 +780,195 @@ def has_prior_or_duplicate_work(
     head_sha: str,
     subject_key: str,
     *,
+    category: str | None = None,
     target_path: str | None = None,
     title: str | None = None,
+    benefit: str | None = None,
+    scope_paths: Collection[str] = (),
     ignore_job_ids: Collection[int] = (),
     remote_open_branches: Collection[str] = (),
     remote_open_pr_heads: Collection[str] = (),
 ) -> tuple[bool, str | None]:
-    """Check active/completed/rejected RepairJobs and Approvals to avoid duplicate work."""
+    """Check active/completed/rejected RepairJobs, Approvals, and remote refs for duplicates.
+
+    Uses deterministic exact-key, normalized scope/category/token-set overlap, branch-slug
+    prefix matching, and added-symbol context so reworded proposals cannot bypass deduplication.
+    """
     if recently_rejected(db, "open_pr", full_name, subject_key):
         return True, "similar improvement proposal was recently rejected by the owner"
+    norm_cat = (category or "").strip().lower()
     norm_title = _slug(title or "") if title else ""
     norm_target = _normalize_rel(target_path or "") if target_path else ""
-    in_flight_or_done = (
-        "generating",
-        "verifying",
-        "proposed",
-        "branch_pushed",
-        "awaiting_approval",
-        "pr_opened",
-        "merged",
-        "blocked",
-        "uncertain",
+    norm_scope = {p for p in (norm_target, *(_normalize_rel(x) for x in scope_paths)) if p}
+    cand_title_toks = frozenset(
+        _semantic_tokens(title or "", category=norm_cat, target_path=norm_target)
     )
+    cand_full_toks = frozenset(
+        _semantic_tokens(
+            f"{title or ''} {benefit or ''}", category=norm_cat, target_path=norm_target
+        )
+    )
+
+    since = datetime.now(UTC) - timedelta(days=REJECTION_MEMORY_DAYS)
     with db.session() as s:
         jobs = list(
             s.scalars(
                 select(RepairJob)
                 .where(RepairJob.repository_id == repo_id)
                 .order_by(RepairJob.id.desc())
+                .limit(_PRIOR_JOB_LOOKBACK)
+            )
+        )
+        rejected_approvals = list(
+            s.scalars(
+                select(Approval)
+                .where(
+                    Approval.kind == "open_pr",
+                    Approval.repository == full_name.lower(),
+                    Approval.status == "rejected",
+                    Approval.decided_at >= since,
+                )
+                .order_by(Approval.id.desc())
                 .limit(50)
             )
         )
+
     ignored = set(ignore_job_ids)
+    jobs_by_id = {j.id: j for j in jobs}
+
+    # Check recently rejected open_pr approvals semantically too, so renaming a rejected
+    # proposal cannot bypass rejection memory.
+    for appr in rejected_approvals:
+        if appr.subject_id is not None and appr.subject_id in ignored:
+            continue
+        linked = jobs_by_id.get(appr.subject_id) if appr.subject_id is not None else None
+        linked_gate = dict(linked.gate or {}) if linked else {}
+        appr_target = _normalize_rel(str(linked_gate.get("target_path") or ""))
+        appr_cat = str(linked_gate.get("category") or "").strip().lower()
+        appr_scope = {
+            p
+            for p in (
+                appr_target,
+                *(_normalize_rel(str(x)) for x in (linked_gate.get("scope_paths") or ())),
+            )
+            if p
+        }
+        same_scope = bool(norm_scope and appr_scope and (norm_scope & appr_scope))
+        same_cat = bool(not norm_cat or not appr_cat or norm_cat == appr_cat)
+        appr_text = str(linked_gate.get("title") or appr.title or "")
+        appr_toks = frozenset(
+            _semantic_tokens(appr_text, category=appr_cat or norm_cat, target_path=appr_target)
+        )
+        if _semantic_token_match(
+            cand_title_toks, appr_toks, same_scope=same_scope, same_category=same_cat
+        ):
+            return (
+                True,
+                f"similar improvement proposal was recently rejected (approval #{appr.id})",
+            )
+
     same_target_failures = 0
     for job in jobs:
         if job.id in ignored:
             continue
         gate = dict(job.gate or {})
+        prior_target = _normalize_rel(str(gate.get("target_path") or ""))
+        prior_cat = str(gate.get("category") or "").strip().lower()
+        prior_scope = {
+            p
+            for p in (
+                prior_target,
+                *(_normalize_rel(str(x)) for x in (gate.get("scope_paths") or ())),
+            )
+            if p
+        }
+        # Include files touched in the prior diff so scope matches even when gate metadata is thin.
+        for fp in extract_added_symbols(job.diff or ""):
+            prior_scope.add(fp)
+        for ch in changes_from_diff(job.diff or ""):
+            np = _normalize_rel(ch.path)
+            if np:
+                prior_scope.add(np)
+
+        prior_title = str(gate.get("title") or "")
+        prior_benefit = str(gate.get("expected_benefit") or job.benefit or "")
         same_key = bool(job.subject_key and job.subject_key == subject_key)
-        same_target = bool(
+        same_scope = bool(norm_scope and prior_scope and (norm_scope & prior_scope))
+        same_cat = bool(not norm_cat or not prior_cat or norm_cat == prior_cat)
+        exact_target_title = bool(
             norm_target
-            and gate.get("target_path") == norm_target
-            and (not norm_title or _slug(str(gate.get("title") or "")) == norm_title)
+            and prior_target == norm_target
+            and (not norm_title or _slug(prior_title) == norm_title)
         )
-        if not (same_key or same_target):
+
+        semantic_dup = False
+        if not (same_key or exact_target_title) and cand_title_toks:
+            prior_title_toks = frozenset(
+                _semantic_tokens(
+                    prior_title or job.explanation or "",
+                    category=prior_cat or norm_cat,
+                    target_path=prior_target or norm_target,
+                )
+            )
+            prior_full_toks = frozenset(
+                _semantic_tokens(
+                    f"{prior_title} {prior_benefit}",
+                    category=prior_cat or norm_cat,
+                    target_path=prior_target or norm_target,
+                )
+            )
+            semantic_dup = _semantic_token_match(
+                cand_title_toks,
+                prior_title_toks,
+                same_scope=same_scope,
+                same_category=same_cat,
+            )
+            if (
+                not semantic_dup
+                and same_scope
+                and same_cat
+                and prior_title
+                and _semantic_token_match(
+                    cand_title_toks,
+                    prior_full_toks,
+                    same_scope=True,
+                    same_category=True,
+                )
+            ):
+                # Secondary check: short candidate title matching prior title+benefit tokens
+                # (e.g. prior title omitted the function name while its benefit named it).
+                semantic_dup = True
+            if not semantic_dup and same_scope and same_cat and len(cand_full_toks) >= 2:
+                # Also detect identical added test/function symbols named directly in the title.
+                added_syms = extract_added_symbols(job.diff or "")
+                for fp, syms in added_syms.items():
+                    if fp not in norm_scope:
+                        continue
+                    for sym in syms:
+                        if not _is_test_symbol(sym) and len(sym) < 5:
+                            continue
+                        sym_toks = frozenset(
+                            _semantic_tokens(sym, category=norm_cat, target_path=fp)
+                        )
+                        if sym_toks and _semantic_token_match(
+                            cand_title_toks,
+                            sym_toks,
+                            same_scope=True,
+                            same_category=True,
+                        ):
+                            semantic_dup = True
+                            break
+                    if semantic_dup:
+                        break
+
+        if not (same_key or exact_target_title or semantic_dup):
             continue
-        if job.status in in_flight_or_done:
-            return True, f"duplicate or already completed improvement job #{job.id} ({job.status})"
+        if job.status in _IN_FLIGHT_OR_DONE_STATUSES:
+            kind_note = "semantic duplicate" if semantic_dup and not same_key else "duplicate"
+            return (
+                True,
+                f"{kind_note} or already completed improvement job #{job.id} ({job.status})",
+            )
         if (
             job.base_sha == head_sha
             and job.attempts > 0
@@ -588,15 +977,107 @@ def has_prior_or_duplicate_work(
             same_target_failures += 1
     if same_target_failures >= 2:
         return True, "similar improvement already failed or was rejected on this commit"
+
     short_key = subject_key[:8].lower()
     slug_prefix = f"nexus/improve/{norm_title}-" if len(norm_title) >= 12 else ""
     for br in (*remote_open_branches, *remote_open_pr_heads):
         br_low = br.strip().lower()
-        if br_low.startswith("nexus/") and (
-            f"-{short_key}-" in br_low
-            or (slug_prefix and br_low.startswith(slug_prefix))
-        ):
+        if not br_low.startswith("nexus/"):
+            continue
+        if f"-{short_key}-" in br_low or (slug_prefix and br_low.startswith(slug_prefix)):
             return True, f"duplicate remote branch or open PR already exists ({br})"
+        if cand_title_toks:
+            _br_hash, br_raw_toks, truncated_last = _branch_semantic_info(br_low)
+            br_toks = frozenset(
+                t for t in br_raw_toks if t not in _path_stem_tokens(norm_target)
+            )
+            if br_toks and _semantic_token_match(
+                cand_title_toks,
+                br_toks,
+                same_scope=True,
+                same_category=True,
+                truncated_last=truncated_last,
+            ):
+                return (
+                    True,
+                    f"semantic duplicate remote branch or open PR already exists ({br})",
+                )
+    return False, None
+
+
+def has_duplicate_patch(
+    db: Database,
+    repo_id: int,
+    patch: PatchResult,
+    *,
+    ignore_job_ids: Collection[int] = (),
+) -> tuple[bool, str | None]:
+    """Reject patches that duplicate symbols, test names, or substantive hunks from prior jobs."""
+    if not patch.diff or not patch.diff.strip():
+        return False, None
+    cand_symbols = extract_added_symbols(patch.diff)
+    cand_lines = _extract_substantive_added_lines(patch.diff)
+    if not cand_symbols and not cand_lines:
+        return False, None
+
+    ignored = set(ignore_job_ids)
+    with db.session() as s:
+        jobs = list(
+            s.scalars(
+                select(RepairJob)
+                .where(
+                    RepairJob.repository_id == repo_id,
+                    RepairJob.status.in_(_IN_FLIGHT_OR_DONE_STATUSES),
+                )
+                .order_by(RepairJob.id.desc())
+                .limit(_PRIOR_JOB_LOOKBACK)
+            )
+        )
+
+    for job in jobs:
+        if job.id in ignored or not job.diff:
+            continue
+        prior_symbols = extract_added_symbols(job.diff)
+        for fp, syms in cand_symbols.items():
+            old_syms = prior_symbols.get(fp)
+            if not old_syms:
+                continue
+            exact_hits = sorted(syms & old_syms)
+            if exact_hits:
+                return (
+                    True,
+                    f"duplicate patch adds symbol {exact_hits[0]!r} in {fp} "
+                    f"already introduced by job #{job.id} ({job.status})",
+                )
+            for new_sym in sorted(syms):
+                if not _is_test_symbol(new_sym):
+                    continue
+                new_toks = frozenset(_semantic_tokens(new_sym, target_path=fp))
+                for old_sym in sorted(old_syms):
+                    if not _is_test_symbol(old_sym):
+                        continue
+                    old_toks = frozenset(_semantic_tokens(old_sym, target_path=fp))
+                    if _semantic_token_match(
+                        new_toks, old_toks, same_scope=True, same_category=True
+                    ):
+                        return (
+                            True,
+                            f"duplicate patch adds test {new_sym!r} in {fp} semantically "
+                            f"matching {old_sym!r} from job #{job.id} ({job.status})",
+                        )
+
+        prior_lines = _extract_substantive_added_lines(job.diff)
+        for fp, lines in cand_lines.items():
+            old_lines = prior_lines.get(fp)
+            if not old_lines or len(lines) < 2:
+                continue
+            overlap = len(lines & old_lines)
+            if overlap >= 2 and (overlap / len(lines)) >= 0.80:
+                return (
+                    True,
+                    f"duplicate patch repeats substantive changes in {fp} "
+                    f"already present in job #{job.id} ({job.status})",
+                )
     return False, None
 
 
@@ -617,7 +1098,11 @@ def _selection_prompt(signals: dict[str, Any]) -> str:
         f"Performance cues: {signals['performance'] or 'none'}",
         f"Accessibility cues: {signals['accessibility'] or 'none'}",
         f"Documentation cues: {signals['documentation'] or 'none'}",
-        f"Prior jobs (do not duplicate): {signals['prior_jobs'][:10] or 'none'}",
+        f"Prior jobs (do not duplicate): {signals['prior_jobs'][:12] or 'none'}",
+        f"Open remote NEXUS branches (do not duplicate): "
+        f"{signals.get('remote_open_branches') or 'none'}",
+        f"Open remote NEXUS PR heads (do not duplicate): "
+        f"{signals.get('remote_open_pr_heads') or 'none'}",
     ]
     return (
         "\n".join(summary_lines)
@@ -667,6 +1152,8 @@ async def select_improvement(
         root,
         head_sha=head_sha,
         ignore_job_ids=ignore_job_ids,
+        remote_open_branches=remote_open_branches,
+        remote_open_pr_heads=remote_open_pr_heads,
     )
     if not signals["all_paths"]:
         reason = "repository has no analyzable source or documentation files"
@@ -734,8 +1221,11 @@ async def select_improvement(
         full_name,
         head_sha,
         subject_key,
+        category=category,
         target_path=target_path,
         title=title,
+        benefit=benefit,
+        scope_paths=scope_paths,
         ignore_job_ids=ignore_job_ids,
         remote_open_branches=remote_open_branches,
         remote_open_pr_heads=remote_open_pr_heads,

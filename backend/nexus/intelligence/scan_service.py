@@ -520,6 +520,7 @@ def scan_repository(settings: Settings, db: Database, full_name: str, *, deep: b
     raw_score = health_score(scored) if status in ("succeeded", "partial") else None
     score = capped_health(raw_score, status, coverage)
     report = coverage_report(step_log, status, scored)
+    coverage = float(report["coverage"])
     counts = dict(Counter(f"{f.confidence}:{f.severity}" for f in findings))
 
     with db.session() as s:
