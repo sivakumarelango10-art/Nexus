@@ -51,6 +51,7 @@ class Settings:
     sandbox_cpus: float = 2.0
     sandbox_memory: str = "4g"
     sandbox_timeout_s: int = 900
+    java_image: str = "maven:3.9-eclipse-temurin-21"
     max_repo_size_mb: int = 500
     docker_autostart: bool = True
     docker_start_wait_s: int = 240
@@ -166,6 +167,7 @@ class Settings:
             sandbox_cpus=float(merged.get("NEXUS_SANDBOX_CPUS") or 2),
             sandbox_memory=merged.get("NEXUS_SANDBOX_MEMORY") or "4g",
             sandbox_timeout_s=int(merged.get("NEXUS_SANDBOX_TIMEOUT_S") or 900),
+            java_image=(merged.get("NEXUS_JAVA_IMAGE") or "maven:3.9-eclipse-temurin-21").strip(),
             max_repo_size_mb=int(merged.get("NEXUS_MAX_REPO_SIZE_MB") or 500),
             docker_autostart=_bool(merged.get("NEXUS_DOCKER_AUTOSTART"), True),
             docker_start_wait_s=int(merged.get("NEXUS_DOCKER_START_WAIT_S") or 240),

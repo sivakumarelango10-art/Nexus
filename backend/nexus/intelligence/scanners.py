@@ -10,14 +10,16 @@ Repository-controlled strings (directory names) are always shell-quoted.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 
-from nexus.execution.sandbox import NODE_IMAGE, PYTHON_IMAGE, StepResult
+from nexus.execution.sandbox import JAVA_IMAGE, NODE_IMAGE, PYTHON_IMAGE, StepResult
 from nexus.intelligence.findings import Finding
-from nexus.intelligence.profile import NodeProject, PythonProject
+from nexus.intelligence.profile import JavaProject, NodeProject, PythonProject
 from nexus.redaction import redact
 
 MAX_FINDINGS_PER_TOOL = 200
@@ -550,6 +552,252 @@ def parse_node_build(step: StepResult, project: str) -> list[Finding]:
         return []
     return [Finding("node-build", "build-failure", "high", "probable", "build",
                     _msg(f"build failed in offline sandbox: {_tail(step)}"), project or None)]
+
+
+# ================================================================================= Java
+_JAVA_STATIC_RULES: tuple[tuple[str, str, str, re.Pattern[str], str], ...] = (
+    (
+        "java-runtime-exec",
+        "high",
+        "probable",
+        re.compile(r"\bRuntime\.getRuntime\(\)\.exec\s*\(|\bnew\s+ProcessBuilder\s*\("),
+        "external process execution detected; validate arguments and avoid shell interpolation",
+    ),
+    (
+        "java-object-deserialization",
+        "high",
+        "probable",
+        re.compile(r"\bObjectInputStream\b.*\.readObject\s*\("),
+        "unsafe Java deserialization via ObjectInputStream.readObject()",
+    ),
+    (
+        "java-sql-concat",
+        "high",
+        "probable",
+        re.compile(
+            r"\b(?:executeQuery|executeUpdate|createQuery|createNativeQuery)\s*\([^)]*\+"
+        ),
+        "possible SQL/JPQL injection via string concatenation in query call",
+    ),
+    (
+        "java-cors-wildcard",
+        "medium",
+        "probable",
+        re.compile(r'@CrossOrigin\s*\([^)]*origins\s*=\s*"\*"'),
+        "Spring @CrossOrigin allows wildcard origin '*'",
+    ),
+    (
+        "java-csrf-disabled",
+        "medium",
+        "probable",
+        re.compile(r"\.csrf\s*\(\s*\)\s*\.disable\s*\("),
+        "Spring Security CSRF protection explicitly disabled",
+    ),
+    (
+        "java-empty-trust-manager",
+        "high",
+        "probable",
+        re.compile(r"checkServerTrusted\s*\([^)]*\)\s*\{\s*\}"),
+        "TLS X509TrustManager accepts all server certificates",
+    ),
+)
+
+_JAVA_SKIP_DIRS = frozenset({".git", "target", "build", ".gradle", ".nexus", "node_modules"})
+_JAVA_COMPILE_ERR = re.compile(
+    r"^\[ERROR\]\s+(?P<file>[^:\n]+\.(?:java|kt)):(?:\[(?P<line>\d+),\d+\]|(?P<line2>\d+):)\s*"
+    r"(?P<msg>.+)$",
+    re.MULTILINE,
+)
+_JAVA_TEST_FAIL = re.compile(
+    r"^\[ERROR\]\s+(?P<cls>[A-Za-z0-9_.$]+)\.(?P<method>[A-Za-z0-9_]+)"
+    r"(?:[:\s]+Time elapsed|\s+--|\s+FAILURE|\s+ERROR)",
+    re.MULTILINE,
+)
+_JAVA_SUREFIRE_SUMMARY = re.compile(
+    r"Tests run:\s*\d+,\s*Failures:\s*(?P<fail>\d+),\s*Errors:\s*(?P<err>\d+)"
+)
+
+
+def static_java_findings(root: object, project: JavaProject) -> list[Finding]:
+    """Read-only host pattern scan for common Java/Spring Boot security issues."""
+    base = Path(str(root))
+    proj_root = base / project.path if project.path else base
+    if not proj_root.is_dir():
+        return []
+    root_res = base.resolve()
+    out: list[Finding] = []
+    for dirpath, dirnames, filenames in os.walk(proj_root):
+        dirnames[:] = sorted(d for d in dirnames if d not in _JAVA_SKIP_DIRS)
+        for name in sorted(filenames):
+            if not name.endswith((".java", ".kt")):
+                continue
+            fp = Path(dirpath) / name
+            if fp.is_symlink():
+                continue
+            try:
+                if not fp.resolve().is_relative_to(root_res) or fp.stat().st_size > 200_000:
+                    continue
+                text = fp.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            rel = fp.resolve().relative_to(root_res).as_posix()
+            for lineno, line in enumerate(text.splitlines(), 1):
+                stripped = line.strip()
+                if stripped.startswith(("//", "*")):
+                    continue
+                for rule, sev, conf, pat, msg in _JAVA_STATIC_RULES:
+                    if pat.search(line):
+                        out.append(Finding(
+                            "java-static", rule, sev, conf, "security", msg, rel, lineno
+                        ))
+                        if len(out) >= MAX_FINDINGS_PER_TOOL:
+                            return out
+    return out
+
+
+def java_steps(project: JavaProject, *, image: str = JAVA_IMAGE) -> list[ScanStep]:
+    """Isolated Docker steps for Maven Java/Spring Boot projects."""
+    if project.build_tool != "maven":
+        return []
+    label = project.path or "."
+    d = shlex.quote(label)
+    group = f"java:{label}"
+    m2 = "/work/.nexus/m2"
+    mvn = f"mvn -B -Dmaven.repo.local={m2} -Duser.home=/tmp"
+    steps = [
+        ScanStep(
+            f"java-deps:{label}",
+            image,
+            f"mkdir -p {m2} && cd {d} && {mvn} -q dependency:go-offline",
+            network=True,
+            required=True,
+            group=group,
+            analysis=False,
+            parser=_deps_parser("maven"),
+            timeout_s=900,
+        ),
+        ScanStep(
+            f"java-compile:{label}",
+            image,
+            f"cd {d} && {mvn} -o -DskipTests test-compile 2>&1",
+            network=False,
+            required=True,
+            group=group,
+            analysis=True,
+            parser=parse_java_compile,
+            timeout_s=600,
+        ),
+    ]
+    if project.has_tests:
+        steps.append(ScanStep(
+            f"java-test:{label}",
+            image,
+            f"cd {d} && {mvn} -o test 2>&1",
+            network=False,
+            group=group,
+            analysis=True,
+            parser=parse_java_test,
+            timeout_s=900,
+        ))
+    if project.has_static_plugin and project.static_tool in ("spotbugs", "checkstyle", "pmd"):
+        goal = (
+            "spotbugs:check" if project.static_tool == "spotbugs"
+            else "checkstyle:check" if project.static_tool == "checkstyle"
+            else "pmd:check"
+        )
+        steps.append(ScanStep(
+            f"java-static:{label}",
+            image,
+            f"cd {d} && {mvn} -o {goal} 2>&1",
+            network=False,
+            group=group,
+            analysis=True,
+            parser=parse_java_static,
+            timeout_s=600,
+        ))
+    return steps
+
+
+def parse_java_compile(step: StepResult, project: str) -> list[Finding]:
+    if step.ok:
+        return []
+    out: list[Finding] = []
+    for m in _JAVA_COMPILE_ERR.finditer(step.stdout + "\n" + step.stderr):
+        line_str = m.group("line") or m.group("line2")
+        lineno = int(line_str) if line_str and line_str.isdigit() else None
+        out.append(Finding(
+            "java-compile",
+            "compile-error",
+            "high",
+            "confirmed",
+            "build",
+            _msg(m.group("msg")),
+            _rel(m.group("file")),
+            lineno,
+        ))
+        if len(out) >= MAX_FINDINGS_PER_TOOL:
+            return out
+    if not out:
+        rule = "timeout" if step.timed_out else "compile-error"
+        out.append(Finding(
+            "java-compile",
+            rule,
+            "high",
+            "probable",
+            "build",
+            _msg(f"Maven compile failed: {_tail(step)}"),
+            project or None,
+        ))
+    return out
+
+
+def parse_java_test(step: StepResult, project: str) -> list[Finding]:
+    if step.ok:
+        return []
+    if step.timed_out:
+        return [Finding(
+            "java-test", "timeout", "medium", "probable", "test",
+            "Java test suite exceeded the sandbox time limit", project or None,
+        )]
+    text = step.stdout + "\n" + step.stderr
+    out: list[Finding] = []
+    for m in _JAVA_TEST_FAIL.finditer(text):
+        out.append(Finding(
+            "java-test",
+            "test-failure",
+            "high",
+            "probable",
+            "test",
+            _msg(f"failing test {m.group('cls')}.{m.group('method')}"),
+            project or None,
+        ))
+        if len(out) >= 50:
+            return out
+    if not out:
+        summary = _JAVA_SUREFIRE_SUMMARY.search(text)
+        msg = (
+            f"Java tests failed (failures={summary.group('fail')}, "
+            f"errors={summary.group('err')})"
+            if summary
+            else f"Java test run failed: {_tail(step)}"
+        )
+        out.append(Finding("java-test", "test-failure", "high", "probable", "test",
+                           _msg(msg), project or None))
+    return out
+
+
+def parse_java_static(step: StepResult, project: str) -> list[Finding]:
+    if step.ok:
+        return []
+    return [Finding(
+        "java-static",
+        "static-check-failed",
+        "medium",
+        "probable",
+        "security",
+        _msg(f"Java static analysis reported violations: {_tail(step)}"),
+        project or None,
+    )]
 
 
 def _deps_parser(kind: str) -> Parser:
