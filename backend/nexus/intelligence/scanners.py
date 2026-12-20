@@ -54,7 +54,11 @@ def _msg(text: str, limit: int = 300) -> str:
 
 def _rel(path: str) -> str:
     path = path.replace("\\", "/")
-    return path.split("/work/", 1)[1] if "/work/" in path else path.lstrip("./")
+    return (
+        path.split("/work/", 1)[1]
+        if "/work/" in path
+        else re.sub(r"^(?:\./)+", "", path)
+    )
 
 
 _NOISE = re.compile(r"^\s*(Progress:|Packages:|\[WARN\] (Request took|Tarball download)|[+\-]{3,}"

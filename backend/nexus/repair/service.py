@@ -421,6 +421,47 @@ def start_repair(db: Database, finding_id: int) -> tuple[_Context, int]:
     return _load(db, finding_id)
 
 
+async def _remote_open_nexus_refs(
+    reader: GitHubClient | None, full_name: str
+) -> tuple[list[str], list[str]]:
+    """Best-effort list of open remote ``nexus/*`` branches and open PR head refs."""
+    if reader is None:
+        return [], []
+    owner, name = full_name.split("/", 1)
+    branches: list[str] = []
+    pr_heads: list[str] = []
+    try:
+        br_data = await reader.get_json(
+            f"/repos/{quote(owner)}/{quote(name)}/branches",
+            params={"per_page": 100},
+            allow=(404,),
+        )
+        if isinstance(br_data, list):
+            branches = [
+                str(b["name"])
+                for b in br_data
+                if isinstance(b, dict) and str(b.get("name") or "").startswith("nexus/")
+            ]
+    except Exception:  # noqa: BLE001 - best-effort remote duplicate check
+        log.debug("remote branch duplicate check skipped for %s", full_name, exc_info=True)
+    try:
+        pr_data = await reader.get_json(
+            f"/repos/{quote(owner)}/{quote(name)}/pulls",
+            params={"state": "open", "per_page": 100},
+            allow=(404,),
+        )
+        if isinstance(pr_data, list):
+            pr_heads = [
+                str((p.get("head") or {}).get("ref") or "")
+                for p in pr_data
+                if isinstance(p, dict)
+                and str((p.get("head") or {}).get("ref") or "").startswith("nexus/")
+            ]
+    except Exception:  # noqa: BLE001 - best-effort remote duplicate check
+        log.debug("remote PR duplicate check skipped for %s", full_name, exc_info=True)
+    return branches, pr_heads
+
+
 async def start_improvement_job(
     settings: Settings,
     db: Database,
@@ -428,6 +469,7 @@ async def start_improvement_job(
     *,
     router: AIRouter,
     ignore_job_ids: Iterable[int] = (),
+    reader: GitHubClient | None = None,
 ) -> tuple[_Context | None, int | None, str | None]:
     """Inspect a clean repository, justify at most one non-duplicate improvement, and open a job.
 
@@ -485,6 +527,7 @@ async def start_improvement_job(
     if clone.head_sha != latest.head_sha:
         return None, None, "repository moved since the scan; rescan before selecting improvements"
 
+    remote_branches, remote_pr_heads = await _remote_open_nexus_refs(reader, full_name)
     candidate, decline_reason = await select_improvement(
         settings,
         db,
@@ -495,6 +538,8 @@ async def start_improvement_job(
         private=is_private,
         router=router,
         ignore_job_ids=tuple(ignore_job_ids),
+        remote_open_branches=remote_branches,
+        remote_open_pr_heads=remote_pr_heads,
     )
     if candidate is None:
         return None, None, decline_reason or "no worthwhile improvement identified"
@@ -1014,7 +1059,7 @@ async def improve_repository(
     """Controlled defect-free improvement flow: inspect -> justify -> patch -> verify -> route."""
     WritePolicy(settings, db).check_operation("propose_patch", full_name)
     ctx, job_id, decline_reason = await start_improvement_job(
-        settings, db, full_name, router=router, ignore_job_ids=ignore_job_ids
+        settings, db, full_name, router=router, ignore_job_ids=ignore_job_ids, reader=reader
     )
     if ctx is None or job_id is None:
         return RepairOutcome(
@@ -1395,6 +1440,32 @@ async def push_feature_branch(
                 intent_row.error = str(exc)[:2000]
         raise
 
+    # Independently verify remote branch ref, parent SHA, and exact diff via read client.
+    try:
+        verification = await verify_remote_push(
+            reader,
+            full,
+            branch,
+            expected_base_sha=job.base_sha,
+            expected_commit_sha=commit.sha,
+            expected_patch=dict(job.patch),
+            expected_diff=job.diff or "",
+        )
+    except Exception as exc:  # noqa: BLE001 - fail closed into uncertain reconciliation state
+        _record_uncertain_intent(
+            db,
+            operation_id,
+            job_id=job_id,
+            approval_id=None,
+            full_name=full,
+            error=f"remote push verification failed after commit {commit.sha}: {exc}",
+            status="reconciliation_required",
+        )
+        outcome.status = "uncertain"
+        outcome.head_sha = commit.sha
+        outcome.reasons = [f"remote push verification failed: {exc}"]
+        return outcome
+
     now = datetime.now(UTC)
     with db.session() as s:
         audit_ev = audit.append(s, ACTOR, "contribution.pushed", full, {
@@ -1408,6 +1479,9 @@ async def push_feature_branch(
             "tree_sha": commit.tree,
             "files": sorted(job.patch),
             "verification_schema": 2,
+            "remote_verified": True,
+            "remote_sha": verification["remote_sha"],
+            "remote_diff_matched": verification["diff_matched"],
         })
         intent_row = s.scalars(
             select(OperationIntent).where(OperationIntent.operation_id == operation_id)
@@ -1416,7 +1490,12 @@ async def push_feature_branch(
             intent_row.status = "succeeded"
             intent_row.commit_sha = commit.sha
             intent_row.audit_event_id = audit_ev.id
-            intent_row.result = {"branch": branch, "commit_sha": commit.sha, "tree": commit.tree}
+            intent_row.result = {
+                "branch": branch,
+                "commit_sha": commit.sha,
+                "tree": commit.tree,
+                "remote_verification": verification,
+            }
         job_row = s.get(RepairJob, job_id)
         if job_row is not None:
             job_row.status = "branch_pushed"
@@ -1425,12 +1504,128 @@ async def push_feature_branch(
             job_row.commit_parent_sha = job.base_sha
             job_row.pushed_at = now
             job_row.push_audit_id = audit_ev.id
-            job_row.branch_push_policy_snapshot = policy_snap
+            job_row.branch_push_policy_snapshot = {
+                **policy_snap,
+                "remote_verification": verification,
+            }
             job_row.last_operation_id = operation_id
     outcome.status = "branch_pushed"
     outcome.head_sha = commit.sha
-    outcome.reasons = [f"pushed isolated branch {branch} at {commit.sha[:12]}"]
+    outcome.reasons = [
+        f"pushed and remotely verified branch {branch} at {commit.sha[:12]}"
+    ]
     return outcome
+
+
+async def _fetch_tree_blobs(
+    reader: GitHubClient, full_name: str, tree_sha: str
+) -> dict[str, str] | None:
+    """Return ``{path: blob_sha}`` for a non-truncated tree, or ``None`` if unavailable."""
+    data = await reader.get_json(
+        f"/repos/{full_name}/git/trees/{quote(tree_sha)}",
+        params={"recursive": "1"},
+        allow=(404,),
+    )
+    if not isinstance(data, dict) or data.get("truncated"):
+        return None
+    entries = data.get("tree")
+    if not isinstance(entries, list):
+        return None
+    return {
+        str(e["path"]): str(e["sha"])
+        for e in entries
+        if isinstance(e, dict) and e.get("type") == "blob" and e.get("path") and e.get("sha")
+    }
+
+
+async def verify_remote_push(
+    reader: GitHubClient,
+    full_name: str,
+    branch: str,
+    *,
+    expected_base_sha: str,
+    expected_commit_sha: str,
+    expected_patch: dict[str, str | None],
+    expected_diff: str,
+) -> dict[str, Any]:
+    """Independently verify remote branch ref SHA, parent commit, changed paths, and diff."""
+    remote_sha = await _safe_ref_sha(reader, full_name, branch)
+    if not remote_sha:
+        raise RepairError(f"remote branch {branch!r} not found after push")
+    if remote_sha != expected_commit_sha:
+        raise RepairError(
+            f"remote ref SHA mismatch ({remote_sha} != {expected_commit_sha})"
+        )
+    commit_data = await reader.get_json(
+        f"/repos/{full_name}/git/commits/{quote(expected_commit_sha)}"
+    )
+    if not isinstance(commit_data, dict):
+        raise RepairError("remote commit metadata missing or invalid")
+    parents = [
+        str(p.get("sha") or "")
+        for p in (commit_data.get("parents") or [])
+        if isinstance(p, dict)
+    ]
+    if parents != [expected_base_sha]:
+        raise RepairError(
+            f"remote commit parent mismatch ({parents} != [{expected_base_sha}])"
+        )
+
+    base_data = await reader.get_json(
+        f"/repos/{full_name}/git/commits/{quote(expected_base_sha)}"
+    )
+    base_tree_sha = str(((base_data.get("tree") or {}).get("sha")) or "") if isinstance(
+        base_data, dict
+    ) else ""
+    commit_tree_sha = str(((commit_data.get("tree") or {}).get("sha")) or "")
+    extra_changed: list[str] = []
+    if base_tree_sha and commit_tree_sha:
+        base_blobs = await _fetch_tree_blobs(reader, full_name, base_tree_sha)
+        head_blobs = await _fetch_tree_blobs(reader, full_name, commit_tree_sha)
+        if base_blobs is not None and head_blobs is not None:
+            changed_remote = {
+                p
+                for p in (set(base_blobs) | set(head_blobs))
+                if base_blobs.get(p) != head_blobs.get(p)
+            }
+            extra_changed = sorted(changed_remote - set(expected_patch))
+            if extra_changed:
+                raise RepairError(
+                    "remote commit modified unexpected path(s): "
+                    + ", ".join(extra_changed[:5])
+                )
+
+    originals: dict[str, str] = {}
+    remote_contents: dict[str, str] = {}
+    for path, expected_val in expected_patch.items():
+        originals[path] = await _base_text(reader, full_name, path, expected_base_sha)
+        data = await reader.get_json(
+            f"/repos/{full_name}/contents/{quote(path, safe='/')}",
+            params={"ref": expected_commit_sha},
+            allow=(404,),
+        )
+        if expected_val is None:
+            if data is not None:
+                raise RepairError(f"deleted path {path!r} still exists on remote commit")
+            continue
+        if not isinstance(data, dict) or data.get("encoding") != "base64":
+            raise RepairError(f"cannot read remote file {path!r} at {expected_commit_sha}")
+        actual = normalise(base64.b64decode(str(data.get("content", ""))).decode("utf-8"))
+        if actual != normalise(expected_val):
+            raise RepairError(f"remote content mismatch for {path!r}")
+        remote_contents[path] = actual
+
+    if expected_diff and render_diff(originals, remote_contents) != expected_diff:
+        raise RepairError("remote commit diff does not match reviewed local diff")
+
+    return {
+        "remote_verified": True,
+        "remote_sha": remote_sha,
+        "parent_sha": expected_base_sha,
+        "diff_matched": True,
+        "files_verified": sorted(expected_patch),
+        "verified_at": datetime.now(UTC).isoformat(),
+    }
 
 
 async def _safe_ref_sha(reader: GitHubClient, full_name: str, branch: str) -> str | None:
@@ -2648,7 +2843,7 @@ async def open_approved_pr(
 
 
 async def _base_text(reader: GitHubClient, full: str, path: str, sha: str) -> str:
-    data = await reader.get_json(f"/repos/{full}/contents/{quote(path)}", {"ref": sha},
+    data = await reader.get_json(f"/repos/{full}/contents/{quote(path, safe='/')}", {"ref": sha},
                                  allow=(404,))
     if data is None:
         return ""  # created by the patch

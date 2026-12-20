@@ -14,7 +14,8 @@ import shutil
 import stat
 import sys
 import tempfile
-from collections.abc import Iterator, Mapping
+import time
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -54,6 +55,53 @@ _AUTH_FAILURE_MARKERS = (
     "invalid username or token",
     "invalid username or password",
 )
+_TRANSIENT_GIT_MARKERS = (
+    "timed out",
+    "timeout",
+    "connection reset",
+    "connection refused",
+    "could not resolve host",
+    "temporary failure in name resolution",
+    "early eof",
+    "rpc failed",
+    "recv failure",
+    "send failure",
+    "returned error: 502",
+    "returned error: 503",
+    "returned error: 504",
+    "returned error: 500",
+    "ssl_error_syscall",
+    "schannel",
+    "unable to access",
+)
+
+
+def _is_transient_git_error(exc: CloneError) -> bool:
+    low = str(exc).lower()
+    if any(m in low for m in _AUTH_FAILURE_MARKERS):
+        return False
+    if "not found in upstream" in low or "repository not found" in low:
+        return False
+    if "returned error: 401" in low or "returned error: 403" in low or "returned error: 404" in low:
+        return False
+    return any(m in low for m in _TRANSIENT_GIT_MARKERS)
+
+
+def _run_git_transient_retry(
+    action: Callable[[], str],
+    *,
+    retries: int = 2,
+    sleep: Callable[[float], None] = time.sleep,
+) -> str:
+    """Retry clone/fetch only on transient transport/5xx errors; never retry auth failures."""
+    for attempt in range(retries + 1):
+        try:
+            return action()
+        except CloneError as exc:
+            if attempt >= retries or not _is_transient_git_error(exc):
+                raise
+            sleep(1.5 * (attempt + 1))
+    raise CloneError("unreachable")  # pragma: no cover
 _ASKPASS_HELPER_PY = """import os
 import sys
 from urllib.parse import urlparse
@@ -260,6 +308,8 @@ def ensure_clone(
     credential: GitHubCredential | None = None,
     auth_mode: str = "auto",
     clone_base_url: str = "https://github.com",
+    retries: int = 2,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> CloneResult:
     """Clone or fast-forward the managed copy of ``full_name`` (read-only usage)."""
     if size_kb / 1024 > max_size_mb:
@@ -290,22 +340,31 @@ def ensure_clone(
 
     url = f"{clean_base}/{full_name}.git"
     if not (target / ".git").exists():
-        with _clone_askpass_env(cred, clean_base) as (auth_env, secret):
-            git(
-                "clone", "--depth", str(CLONE_DEPTH), "--single-branch", "--branch", default_branch,
-                "--no-recurse-submodules", url, str(target),
-                timeout_s=900, _auth_env=auth_env, _secret=secret,
-            )
+        def _do_clone() -> str:
+            if target.exists():
+                shutil.rmtree(target, ignore_errors=True)
+            with _clone_askpass_env(cred, clean_base) as (auth_env, secret):
+                return git(
+                    "clone", "--depth", str(CLONE_DEPTH), "--single-branch",
+                    "--branch", default_branch, "--no-recurse-submodules", url, str(target),
+                    timeout_s=900, _auth_env=auth_env, _secret=secret,
+                )
+
+        _run_git_transient_retry(_do_clone, retries=retries, sleep=sleep)
         return CloneResult(full_name, target, git("rev-parse", "HEAD", cwd=target), "cloned")
 
     if is_dirty(target):
         raise CloneError(f"{target} has local changes; NEXUS never overwrites them")
     before = git("rev-parse", "HEAD", cwd=target)
-    with _clone_askpass_env(cred, clean_base) as (auth_env, secret):
-        git(
-            "fetch", "--depth", str(CLONE_DEPTH), "origin", default_branch,
-            cwd=target, timeout_s=600, _auth_env=auth_env, _secret=secret,
-        )
+
+    def _do_fetch() -> str:
+        with _clone_askpass_env(cred, clean_base) as (auth_env, secret):
+            return git(
+                "fetch", "--depth", str(CLONE_DEPTH), "origin", default_branch,
+                cwd=target, timeout_s=600, _auth_env=auth_env, _secret=secret,
+            )
+
+    _run_git_transient_retry(_do_fetch, retries=retries, sleep=sleep)
     git("checkout", "--detach", "FETCH_HEAD", cwd=target)
     after = git("rev-parse", "HEAD", cwd=target)
     return CloneResult(full_name, target, after, "unchanged" if after == before else "updated")

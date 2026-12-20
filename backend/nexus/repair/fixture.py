@@ -82,6 +82,39 @@ async def seed_defect(writer: GitHubWriter, settings: Settings, branch: str = "m
     return commit.sha
 
 
+_CATEGORY_PRIORITY = {
+    "secret": 0,
+    "security": 1,
+    "test": 2,
+    "build": 2,
+    "type": 2,
+    "runtime": 2,
+    "dependency": 3,
+    "migration": 3,
+    "performance": 4,
+    "accessibility": 4,
+    "lint": 5,
+    "documentation": 6,
+}
+_SEV_PRIORITY = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+_CONF_PRIORITY = {"confirmed": 0, "probable": 1, "smell": 2, "info": 3}
+
+
+def finding_priority_key(row: ScanFinding) -> tuple[int, int, int, int]:
+    """Defect-first ordering: secrets/security > functional bugs > deps > perf/a11y > lint."""
+    cat_rank = _CATEGORY_PRIORITY.get((row.category or "").lower(), 5)
+    sev_rank = _SEV_PRIORITY.get((row.severity or "").lower(), 9)
+    conf_rank = _CONF_PRIORITY.get((row.confidence or "").lower(), 9)
+    # Critical/high security vulnerabilities & exposed secrets always outrank non-security bugs.
+    if cat_rank <= 1 and sev_rank <= 1:
+        bucket = cat_rank
+    elif sev_rank == 0:
+        bucket = 1
+    else:
+        bucket = cat_rank + 1
+    return (bucket, sev_rank, conf_rank, row.id)
+
+
 def next_fixable(db: Database, full_name: str) -> int | None:
     """The most important open finding worth a repair attempt now. Skips findings that already
     have a change in flight, a proposal or a block for the same commit, two failed attempts on
@@ -90,7 +123,8 @@ def next_fixable(db: Database, full_name: str) -> int | None:
     from nexus.db.models import RepairJob, RepositoryScan
     from nexus.intelligence.scan_service import open_findings
 
-    for row in open_findings(db, full_name, "probable"):
+    candidates = sorted(open_findings(db, full_name, "probable"), key=finding_priority_key)
+    for row in candidates:
         if row.status != "open":
             continue
         if recently_rejected(db, "open_pr", full_name, row.fingerprint):

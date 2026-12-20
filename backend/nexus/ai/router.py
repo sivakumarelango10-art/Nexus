@@ -204,7 +204,11 @@ class AIRouter:
         except ProviderError as exc:
             log.warning("model discovery failed for %s: %s", provider.name, exc)
             self._discovery_errors[provider.quota_group] = f"model discovery failed: {exc}"
-            if exc.retryable and exc.status != 429:
+            if exc.status == 429:
+                self.rate_limited(provider, exc.retry_after_s)
+            elif exc.status in (401, 403):
+                self.quota.cooldown(provider.quota_group, 3600)
+            elif exc.retryable:
                 self._outage(provider)
             return None
         return pick_model(available, preferred, MODEL_HINTS[(provider.name, tier)])
@@ -267,7 +271,7 @@ class AIRouter:
                 rows.append({"provider": name, "configured": False})
             for p in providers:
                 try:
-                    models = await p.models()
+                    models = await p.models(refresh=True)
                     healthy, err = True, None
                 except ProviderError as exc:
                     models, healthy, err = [], False, str(exc)

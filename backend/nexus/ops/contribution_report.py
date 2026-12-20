@@ -14,8 +14,11 @@ from sqlalchemy import select
 
 from nexus.config import Settings
 from nexus.db.models import (
+    AIUsage,
+    Approval,
     AuditLog,
     CycleRun,
+    DiscoveryRun,
     Job,
     RepairJob,
     Repository,
@@ -69,17 +72,25 @@ class ContributionReport:
     tests_executed: list[dict[str, Any]] = field(default_factory=list)
     pushed_branches: list[dict[str, Any]] = field(default_factory=list)
     skipped_or_blocked: list[dict[str, Any]] = field(default_factory=list)
+    repositories_discovered: list[dict[str, Any]] = field(default_factory=list)
+    scan_counts: dict[str, int] = field(default_factory=dict)
+    pending_approvals: list[dict[str, Any]] = field(default_factory=list)
+    provider_usage: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "run_id": self.run_id,
             "window_start": self.window_start,
             "window_end": self.window_end,
+            "repositories_discovered": self.repositories_discovered,
+            "scan_counts": self.scan_counts,
             "repositories_analyzed": self.repositories_analyzed,
             "opportunities_identified": self.opportunities_identified,
             "changes_made": self.changes_made,
             "tests_executed": self.tests_executed,
             "pushed_branches": self.pushed_branches,
+            "pending_approvals": self.pending_approvals,
+            "provider_usage": self.provider_usage,
             "skipped_or_blocked": self.skipped_or_blocked,
         }
 
@@ -126,6 +137,27 @@ def build_contribution_report(
 
         repos = {r.id: r.full_name for r in s.scalars(select(Repository))}
 
+        discovery_runs = list(
+            s.scalars(
+                select(DiscoveryRun)
+                .where(DiscoveryRun.started_at >= window_start)
+                .order_by(DiscoveryRun.id)
+            )
+        )
+        repositories_discovered: list[dict[str, Any]] = []
+        for dr in discovery_runs:
+            d_time = _utc(dr.finished_at or dr.started_at)
+            if d_time and d_time > window_end:
+                continue
+            repositories_discovered.append({
+                "run_id": dr.id,
+                "status": dr.status,
+                "repos_seen": dr.repos_seen,
+                "repos_new": dr.repos_new,
+                "repos_missing": dr.repos_missing,
+                "error": sanitize_text(dr.error)[:200] if dr.error else None,
+            })
+
         scans = list(
             s.scalars(
                 select(RepositoryScan)
@@ -136,10 +168,12 @@ def build_contribution_report(
         repositories_analyzed: list[dict[str, Any]] = []
         seen_scan_repos: set[str] = set()
         failed_scan_entries: list[dict[str, Any]] = []
+        scan_counts: dict[str, int] = {}
         for sc in scans:
             sc_time = _utc(sc.finished_at or sc.started_at)
             if sc_time and sc_time > window_end:
                 continue
+            scan_counts[sc.status] = scan_counts.get(sc.status, 0) + 1
             rname = repos.get(sc.repository_id, f"repo#{sc.repository_id}")
             seen_scan_repos.add(rname)
             summary = dict(sc.summary or {})
@@ -260,6 +294,9 @@ def build_contribution_report(
                 })
 
             if rj.branch and rj.head_sha:
+                snap = dict(rj.branch_push_policy_snapshot or {})
+                rv = snap.get("remote_verification")
+                rv_dict = dict(rv) if isinstance(rv, dict) else {}
                 pushed_branches.append({
                     "job_id": rj.id,
                     "repository": rname,
@@ -269,6 +306,9 @@ def build_contribution_report(
                     "pr_number": rj.pr_number,
                     "pr_url": rj.pr_url,
                     "status": rj.status,
+                    "remote_verified": bool(rv_dict.get("remote_verified")),
+                    "remote_sha": rv_dict.get("remote_sha"),
+                    "remote_diff_matched": bool(rv_dict.get("diff_matched")),
                 })
 
             if rj.status in ("blocked", "skipped", "failed", "uncertain", "rolled_back"):
@@ -355,6 +395,48 @@ def build_contribution_report(
                 "reason": sanitize_text(str(reason))[:240],
             })
 
+        pending_approvals: list[dict[str, Any]] = []
+        for ap in s.scalars(
+            select(Approval).where(Approval.status == "pending").order_by(Approval.id)
+        ):
+            pending_approvals.append({
+                "approval_id": ap.id,
+                "kind": ap.kind,
+                "repository": ap.repository,
+                "title": sanitize_text(ap.title)[:140],
+                "risk_tier": ap.risk_tier,
+                "branch": ap.branch,
+            })
+
+        usage_agg: dict[tuple[str, str], dict[str, Any]] = {}
+        for row in s.scalars(
+            select(AIUsage)
+            .where(AIUsage.created_at >= window_start)
+            .order_by(AIUsage.id)
+        ):
+            u_time = _utc(row.created_at)
+            if u_time and u_time > window_end:
+                continue
+            key = (row.provider, row.model)
+            bucket = usage_agg.setdefault(key, {
+                "provider": row.provider,
+                "model": row.model,
+                "ok_calls": 0,
+                "failed_calls": 0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "last_error": None,
+            })
+            if row.ok:
+                bucket["ok_calls"] += 1
+            else:
+                bucket["failed_calls"] += 1
+                if row.error:
+                    bucket["last_error"] = sanitize_text(row.error)[:160]
+            bucket["input_tokens"] += int(row.input_tokens or 0)
+            bucket["output_tokens"] += int(row.output_tokens or 0)
+        provider_usage = list(usage_agg.values())
+
     return ContributionReport(
         run_id=run_id,
         window_start=window_start.isoformat(),
@@ -365,6 +447,10 @@ def build_contribution_report(
         tests_executed=tests_executed,
         pushed_branches=pushed_branches,
         skipped_or_blocked=skipped_or_blocked,
+        repositories_discovered=repositories_discovered,
+        scan_counts=scan_counts,
+        pending_approvals=pending_approvals,
+        provider_usage=provider_usage,
     )
 
 
@@ -381,9 +467,23 @@ def render_markdown(report: ContributionReport) -> str:
         f"Window: {fmt_ist(datetime.fromisoformat(report.window_start))} -> "
         f"{fmt_ist(datetime.fromisoformat(report.window_end))}",
         "",
-        "## Repositories analysed",
+        "## Repositories discovered",
         "",
     ]
+    if not report.repositories_discovered:
+        lines.append("- None in this window.")
+    for dr in report.repositories_discovered:
+        err = f" (error: {dr['error']})" if dr.get("error") else ""
+        lines.append(
+            f"- Discovery #{dr['run_id']}: {dr['status']} "
+            f"(seen={dr['repos_seen']}, new={dr['repos_new']}, missing={dr['repos_missing']}){err}"
+        )
+
+    lines += ["", "## Repositories analysed", ""]
+    if report.scan_counts:
+        counts_txt = ", ".join(f"{k}={v}" for k, v in sorted(report.scan_counts.items()))
+        lines.append(f"Scan counts: {counts_txt}")
+        lines.append("")
     if not report.repositories_analyzed:
         lines.append("- None in this window.")
     for item in report.repositories_analyzed:
@@ -438,10 +538,35 @@ def render_markdown(report: ContributionReport) -> str:
         lines.append("- No remote branch pushed.")
     for p in report.pushed_branches:
         pr = f", PR: {p['pr_url']}" if p.get("pr_url") else ""
+        rv = (
+            ", remote_verified=True"
+            if p.get("remote_verified")
+            else ", remote_verified=False"
+        )
         lines.append(
             f"- Job #{p['job_id']} ({p['repository']}, {p['status']}): "
-            f"branch `{p['branch']}`, commit `{p['commit_sha']}`, "
+            f"branch `{p['branch']}`, commit `{p['commit_sha']}`{rv}, "
             f"URL: {p['branch_url']}{pr}"
+        )
+
+    lines += ["", "## Pending approvals", ""]
+    if not report.pending_approvals:
+        lines.append("- None.")
+    for ap in report.pending_approvals:
+        br = f" ({ap['branch']})" if ap.get("branch") else ""
+        lines.append(
+            f"- Approval #{ap['approval_id']} [{ap['kind']}, risk={ap.get('risk_tier') or '?'}] "
+            f"{ap['repository']}{br}: {ap['title']}"
+        )
+
+    lines += ["", "## AI provider usage", ""]
+    if not report.provider_usage:
+        lines.append("- None recorded in this window.")
+    for u in report.provider_usage:
+        err = f", last_error={u['last_error']}" if u.get("last_error") else ""
+        lines.append(
+            f"- {u['provider']}/{u['model']}: ok={u['ok_calls']}, failed={u['failed_calls']}, "
+            f"tokens={u['input_tokens']}in/{u['output_tokens']}out{err}"
         )
 
     lines += ["", "## Skipped or blocked operations", ""]
@@ -495,6 +620,7 @@ def render_notification_summary(report: ContributionReport, *, limit: int = 1850
 
     pushes = "; ".join(
         f"{p['repository']} commit {p['commit_sha'][:12]} ({p['commit_sha']}) -> {p['branch_url']}"
+        + (" [verified]" if p.get("remote_verified") else "")
         for p in report.pushed_branches[:3]
     ) or "none"
 

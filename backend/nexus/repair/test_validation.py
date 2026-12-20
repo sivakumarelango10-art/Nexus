@@ -24,7 +24,9 @@ _ASSERT_CALL_NAMES = frozenset({"raises", "warns", "deprecated_call", "fail", "a
 
 def is_python_test_path(path: str) -> bool:
     """Return True when ``path`` looks like a Python pytest test module."""
-    norm = path.replace("\\", "/").lstrip("./")
+    norm = path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
     if not norm.lower().endswith(".py"):
         return False
     name = norm.rsplit("/", 1)[-1].lower()

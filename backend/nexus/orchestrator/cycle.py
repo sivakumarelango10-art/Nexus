@@ -742,11 +742,14 @@ def _report(db: Database, settings: Settings, run_id: int, status: str,
         contrib = build_contribution_report(db, settings, run_id=run_id)
         write_contribution_report(settings, contrib, run_id=run_id)
         if any((
+            contrib.repositories_discovered,
             contrib.repositories_analyzed,
             contrib.opportunities_identified,
             contrib.changes_made,
             contrib.tests_executed,
             contrib.pushed_branches,
+            contrib.pending_approvals,
+            contrib.provider_usage,
             contrib.skipped_or_blocked,
         )):
             report_summary = "\n" + render_notification_summary(contrib, limit=1300)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from typing import Any
 
@@ -14,9 +15,16 @@ class Provider:
     name: str = "base"
     quota_group: str = "local"
 
-    def __init__(self, transport: httpx.AsyncBaseTransport | None = None) -> None:
+    def __init__(
+        self,
+        transport: httpx.AsyncBaseTransport | None = None,
+        *,
+        model_cache_ttl_s: float = 3600.0,
+    ) -> None:
         self._transport = transport
         self._models: list[str] | None = None
+        self._models_loaded_at: float = 0.0
+        self._model_cache_ttl_s = model_cache_ttl_s
 
     async def list_models(self) -> list[str]:
         raise NotImplementedError
@@ -26,14 +34,20 @@ class Provider:
 
     async def health_check(self) -> bool:
         try:
-            return bool(await self.list_models())
+            return bool(await self.models(refresh=True))
         except ProviderError:
             return False
 
-    async def models(self) -> list[str]:
-        if self._models is None:
+    async def models(self, *, refresh: bool = False) -> list[str]:
+        now = time.monotonic()
+        stale = (
+            self._models is None
+            or (now - self._models_loaded_at) >= self._model_cache_ttl_s
+        )
+        if refresh or stale:
             self._models = await self.list_models()
-        return self._models
+            self._models_loaded_at = now
+        return list(self._models or [])
 
     def client(self, timeout_s: float) -> httpx.AsyncClient:
         return httpx.AsyncClient(timeout=timeout_s, transport=self._transport)
@@ -50,9 +64,7 @@ class Provider:
             raise ProviderError(self.name, f"network error: {exc.__class__.__name__}") from exc
         latency = int((time.monotonic() - start) * 1000)
         if resp.status_code == 429:
-            retry = resp.headers.get("retry-after") or ""
-            # no header: None, so the router backs off exponentially instead of guessing
-            delay = float(retry) if retry.replace(".", "", 1).isdigit() else None
+            delay = _parse_retry_after(resp.headers.get("retry-after"))
             raise ProviderError(self.name, "rate limited", 429, delay)
         if resp.status_code in (401, 403):
             raise ProviderError(self.name, "authentication/permission error", resp.status_code,
@@ -72,10 +84,36 @@ class Provider:
                 resp = await http.get(url, headers=headers)
         except httpx.HTTPError as exc:
             raise ProviderError(self.name, f"network error: {exc.__class__.__name__}") from exc
+        if resp.status_code == 429:
+            delay = _parse_retry_after(resp.headers.get("retry-after"))
+            raise ProviderError(self.name, "rate limited", 429, delay)
+        if resp.status_code in (401, 403):
+            raise ProviderError(
+                self.name,
+                "authentication/permission error",
+                resp.status_code,
+                retryable=False,
+            )
         if resp.status_code >= 400:
             raise ProviderError(self.name, f"HTTP {resp.status_code}: {_err(resp)}",
                                 resp.status_code, retryable=resp.status_code >= 500)
-        return resp.json()
+        try:
+            return resp.json()
+        except ValueError as exc:
+            raise ProviderError(self.name, "invalid JSON response") from exc
+
+
+def _parse_retry_after(raw: str | None) -> float | None:
+    if not raw:
+        return None
+    text = raw.strip()
+    try:
+        val = float(text)
+    except ValueError:
+        return None
+    if not math.isfinite(val) or val < 0:
+        return None
+    return val
 
 
 def _err(resp: httpx.Response) -> str:

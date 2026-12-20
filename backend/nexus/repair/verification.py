@@ -294,7 +294,9 @@ def _step_to_check_record(
 
 
 def _is_doc_only_path(raw: str) -> bool:
-    norm = raw.strip().replace("\\", "/").lstrip("./")
+    norm = raw.strip().replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
     if not norm:
         return False
     p = Path(norm)

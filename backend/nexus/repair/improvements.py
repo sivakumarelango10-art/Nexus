@@ -71,6 +71,17 @@ _TEXT_EXTS = frozenset({
     ".sql",
 })
 _BLOCKED_PREFIXES = (".git/", ".github/", ".vscode/", ".idea/")
+_SENSITIVE_PATH_RE = re.compile(
+    r"(?:^|/)\.env(?:\.|$)(?!example)"
+    r"|\.(?:pem|key|p12|pfx|jks)$"
+    r"|(?:^|/)(?:secrets?|credentials?)(?:/|\.|$)"
+    r"|(?:^|/)CODEOWNERS$"
+    r"|(?:^|/)(?:migrations?|alembic|prisma/migrations)/"
+    r"|^backend/nexus/(?:core/policy|audit)/"
+    r"|^backend/nexus/redaction\.py$"
+    r"|^backend/nexus/github/writer\.py$",
+    re.I,
+)
 _TODO_RE = re.compile(r"(?:#|//|/\*)\s*(TODO|FIXME|XXX|HACK)\b[:\s]*(.+)$", re.I)
 _TEST_PATH_RE = re.compile(
     r"(^|/)(tests?|__tests__|spec)/|(_test|\.test|\.spec|test_)[^/]*$"
@@ -195,10 +206,14 @@ def make_subject_key(category: str, target_path: str, title: str) -> str:
 
 
 def _normalize_rel(raw: str) -> str:
-    cleaned = raw.strip().replace("\\", "/").lstrip("./")
+    cleaned = raw.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
     if not cleaned or cleaned.startswith("/") or ".." in cleaned.split("/"):
         return ""
     if any(cleaned.lower().startswith(p) for p in _BLOCKED_PREFIXES):
+        return ""
+    if _SENSITIVE_PATH_RE.search(cleaned):
         return ""
     return cleaned
 
@@ -521,6 +536,8 @@ def has_prior_or_duplicate_work(
     target_path: str | None = None,
     title: str | None = None,
     ignore_job_ids: Collection[int] = (),
+    remote_open_branches: Collection[str] = (),
+    remote_open_pr_heads: Collection[str] = (),
 ) -> tuple[bool, str | None]:
     """Check active/completed/rejected RepairJobs and Approvals to avoid duplicate work."""
     if recently_rejected(db, "open_pr", full_name, subject_key):
@@ -571,6 +588,11 @@ def has_prior_or_duplicate_work(
             same_target_failures += 1
     if same_target_failures >= 2:
         return True, "similar improvement already failed or was rejected on this commit"
+    short_key = subject_key[:8].lower()
+    for br in (*remote_open_branches, *remote_open_pr_heads):
+        br_low = br.strip().lower()
+        if br_low.startswith("nexus/") and f"-{short_key}-" in br_low:
+            return True, f"duplicate remote branch or open PR already exists ({br})"
     return False, None
 
 
@@ -625,6 +647,8 @@ async def select_improvement(
     private: bool,
     router: AIRouter,
     ignore_job_ids: Collection[int] = (),
+    remote_open_branches: Collection[str] = (),
+    remote_open_pr_heads: Collection[str] = (),
 ) -> tuple[ImprovementCandidate | None, str | None]:
     """Inspect repo state and select at most one justified, non-duplicate improvement."""
     policy = WritePolicy(settings, db)
@@ -709,6 +733,8 @@ async def select_improvement(
         target_path=target_path,
         title=title,
         ignore_job_ids=ignore_job_ids,
+        remote_open_branches=remote_open_branches,
+        remote_open_pr_heads=remote_open_pr_heads,
     )
     if dup:
         _audit_improvement(db, "improvement.skipped", full_name, {

@@ -236,6 +236,14 @@ def analyze_tree(settings: Settings, root: Path, deep: bool,
         doc_step, doc_findings = _check_documentation_tree(root)
         step_log.append(doc_step)
         findings += doc_findings
+    if profile.java:
+        for java_check in ("java-compile:.", "java-test:.", "java-static:."):
+            step_log.append({
+                "name": java_check,
+                "tool": java_check.split(":", 1)[0],
+                "skipped": "Java/Spring Boot sandbox image is not configured on this host",
+                "analysis": True,
+            })
     steps = plan_steps(profile.python, profile.node, deep)
     if steps:
         box = sandbox or DockerSandbox(SandboxLimits(
