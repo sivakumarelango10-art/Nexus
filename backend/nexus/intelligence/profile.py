@@ -22,7 +22,55 @@ _EXT_LANG = {
     ".jsx": "JavaScript", ".mjs": "JavaScript", ".cjs": "JavaScript", ".java": "Java",
     ".go": "Go", ".rs": "Rust", ".php": "PHP", ".dart": "Dart", ".kt": "Kotlin",
     ".html": "HTML", ".css": "CSS", ".vue": "Vue", ".svelte": "Svelte",
+    ".sql": "SQL", ".sh": "Shell", ".bash": "Shell", ".zsh": "Shell",
+    ".ps1": "PowerShell", ".psm1": "PowerShell", ".psd1": "PowerShell",
+    ".c": "C", ".h": "C", ".cpp": "C++", ".hpp": "C++", ".cc": "C++", ".hh": "C++",
+    ".rb": "Ruby", ".cs": "C#", ".tf": "Terraform", ".tfvars": "Terraform",
+    ".hcl": "HCL", ".swift": "Swift", ".scala": "Scala", ".lua": "Lua",
+    ".r": "R", ".pl": "Perl", ".pm": "Perl", ".ex": "Elixir", ".exs": "Elixir",
+    ".erl": "Erlang", ".hs": "Haskell",
 }
+_DOC_EXTS = frozenset({".md", ".rst", ".txt", ".adoc"})
+_DOC_ASSET_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico"})
+_DOC_META_STEMS = frozenset({
+    "readme", "license", "licence", "copying", "notice",
+    "authors", "contributors", "changelog", "codeowners",
+})
+_GIT_META_NAMES = frozenset({".gitignore", ".gitattributes", ".gitkeep", ".editorconfig"})
+_DOCKERFILE_NAMES = frozenset({"dockerfile", "containerfile"})
+_INFRA_NAMES = frozenset({
+    "makefile", "gnumakefile", "jenkinsfile", "vagrantfile", "procfile",
+    "compose.yml", "compose.yaml", "docker-compose.yml", "docker-compose.yaml",
+    "tiltfile", "skaffold.yaml", "skaffold.yml", "chart.yaml", "helmfile.yaml",
+    "terragrunt.hcl", "pulumi.yaml", "pulumi.yml",
+})
+_INFRA_DOTDIRS = frozenset({
+    ".github", ".gitlab", ".circleci", ".devcontainer", ".terraform", ".kube",
+})
+
+
+def _is_pure_doc_file(rel: str) -> bool:
+    """True only for plain documentation, license/readme metadata, git meta, or passive images."""
+    p = Path(rel)
+    name_low = p.name.lower()
+    ext = p.suffix.lower()
+    if ext in _DOC_EXTS:
+        return True
+    if name_low in _GIT_META_NAMES:
+        return True
+    if ext in _DOC_ASSET_EXTS:
+        return True
+    return ext == "" and any(name_low.startswith(s) for s in _DOC_META_STEMS)
+
+
+def _has_hidden_infra_files(root: Path) -> bool:
+    for dname in _INFRA_DOTDIRS:
+        sub = root / dname
+        if sub.is_dir():
+            for _dp, _dn, fns in os.walk(sub):
+                if fns:
+                    return True
+    return False
 
 
 @dataclass
@@ -49,6 +97,8 @@ class PythonProject:
     requirement_files: list[str] = field(default_factory=list)
     has_pyproject: bool = False
     has_tests: bool = False
+    has_typecheck: bool = False
+    typecheck_tool: str | None = None
 
 
 @dataclass
@@ -60,6 +110,9 @@ class TechProfile:
     java: bool = False
     dockerfile: bool = False
     file_count: int = 0
+    doc_count: int = 0
+    has_non_doc_files: bool = False
+    docs_only: bool = False
     truncated: bool = False
 
     def to_dict(self) -> dict[str, object]:
@@ -90,13 +143,32 @@ def build_profile(root: Path) -> TechProfile:
     paths, truncated = _walk(root)
     profile = TechProfile(file_count=len(paths), truncated=truncated)
     for p in paths:
-        lang = _EXT_LANG.get(Path(p).suffix.lower())
+        path_obj = Path(p)
+        ext = path_obj.suffix.lower()
+        name_low = path_obj.name.lower()
+        lang = _EXT_LANG.get(ext)
+        is_doc_entry = ext in _DOC_EXTS or (
+            ext == "" and name_low.startswith("readme")
+        )
         if lang:
             profile.languages[lang] = profile.languages.get(lang, 0) + 1
+            profile.has_non_doc_files = True
+        elif is_doc_entry:
+            profile.doc_count += 1
+        elif not _is_pure_doc_file(p):
+            profile.has_non_doc_files = True
+        if name_low in _INFRA_NAMES or name_low.startswith("dockerfile"):
+            profile.has_non_doc_files = True
     names = set(paths)
     manifests = {m: _read(root / m) for m in select_manifests(paths)}
     profile.signals = build_signals(paths, manifests)
-    profile.dockerfile = any(Path(p).name == "Dockerfile" for p in paths)
+    profile.dockerfile = any(
+        Path(p).name.lower() in _DOCKERFILE_NAMES
+        or Path(p).name.lower().startswith("dockerfile.")
+        for p in paths
+    )
+    if profile.dockerfile or _has_hidden_infra_files(root):
+        profile.has_non_doc_files = True
     profile.java = any(Path(p).name in ("pom.xml", "build.gradle", "build.gradle.kts")
                        for p in paths)
 
@@ -182,12 +254,34 @@ def build_profile(root: Path) -> TechProfile:
                 proj.manager = "poetry"
             elif (root / directory / "uv.lock").exists():
                 proj.manager = "uv"
+            if "[tool.pyright" in text:
+                proj.has_typecheck = True
+                proj.typecheck_tool = "pyright"
+            elif "[tool.mypy" in text:
+                proj.has_typecheck = True
+                proj.typecheck_tool = "mypy"
     for proj in py_dirs.values():
         prefix = f"{proj.path}/" if proj.path else ""
+        if not proj.has_typecheck:
+            if f"{prefix}pyrightconfig.json" in names:
+                proj.has_typecheck = True
+                proj.typecheck_tool = "pyright"
+            elif f"{prefix}mypy.ini" in names or f"{prefix}.mypy.ini" in names:
+                proj.has_typecheck = True
+                proj.typecheck_tool = "mypy"
         proj.has_tests = any(
             q.startswith(prefix) and (Path(q).name.startswith("test_") or Path(q).name.endswith(
                 "_test.py")) and q.endswith(".py")
             for q in paths
         )
     profile.python = sorted(py_dirs.values(), key=lambda x: x.path)
+    profile.docs_only = bool(
+        profile.doc_count > 0
+        and not profile.has_non_doc_files
+        and not profile.python
+        and not profile.node
+        and not profile.java
+        and not profile.dockerfile
+        and not profile.languages
+    )
     return profile

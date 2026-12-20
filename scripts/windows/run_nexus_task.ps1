@@ -38,6 +38,7 @@
 param(
     [ValidateSet("cycle", "health-check")][string]$Command = "cycle",
     [string]$Root = "",
+    [string]$ProjectRoot = "",
     [string]$Uv = "",
     [int]$DelaySeconds = 0,
     [int]$TimeoutSeconds = 0
@@ -45,7 +46,11 @@ param(
 $ErrorActionPreference = "Stop"
 $started = Get-Date
 $utf8 = New-Object System.Text.UTF8Encoding($false)
-if (-not $Root) { $Root = Join-Path $PSScriptRoot "..\.." }
+$codeRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+if (-not $Root) { $Root = $codeRoot }
+if (-not $ProjectRoot) {
+    $ProjectRoot = if (Test-Path -LiteralPath (Join-Path $Root "pyproject.toml")) { $Root } else { $codeRoot }
+}
 if ($TimeoutSeconds -le 0) {
     # Below the tasks' own limits (cycle 6 h, sign-in check 10 min), so the end line is written.
     $TimeoutSeconds = if ($Command -eq "cycle") { 21000 } else { 540 }
@@ -217,7 +222,55 @@ try {
         $psi.FileName = Join-Path $env:SystemRoot "System32\cmd.exe"
         # /s: cmd strips exactly the outer pair of quotes, so quoted paths with spaces survive.
         $psi.Arguments = "/d /s /c `"`"$Uv`" $uvArgs >> `"$out`" 2>&1`""
-        $psi.WorkingDirectory = $Root
+        # Keep scratch roots (which lack pyproject.toml/.venv) bound to NEXUS_ROOT while running uv
+        # against ProjectRoot so runtime DB, logs, .env, and STOP stay strictly isolated to $Root.
+        $workDir = if ((Test-Path -LiteralPath (Join-Path $Root "pyproject.toml")) -or
+                       -not (Test-Path -LiteralPath (Join-Path $ProjectRoot "pyproject.toml"))) {
+            $Root
+        } else {
+            $ProjectRoot
+        }
+        $psi.WorkingDirectory = $workDir
+        $psi.EnvironmentVariables["NEXUS_ROOT"] = $Root
+        $psi.EnvironmentVariables["NEXUS_DATA_DIR"] = Join-Path $Root "data"
+        $defaultDb = "sqlite:///" + ((Join-Path $Root "data\database\nexus.db") -replace "\\", "/")
+        if ($Root.ToLowerInvariant() -ne $codeRoot.ToLowerInvariant()) {
+            $psi.EnvironmentVariables["NEXUS_DATABASE_URL"] = $defaultDb
+            # Isolate non-code roots (such as F:\Nexus-E2E) from ambient parent environment overrides.
+            $scratchEnvPath = Join-Path $Root ".env"
+            $scratchOverrides = @{
+                "NEXUS_SCAN_ALLOWLIST" = ""
+                "NEXUS_WRITE_ALLOWLIST" = ""
+                "NEXUS_BRANCH_PUSH_ENABLED" = "false"
+                "NEXUS_BRANCH_PUSH_ALLOWLIST" = ""
+                "NEXUS_DAILY_COMMIT" = "false"
+                "NEXUS_AUTO_OPEN_PR" = "false"
+                "NEXUS_AUTO_MERGE" = "false"
+                "NEXUS_FIXTURE_MODE_ENABLED" = "false"
+                "NEXUS_SNAPSHOT_PUBLISH" = "false"
+            }
+            if (Test-Path -LiteralPath $scratchEnvPath -PathType Leaf) {
+                foreach ($rawLine in Get-Content -LiteralPath $scratchEnvPath -Encoding UTF8) {
+                    $line = $rawLine.Trim()
+                    if (-not $line -or $line.StartsWith("#") -or -not $line.Contains("=")) { continue }
+                    $eq = $line.IndexOf("=")
+                    $k = $line.Substring(0, $eq).Trim()
+                    $v = $line.Substring($eq + 1).Trim()
+                    if ($v.Length -ge 2 -and (($v.StartsWith('"') -and $v.EndsWith('"')) -or
+                                              ($v.StartsWith("'") -and $v.EndsWith("'")))) {
+                        $v = $v.Substring(1, $v.Length - 2)
+                    }
+                    if ($k) { $scratchOverrides[$k] = $v }
+                }
+            }
+            foreach ($k in $scratchOverrides.Keys) {
+                if ($k -notin @("NEXUS_ROOT", "NEXUS_DATA_DIR", "NEXUS_DATABASE_URL")) {
+                    $psi.EnvironmentVariables[$k] = $scratchOverrides[$k]
+                }
+            }
+        } elseif (-not $psi.EnvironmentVariables.ContainsKey("NEXUS_DATABASE_URL")) {
+            $psi.EnvironmentVariables["NEXUS_DATABASE_URL"] = $defaultDb
+        }
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $true  # its own hidden console: our console's events skip it
         $p = [System.Diagnostics.Process]::Start($psi)

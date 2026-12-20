@@ -517,10 +517,17 @@ async def recover_missed_cycles(
                             scheduled_slot=slot_date)
     if code == 3:
         _release_recovery_claim(db, slot_date, attempt)
+        with db.session() as s:
+            audit.append(s, "scheduler", "cycle.recovery.skipped", None,
+                         {"slot": slot_date, "attempt": attempt, "reason": "duplicate_blocked"})
         return {"action": "duplicate_blocked", "recovered_slot": None, "exit_code": code,
                 "health": health, "plan": plan}
-    return {"action": "ran", "recovered_slot": slot_date, "attempt": attempt, "exit_code": code,
-            "health": health, "plan": plan}
+    with db.session() as s:
+        outcome_action = "cycle.recovery.recovered" if code in (0, 2) else "cycle.recovery.failed"
+        audit.append(s, "scheduler", outcome_action, None,
+                     {"slot": slot_date, "attempt": attempt, "exit_code": code})
+    return {"action": "ran", "recovered": code in (0, 2), "recovered_slot": slot_date,
+            "attempt": attempt, "exit_code": code, "health": health, "plan": plan}
 
 
 def _check_stalled_jobs(db: Database, settings: Settings, now: datetime,
@@ -611,6 +618,9 @@ async def run_cycle(settings: Settings, db: Database, *, trigger: str = "manual"
             source="scheduler", dedupe_key="cycle-skipped"))
         return 3
 
+    with db.session() as s:
+        audit.append(s, "scheduler", "cycle.started", None,
+                     {"run": run_id, "trigger": trigger, "scheduled_slot": slot})
     notify(db, settings, Event(Category.CYCLE_STARTED, Severity.INFO, "Nightly cycle started",
                                f"Cycle #{run_id} ({trigger}).", source="scheduler",
                                dedupe_key=f"cycle-started:{run_id}"))
@@ -717,9 +727,33 @@ def _finish(db: Database, run_id: int, status: str, summary: dict[str, Any],
 
 def _report(db: Database, settings: Settings, run_id: int, status: str,
             summary: dict[str, Any], error: str | None) -> None:
+    from nexus.ops.contribution_report import (
+        build_contribution_report,
+        render_notification_summary,
+        sanitize_text,
+        write_contribution_report,
+    )
+
     jobs = summary.get("jobs") or {}
     paused = summary.get("paused_minutes")
     note = f" The PC slept during the run ({sum(paused)} min paused)." if paused else ""
+    report_summary = ""
+    with contextlib.suppress(Exception):
+        contrib = build_contribution_report(db, settings, run_id=run_id)
+        write_contribution_report(settings, contrib, run_id=run_id)
+        if any((
+            contrib.repositories_discovered,
+            contrib.repositories_analyzed,
+            contrib.opportunities_identified,
+            contrib.changes_made,
+            contrib.tests_executed,
+            contrib.pushed_branches,
+            contrib.pending_approvals,
+            contrib.provider_usage,
+            contrib.skipped_or_blocked,
+        )):
+            report_summary = "\n" + render_notification_summary(contrib, limit=1300)
+
     if status == "succeeded":
         failed, stopped = jobs.get("failed", 0), jobs.get("stopped", 0)
         deferred, bad_scans = jobs.get("deferred", 0), jobs.get("scans_failed", 0)
@@ -728,7 +762,7 @@ def _report(db: Database, settings: Settings, run_id: int, status: str,
         scans = {k[6:]: v for k, v in jobs.items() if k.startswith("scans_")}
         if scans:
             detail += " Scans: " + ", ".join(f"{v} {k}" for k, v in sorted(scans.items())) + "."
-        detail += note
+        detail += note + report_summary
         if stopped:
             event = Event(Category.CYCLE_COMPLETED, Severity.WARNING,
                           "Cycle ended early: emergency stop is on", detail, source="scheduler")
@@ -749,11 +783,14 @@ def _report(db: Database, settings: Settings, run_id: int, status: str,
                           "Nightly cycle completed", detail, source="scheduler")
     elif status == "interrupted":
         event = Event(Category.CYCLE_INTERRUPTED, Severity.ERROR, "Nightly cycle was interrupted",
-                      f"{error}. Not counted as successful.{note}", source="scheduler")
+                      sanitize_text(f"{error}. Not counted as successful.{note}{report_summary}"),
+                      source="scheduler")
     else:
         event = Event(Category.CYCLE_FAILED, Severity.ERROR, "Nightly cycle failed",
-                      f"{error}{note}", source="scheduler")
+                      sanitize_text(f"{error}{note}{report_summary}"), source="scheduler")
     event.dedupe_key = f"cycle-{status}:{run_id}"
+    if report_summary:
+        event.always_to = ("email", "telegram")
     notify(db, settings, event)
     with contextlib.suppress(Exception):
         from nexus.notify.service import cleanup

@@ -25,7 +25,7 @@ from nexus.timeutil import IST
 from tests.conftest import FAKE_TOKEN, OWNER
 from tests.unit.test_repair import settings_for
 
-CRED = GitHubCredential(AuthMode.ENV_TOKEN, FAKE_TOKEN)
+CRED = GitHubCredential(AuthMode.ENV_TOKEN, FAKE_TOKEN, purpose="write")
 API = "https://api.github.com"
 EVENING = datetime(2026, 12, 12, 21, 30, tzinfo=IST)
 REPO = f"{OWNER}/nexus-daily-log"
@@ -58,7 +58,10 @@ class FakeGitHub:
         if path == f"/repos/{REPO}" and method == "GET":
             if not self.repo_exists:
                 return httpx.Response(404, json={"message": "Not Found"})
-            return httpx.Response(200, json={"full_name": REPO, "default_branch": "main"})
+            return httpx.Response(200, json={
+                "full_name": REPO, "default_branch": "main", "private": True,
+                "owner": {"login": OWNER},
+            })
         if path == "/user/repos":
             if self.fail_create:
                 return httpx.Response(500, json={"message": "boom"})

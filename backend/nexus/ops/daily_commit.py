@@ -42,7 +42,7 @@ from nexus.db.models import (
     SystemState,
 )
 from nexus.db.session import Database
-from nexus.github.auth import GitHubCredential, resolve_credential
+from nexus.github.auth import GitHubCredential, resolve_write_credential
 from nexus.notify.service import Category, Event, Severity, notify
 from nexus.timeutil import IST, fmt_clock, fmt_ist, now_ist, parse_clock
 
@@ -150,8 +150,17 @@ def build_report(db: Database, settings: Settings, day: date, now: datetime) -> 
         lines += ["", "## Repairs", ""]
         if repairs:
             for r in repairs:
+                r_name = names.get(r.repository_id, "?")
+                sha_note = f", commit {r.head_sha[:12]}" if r.head_sha else ""
+                br_note = (
+                    f", branch https://github.com/{r_name}/tree/{r.branch}"
+                    if r.branch and r.head_sha
+                    else ""
+                )
                 pr = f", PR {r.pr_url}" if r.pr_url else ""
-                lines.append(f"- {names.get(r.repository_id, '?')}: {r.status}{pr}")
+                lines.append(
+                    f"- {r_name} ({r.job_kind or 'defect'}): {r.status}{sha_note}{br_note}{pr}"
+                )
         else:
             lines.append("No repair changed this day.")
         lines += ["", "## Alerts", ""]
@@ -161,7 +170,9 @@ def build_report(db: Database, settings: Settings, day: date, now: datetime) -> 
         else:
             lines.append("No alert.")
     lines.append("")
-    return "\n".join(lines)
+    from nexus.ops.contribution_report import sanitize_text
+
+    return sanitize_text("\n".join(lines))
 
 
 # ---------------------------------------------------------------------------- state helpers
@@ -218,6 +229,8 @@ def _default_writer(credential: GitHubCredential, settings: Settings, db: Databa
 
 async def _commit_day(db: Database, settings: Settings, day: date, now: datetime,
                       credential: GitHubCredential, writer: Any) -> dict[str, Any]:
+    if settings.stop_file.exists():
+        raise RuntimeError("emergency stop is active")
     full_name = settings.daily_commit_full_name
     async with writer:
         repo = await writer.repository(full_name)
@@ -226,6 +239,13 @@ async def _commit_day(db: Database, settings: Settings, day: date, now: datetime
             repo = await writer.create_private_repository(
                 settings.daily_commit_repo,
                 "NEXUS daily log: one report per day, committed when there was no other commit.")
+        if repo.get("private") is not True:
+            raise RuntimeError(
+                f"{full_name} must be private before committing daily log; refusing public write"
+            )
+        owner = str((repo.get("owner") or {}).get("login") or settings.github_owner)
+        if owner.lower() != settings.github_owner.lower():
+            raise RuntimeError(f"{full_name} owner {owner!r} does not match configured owner")
         branch = str(repo.get("default_branch") or "main")
         head = await writer.ref_sha(full_name, branch)
         if head is None:
@@ -277,7 +297,7 @@ async def _check(db: Database, settings: Settings, *, now: datetime | None,
         last = _get(db, LAST_CHECK_KEY)
         if last and now - datetime.fromisoformat(last) < CHECK_COOLDOWN:
             return {"action": "recently_checked"}
-    credential = credential or resolve_credential(settings.github_auth_mode, os.environ)
+    credential = credential or resolve_write_credential(settings.github_auth_mode, os.environ)
     _put(db, LAST_CHECK_KEY, now.isoformat())
     outcome: dict[str, Any] = {"day": today.isoformat(), "after": fmt_clock(after)}
     missed = await _report_missed_yesterday(db, settings, today, now, credential, transport)

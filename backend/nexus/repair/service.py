@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import logging
 import re
 import shutil
+import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import quote
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from nexus import audit
 from nexus.ai.models import RoutingFailure
@@ -28,10 +31,20 @@ from nexus.core.policy import (
     WritePolicy,
     classify_changes,
 )
-from nexus.db.models import RepairJob, Repository, RepositoryScan, ScanFinding
+from nexus.core.policy.write_policy import BRANCH_NAMESPACES
+from nexus.db.models import (
+    Approval,
+    OperationIntent,
+    ProjectIdea,
+    RepairJob,
+    Repository,
+    RepositoryScan,
+    ScanFinding,
+)
 from nexus.db.session import Database
 from nexus.execution.sandbox import DockerSandbox, SandboxError
 from nexus.github.client import GitHubClient, GitHubError, RateLimitExhausted
+from nexus.github.protection import verify_live_protection
 from nexus.github.writer import GitHubWriter
 from nexus.intelligence.scan_service import analyze_tree
 from nexus.notify import Category, Event, Severity, notify
@@ -45,7 +58,12 @@ from nexus.repair.edits import (
 )
 from nexus.repair.generator import FindingContext, Proposal, propose_fix
 from nexus.repair.merge_gate import GateInput, evaluate
+from nexus.repair.verification import (
+    build_verification_evidence,
+    validate_verification_evidence,
+)
 from nexus.workspace.clones import CloneError, ensure_clone
+from nexus.workspace.clones import git as run_git
 
 log = logging.getLogger(__name__)
 ACTOR = "repair"
@@ -65,6 +83,9 @@ class RepairOutcome:
     risk_tier: str | None = None
     pr_url: str | None = None
     merge_sha: str | None = None
+    branch: str | None = None
+    head_sha: str | None = None
+    operation_id: str | None = None
     reasons: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -85,6 +106,50 @@ class _Context:
     baseline_coverage: float
     related: list[str]
     category: str = "lint"
+    job_kind: str = "defect"
+    improvement: dict[str, Any] | None = None
+    allowed_paths: tuple[str, ...] = ()
+    baseline_collected_tests: tuple[str, ...] | None = None
+
+
+def _extract_collected_from_steps(
+    steps: Iterable[dict[str, Any]],
+    profile: dict[str, Any] | None = None,
+    *,
+    allow_empty_no_tests: bool = True,
+) -> list[str] | None:
+    """Return collected pytest node IDs from step logs, or ``None`` if unavailable."""
+    step_list = list(steps)
+    pytest_steps = [st for st in step_list if str(st.get("name") or "").startswith("pytest:")]
+    if not pytest_steps:
+        if allow_empty_no_tests:
+            py_list = (profile or {}).get("python") or []
+            if (
+                isinstance(py_list, list)
+                and py_list
+                and all(isinstance(p, dict) and not p.get("has_tests") for p in py_list)
+            ):
+                return []
+        return None
+    collected: list[str] = []
+    for st in pytest_steps:
+        if (
+            st.get("skipped")
+            or st.get("timed_out")
+            or st.get("cancelled")
+            or st.get("output_valid", True) is False
+        ):
+            return None
+        code = st.get("exit_code")
+        if code == 5:
+            continue
+        if code != 0:
+            return None
+        col = st.get("collected_tests")
+        if not isinstance(col, list):
+            return None
+        collected.extend(str(x) for x in col)
+    return list(dict.fromkeys(collected))
 
 
 def _slug(text: str) -> str:
@@ -137,7 +202,9 @@ def announce(settings: Settings | None, db: Database, job_id: int, status: str,
     notify(db, settings, event)
 
 
-def _set_finding(db: Database, finding_id: int, status: str) -> None:
+def _set_finding(db: Database, finding_id: int | None, status: str) -> None:
+    if finding_id is None:
+        return
     with db.session() as s:
         row = s.get(ScanFinding, finding_id)
         if row is not None:
@@ -175,12 +242,18 @@ def _load(db: Database, finding_id: int) -> tuple[_Context, int]:
         baseline = {x.fingerprint for x in siblings if x.confidence in FIXABLE}
         related = [x.path for x in siblings if x.path and x.confidence in FIXABLE
                    and x.path != f.path][:2]
+        base_col = _extract_collected_from_steps(
+            list(scan.steps or []),
+            scan.profile if isinstance(scan.profile, dict) else None,
+            allow_empty_no_tests=True,
+        )
         ctx = _Context(
             repo.full_name, repo.id, repo.default_branch, repo.is_private, repo.size_kb,
             FindingContext(f.tool, f.rule, f.severity, f.message, f.path, f.line),
             f.fingerprint, scan.head_sha, baseline,
             float((scan.summary or {}).get("coverage", 1.0)), list(dict.fromkeys(related)),
-            f.category)
+            f.category,
+            baseline_collected_tests=tuple(base_col) if base_col is not None else None)
         job = RepairJob(repository_id=repo.id, finding_id=f.id, base_sha=scan.head_sha)
         s.add(job)
         s.flush()
@@ -211,37 +284,76 @@ def _accepts_kw(fn: object, name: str) -> bool:
 
 def _verify(settings: Settings, ctx: _Context, root: Path,
             sandbox: DockerSandbox | None, *,
+            diff_hash: str = "",
+            changed_paths: Iterable[str] | None = None,
+            baseline_root: Path | None = None,
             cancel_event: Any = None,
             should_cancel: Any = None) -> tuple[bool, dict[str, Any], str]:
+    from nexus.repair.test_validation import (
+        compare_collected_test_ids,
+        is_python_test_path,
+    )
+
     kw: dict[str, Any] = {}
     if cancel_event is not None and _accepts_kw(analyze_tree, "cancel_event"):
         kw["cancel_event"] = cancel_event
     if should_cancel is not None and _accepts_kw(analyze_tree, "should_cancel"):
         kw["should_cancel"] = should_cancel
-    analysis = analyze_tree(settings, root, deep=False, sandbox=sandbox, **kw)
+    analysis = analyze_tree(settings, root, deep=True, sandbox=sandbox, **kw)
     after = {f.fingerprint for f in analysis.findings if f.confidence in FIXABLE}
     introduced = sorted(after - ctx.baseline)
+    also_fixed = sorted(ctx.baseline - after - {ctx.fingerprint})
     target_gone = ctx.fingerprint not in after
-    coverage_ok = analysis.coverage + 1e-6 >= ctx.baseline_coverage
-    passed = target_gone and not introduced and coverage_ok
-    evidence = {
-        "passed": passed, "target_fixed": target_gone, "introduced": introduced,
-        "also_fixed": sorted(ctx.baseline - after - {ctx.fingerprint}),
-        "coverage": analysis.coverage, "baseline_coverage": ctx.baseline_coverage,
-        "steps": [{k: v for k, v in st.items() if k in ("name", "exit_code", "timed_out",
-                                                         "skipped", "duration_s")}
-                  for st in analysis.steps],
-    }
-    problems = []
-    if not target_gone:
-        problems.append("the original problem is still reported")
+
+    changed_list = [str(p) for p in changed_paths] if changed_paths is not None else None
+    py_test_changed = bool(changed_list and any(is_python_test_path(p) for p in changed_list))
+    pytest_collection: dict[str, Any] | None = None
+    col_reasons: list[str] = []
+    if py_test_changed:
+        candidate_ids = _extract_collected_from_steps(
+            analysis.steps, analysis.profile, allow_empty_no_tests=False
+        )
+        baseline_ids: list[str] | None = (
+            list(ctx.baseline_collected_tests)
+            if ctx.baseline_collected_tests is not None
+            else None
+        )
+        if baseline_ids is None and baseline_root is not None and baseline_root.is_dir():
+            base_analysis = analyze_tree(settings, baseline_root, deep=True, sandbox=sandbox, **kw)
+            baseline_ids = _extract_collected_from_steps(
+                base_analysis.steps, base_analysis.profile, allow_empty_no_tests=True
+            )
+        col_ok, col_reasons, pytest_collection = compare_collected_test_ids(
+            baseline_ids,
+            candidate_ids,
+            require_new_tests=(ctx.job_kind == "improvement" and ctx.category == "tests"),
+        )
+        if not col_ok:
+            log.info("pytest collection comparison failed for %s: %s",
+                     ctx.full_name, "; ".join(col_reasons[:3]))
+
+    passed, evidence, problems = build_verification_evidence(
+        profile=analysis.profile,
+        steps=analysis.steps,
+        base_sha=ctx.scan_head,
+        diff_hash=diff_hash,
+        target_fixed=target_gone,
+        introduced=introduced,
+        also_fixed=also_fixed,
+        coverage=analysis.coverage,
+        baseline_coverage=ctx.baseline_coverage,
+        secret_scan_meta=getattr(analysis, "secret_scan_meta", None),
+        changed_paths=changed_list,
+        pytest_collection=pytest_collection,
+    )
+    if col_reasons:
+        passed = False
+        problems = [*problems, *[r for r in col_reasons if r not in problems]]
     if introduced:
         msgs = [f"{f.tool} {f.rule} {f.path}:{f.line} {f.message[:120]}"
                 for f in analysis.findings if f.fingerprint in introduced][:5]
-        problems.append("new problems introduced: " + "; ".join(msgs))
-    if not coverage_ok:
-        problems.append("fewer checks could run than before (e.g. install broke)")
-    return passed, evidence, "; ".join(problems)
+        problems = [*problems, "new problems introduced: " + "; ".join(msgs)]
+    return passed, evidence, "; ".join(dict.fromkeys(problems))
 
 
 def pr_body_from_job(finding: FindingContext, job: RepairJob, risk: Any) -> str:
@@ -269,25 +381,38 @@ def pr_body_from_job(finding: FindingContext, job: RepairJob, risk: Any) -> str:
 def context_to_dict(ctx: _Context) -> dict[str, Any]:
     """A repair context as plain JSON, so separate agents (and processes) can pass it on."""
     f = ctx.finding
-    return {"full_name": ctx.full_name, "repo_id": ctx.repo_id,
-            "default_branch": ctx.default_branch, "private": ctx.private,
-            "size_kb": ctx.size_kb,
-            "finding": {"tool": f.tool, "rule": f.rule, "severity": f.severity,
-                        "message": f.message, "path": f.path, "line": f.line},
-            "fingerprint": ctx.fingerprint, "scan_head": ctx.scan_head,
-            "baseline": sorted(ctx.baseline), "baseline_coverage": ctx.baseline_coverage,
-            "related": list(ctx.related), "category": ctx.category}
+    out: dict[str, Any] = {
+        "full_name": ctx.full_name, "repo_id": ctx.repo_id,
+        "default_branch": ctx.default_branch, "private": ctx.private,
+        "size_kb": ctx.size_kb,
+        "finding": {"tool": f.tool, "rule": f.rule, "severity": f.severity,
+                    "message": f.message, "path": f.path, "line": f.line},
+        "fingerprint": ctx.fingerprint, "scan_head": ctx.scan_head,
+        "baseline": sorted(ctx.baseline), "baseline_coverage": ctx.baseline_coverage,
+        "related": list(ctx.related), "category": ctx.category,
+        "job_kind": ctx.job_kind, "allowed_paths": list(ctx.allowed_paths),
+    }
+    if ctx.improvement is not None:
+        out["improvement"] = dict(ctx.improvement)
+    if ctx.baseline_collected_tests is not None:
+        out["baseline_collected_tests"] = list(ctx.baseline_collected_tests)
+    return out
 
 
 def context_from_dict(data: dict[str, Any]) -> _Context:
     f = data["finding"]
+    raw_col = data.get("baseline_collected_tests")
     return _Context(str(data["full_name"]), int(data["repo_id"]), str(data["default_branch"]),
                     bool(data["private"]), int(data["size_kb"]),
                     FindingContext(f["tool"], f["rule"], f["severity"], f["message"],
                                    f.get("path"), f.get("line")),
                     str(data["fingerprint"]), str(data["scan_head"]), set(data["baseline"]),
                     float(data["baseline_coverage"]), list(data["related"]),
-                    str(data.get("category") or "lint"))
+                    str(data.get("category") or "lint"),
+                    str(data.get("job_kind") or "defect"),
+                    dict(data["improvement"]) if data.get("improvement") else None,
+                    tuple(str(p) for p in (data.get("allowed_paths") or ())),
+                    tuple(str(x) for x in raw_col) if isinstance(raw_col, list) else None)
 
 
 def start_repair(db: Database, finding_id: int) -> tuple[_Context, int]:
@@ -296,10 +421,186 @@ def start_repair(db: Database, finding_id: int) -> tuple[_Context, int]:
     return _load(db, finding_id)
 
 
+async def _remote_open_nexus_refs(
+    reader: GitHubClient | None, full_name: str
+) -> tuple[list[str], list[str]]:
+    """Best-effort list of open remote ``nexus/*`` branches and open PR head refs."""
+    if reader is None:
+        return [], []
+    owner, name = full_name.split("/", 1)
+    branches: list[str] = []
+    pr_heads: list[str] = []
+    try:
+        br_data = await reader.get_json(
+            f"/repos/{quote(owner)}/{quote(name)}/branches",
+            params={"per_page": 100},
+            allow=(404,),
+        )
+        if isinstance(br_data, list):
+            branches = [
+                str(b["name"])
+                for b in br_data
+                if isinstance(b, dict) and str(b.get("name") or "").startswith("nexus/")
+            ]
+    except Exception:  # noqa: BLE001 - best-effort remote duplicate check
+        log.debug("remote branch duplicate check skipped for %s", full_name, exc_info=True)
+    try:
+        pr_data = await reader.get_json(
+            f"/repos/{quote(owner)}/{quote(name)}/pulls",
+            params={"state": "open", "per_page": 100},
+            allow=(404,),
+        )
+        if isinstance(pr_data, list):
+            pr_heads = [
+                str((p.get("head") or {}).get("ref") or "")
+                for p in pr_data
+                if isinstance(p, dict)
+                and str((p.get("head") or {}).get("ref") or "").startswith("nexus/")
+            ]
+    except Exception:  # noqa: BLE001 - best-effort remote duplicate check
+        log.debug("remote PR duplicate check skipped for %s", full_name, exc_info=True)
+    return branches, pr_heads
+
+
+async def start_improvement_job(
+    settings: Settings,
+    db: Database,
+    full_name: str,
+    *,
+    router: AIRouter,
+    ignore_job_ids: Iterable[int] = (),
+    reader: GitHubClient | None = None,
+) -> tuple[_Context | None, int | None, str | None]:
+    """Inspect a clean repository, justify at most one non-duplicate improvement, and open a job.
+
+    Returns ``(ctx, job_id, None)`` when a scoped improvement is justified and recorded with its
+    expected benefit, or ``(None, None, reason)`` when no worthwhile change should be made.
+    """
+    from nexus.repair.improvements import (
+        release_stale_improvement_orphans,
+        select_improvement,
+    )
+
+    WritePolicy(settings, db).check_operation("propose_patch", full_name)
+
+    with db.session() as s:
+        repo = s.scalars(select(Repository).where(Repository.full_name == full_name)).first()
+        if repo is None or not repo.default_branch:
+            return None, None, "repository missing or has no default branch"
+        latest = s.scalars(
+            select(RepositoryScan)
+            .where(
+                RepositoryScan.repository_id == repo.id,
+                RepositoryScan.status.in_(("succeeded", "partial")),
+            )
+            .order_by(RepositoryScan.id.desc())
+            .limit(1)
+        ).first()
+        if latest is None or not latest.head_sha:
+            return None, None, "repository has no completed baseline scan; run a scan first"
+        siblings = list(s.scalars(select(ScanFinding).where(ScanFinding.scan_id == latest.id)))
+        baseline = {x.fingerprint for x in siblings if x.confidence in FIXABLE}
+        baseline_cov = float((latest.summary or {}).get("coverage", 1.0))
+        base_col = _extract_collected_from_steps(
+            list(latest.steps or []),
+            latest.profile if isinstance(latest.profile, dict) else None,
+            allow_empty_no_tests=True,
+        )
+        repo_id = repo.id
+        default_branch = repo.default_branch
+        is_private = repo.is_private
+        size_kb = repo.size_kb
+
+    release_stale_improvement_orphans(
+        db, repo_id, full_name, stale_minutes=settings.cycle_stale_minutes
+    )
+
+    clone = await asyncio.to_thread(
+        ensure_clone,
+        settings.workspace_dir,
+        full_name,
+        default_branch,
+        size_kb,
+        settings.max_repo_size_mb,
+        auth_mode=settings.github_auth_mode,
+    )
+    if clone.head_sha != latest.head_sha:
+        return None, None, "repository moved since the scan; rescan before selecting improvements"
+
+    remote_branches, remote_pr_heads = await _remote_open_nexus_refs(reader, full_name)
+    candidate, decline_reason = await select_improvement(
+        settings,
+        db,
+        full_name=full_name,
+        repo_id=repo_id,
+        root=clone.path,
+        head_sha=clone.head_sha,
+        private=is_private,
+        router=router,
+        ignore_job_ids=tuple(ignore_job_ids),
+        remote_open_branches=remote_branches,
+        remote_open_pr_heads=remote_pr_heads,
+    )
+    if candidate is None:
+        return None, None, decline_reason or "no worthwhile improvement identified"
+
+    cand_dict = candidate.to_dict()
+    with db.session() as s:
+        job = RepairJob(
+            repository_id=repo_id,
+            finding_id=None,
+            base_sha=clone.head_sha,
+            job_kind="improvement",
+            subject_key=candidate.subject_key,
+            benefit=candidate.expected_benefit,
+            explanation=candidate.expected_benefit,
+            gate=cand_dict,
+        )
+        s.add(job)
+        s.flush()
+        audit.append(s, ACTOR, "improvement.selected", full_name, {
+            "job_id": job.id,
+            "subject_key": candidate.subject_key,
+            "category": candidate.category,
+            "target_path": candidate.target_path,
+            "expected_benefit": candidate.expected_benefit[:300],
+            "base_sha": clone.head_sha,
+        })
+        job_id = job.id
+
+    ctx = _Context(
+        full_name=full_name,
+        repo_id=repo_id,
+        default_branch=default_branch,
+        private=is_private,
+        size_kb=size_kb,
+        finding=FindingContext(
+            tool="improve",
+            rule=candidate.title,
+            severity="info",
+            message=candidate.expected_benefit,
+            path=candidate.target_path,
+            line=None,
+        ),
+        fingerprint=candidate.subject_key,
+        scan_head=clone.head_sha,
+        baseline=baseline,
+        baseline_coverage=baseline_cov,
+        related=[p for p in candidate.scope_paths if p != candidate.target_path][:3],
+        category=candidate.category,
+        job_kind="improvement",
+        improvement=cand_dict,
+        allowed_paths=candidate.scope_paths,
+        baseline_collected_tests=tuple(base_col) if base_col is not None else None,
+    )
+    return ctx, job_id, None
+
+
 async def checked_clone(settings: Settings, ctx: _Context) -> Path:
     """The managed clone, at exactly the commit the finding was found on."""
     clone = await asyncio.to_thread(ensure_clone, settings.workspace_dir, ctx.full_name,
-                                    ctx.default_branch, ctx.size_kb, settings.max_repo_size_mb)
+                                    ctx.default_branch, ctx.size_kb, settings.max_repo_size_mb,
+                                    auth_mode=settings.github_auth_mode)
     if clone.head_sha != ctx.scan_head:
         raise RepairError("repository moved since the scan; rescan before repairing")
     return clone.path
@@ -317,6 +618,11 @@ async def develop_patch(settings: Settings, db: Database, ctx: _Context, job_id:
     proposal = await propose_fix(router, job_dir, ctx.finding, ctx.full_name, ctx.private,
                                  ctx.related, feedback)
     patch = apply_edits(job_dir, proposal.edits)
+    from nexus.repair.test_validation import validate_python_test_patch
+
+    py_ok, py_reasons = validate_python_test_patch(patch, require_new_tests=False)
+    if not py_ok:
+        raise EditError("; ".join(py_reasons[:4]))
     risk = classify_changes(patch.changes)
     _update(db, job_id, status="verifying", diff=patch.diff, diff_hash=patch.diff_hash,
             patch=dict(patch.contents), provider=proposal.provider, model=proposal.model,
@@ -326,7 +632,71 @@ async def develop_patch(settings: Settings, db: Database, ctx: _Context, job_id:
     return patch, proposal
 
 
-def block_critical(db: Database, finding_id: int, job_id: int, patch: PatchResult,
+async def develop_improvement_patch(
+    settings: Settings,
+    db: Database,
+    ctx: _Context,
+    job_id: int,
+    *,
+    router: AIRouter,
+    clone_path: Path,
+    job_dir: Path,
+    attempt: int,
+    feedback: str | None,
+) -> tuple[PatchResult, Proposal]:
+    """Developer step for improvements: edit only in isolated job_dir and reject trivial diffs."""
+    from nexus.repair.improvements import (
+        ImprovementCandidate,
+        propose_improvement_edits,
+        validate_meaningful_improvement_diff,
+    )
+
+    WritePolicy(settings, db).check_stop()
+    _update(db, job_id, status="generating", attempts=attempt)
+    await asyncio.to_thread(_fresh_copy, clone_path, job_dir)
+    imp = dict(ctx.improvement or {})
+    candidate = ImprovementCandidate(
+        actionable=True,
+        category=str(imp.get("category") or ctx.category),
+        title=str(imp.get("title") or ctx.finding.rule),
+        target_path=str(imp.get("target_path") or ctx.finding.path or ""),
+        expected_benefit=str(imp.get("expected_benefit") or ctx.finding.message),
+        scope_paths=tuple(imp.get("scope_paths") or ctx.allowed_paths or ()),
+        rationale=str(imp.get("rationale") or ""),
+        subject_key=str(imp.get("subject_key") or ctx.fingerprint),
+    )
+    edits, explanation, provider, model = await propose_improvement_edits(
+        router, job_dir, candidate, ctx.full_name, ctx.private, feedback
+    )
+    patch = apply_edits(job_dir, edits)
+    meaningful, reject_reasons = validate_meaningful_improvement_diff(patch, candidate)
+    if not meaningful:
+        raise EditError("; ".join(reject_reasons[:4]))
+    risk = classify_changes(patch.changes)
+    combined_explanation = (
+        f"{explanation} (Benefit: {candidate.expected_benefit})"
+        if candidate.expected_benefit and candidate.expected_benefit not in explanation
+        else explanation
+    )[:500]
+    _update(
+        db,
+        job_id,
+        status="verifying",
+        diff=patch.diff,
+        diff_hash=patch.diff_hash,
+        patch=dict(patch.contents),
+        provider=provider,
+        model=model,
+        explanation=combined_explanation,
+        risk_tier=risk.tier,
+        risk_reasons=risk.reasons,
+        change_stats={"files": len(patch.changes),
+                      "lines": sum(c.added + c.removed for c in patch.changes)},
+    )
+    return patch, Proposal(edits, combined_explanation, provider, model)
+
+
+def block_critical(db: Database, finding_id: int | None, job_id: int, patch: PatchResult,
                    proposal: Proposal, outcome: RepairOutcome) -> bool:
     """Critical-risk changes are never automated: record and stop. True when blocked."""
     risk = classify_changes(patch.changes)
@@ -364,78 +734,251 @@ async def materialize(job_id: int, db: Database, clone_path: Path, job_dir: Path
 
 def verify_patch(settings: Settings, ctx: _Context, root: Path,
                  sandbox: DockerSandbox | None, *,
+                 diff_hash: str = "",
+                 changed_paths: Iterable[str] | None = None,
+                 baseline_root: Path | None = None,
                  cancel_event: Any = None,
                  should_cancel: Any = None) -> tuple[bool, dict[str, Any], str]:
     """Tester step: rescan the patched tree in the sandbox (see `_verify`)."""
-    return _verify(settings, ctx, root, sandbox, cancel_event=cancel_event,
-                   should_cancel=should_cancel)
+    return _verify(settings, ctx, root, sandbox, diff_hash=diff_hash,
+                   changed_paths=changed_paths, baseline_root=baseline_root,
+                   cancel_event=cancel_event, should_cancel=should_cancel)
 
 
-def give_up(db: Database, job_id: int, finding_id: int, evidence: dict[str, Any],
+def give_up(db: Database, job_id: int, finding_id: int | None, evidence: dict[str, Any],
             feedback: str | None, outcome: RepairOutcome, *,
-            settings: Settings | None = None) -> RepairOutcome:
-    _update(db, job_id, status="failed", verification=evidence,
+            settings: Settings | None = None,
+            terminal_status: str = "failed") -> RepairOutcome:
+    _update(db, job_id, status=terminal_status, verification=evidence,
             error=feedback or "no valid patch")
     _set_finding(db, finding_id, "open")
-    outcome.status, outcome.reasons = "failed", [feedback or "no valid patch"]
-    announce(settings, db, job_id, "failed", feedback or "no valid patch")
+    outcome.status, outcome.reasons = terminal_status, [feedback or "no valid patch"]
+    if terminal_status == "failed":
+        announce(settings, db, job_id, "failed", feedback or "no valid patch")
     return outcome
 
 
 def record_proposal(db: Database, job_id: int, evidence: dict[str, Any]) -> RiskAssessment:
-    """Mark the stored patch verified (status `proposed`) with its risk assessment."""
+    """Validate structured VerificationEvidence v2 and record `proposed` + audit proof."""
     with db.session() as s:
         job = s.get(RepairJob, job_id)
-        if job is None or not job.diff or not job.risk_tier:
+        if (
+            job is None or not job.diff or not job.risk_tier
+            or not job.diff_hash or not job.base_sha
+        ):
             raise RepairError(f"repair job {job_id} has no stored patch")
+        repo = s.get(Repository, job.repository_id)
+        if repo is None:
+            raise RepairError("repository missing")
+        valid, reasons = validate_verification_evidence(
+            evidence,
+            expected_base_sha=job.base_sha,
+            expected_diff_hash=job.diff_hash,
+        )
+        if not valid:
+            raise RepairError(
+                f"verification evidence failed strict validation for job {job_id}: "
+                + "; ".join(reasons[:5])
+            )
+        job.status = "proposed"
+        job.verification = evidence
         risk = RiskAssessment(job.risk_tier, list(job.risk_reasons or []))
-    _update(db, job_id, status="proposed", verification=evidence)
+        audit.append(s, ACTOR, "contribution.verified", repo.full_name, {
+            "job_id": job.id,
+            "base_sha": job.base_sha,
+            "diff_hash": job.diff_hash,
+            "required_checks": list(evidence.get("required_checks") or []),
+            "profile_kind": evidence.get("profile_kind"),
+        })
     return risk
 
 
-async def route_proposal(settings: Settings, db: Database, ctx: _Context, finding_id: int,
+def _deterministic_branch(namespace: str, rule: str, fingerprint: str, job_id: int) -> str:
+    ns = namespace if namespace in BRANCH_NAMESPACES else "fix"
+    return f"nexus/{ns}/{_slug(rule)}-{fingerprint[:8]}-{job_id}"
+
+
+def _job_metadata(job: RepairJob, finding: ScanFinding | None) -> tuple[str, str, str | None, str]:
+    """Extract (rule, tool, target_path, message) uniformly for defect or improvement jobs."""
+    if finding is not None:
+        return finding.rule, finding.tool, finding.path, finding.message
+    gate = dict(job.gate or {})
+    if job.job_kind == "improvement":
+        return (
+            str(gate.get("title") or "improvement"),
+            str(gate.get("category") or "improve"),
+            gate.get("target_path"),
+            str(job.benefit or job.explanation or ""),
+        )
+    return "finding", "nexus", None, ""
+
+
+def _commit_message(tool: str, rule: str, path: str | None, job: RepairJob) -> str:
+    prefix = f"improve({tool})" if job.job_kind == "improvement" else f"fix({tool})"
+    body = job.explanation or ""
+    if job.job_kind == "improvement" and job.benefit and job.benefit not in body:
+        body = f"{body}\n\nBenefit: {job.benefit}".strip()
+    return (
+        f"{prefix}: {rule} in {path or 'repository'}\n\n"
+        f"{body}\n\n"
+        f"NEXUS repair job {job.id}\n"
+        f"NEXUS-Job: {job.id}\n"
+        f"NEXUS-Base: {job.base_sha}\n"
+        f"NEXUS-Diff: {job.diff_hash}"
+    )
+
+
+def has_unresolved_uncertain_operations(
+    db: Database, full_name: str, job_id: int | None = None
+) -> bool:
+    key = full_name.strip().lower()
+    with db.session() as s:
+        q = select(OperationIntent.id).where(
+            func.lower(OperationIntent.repository) == key,
+            OperationIntent.status.in_(("uncertain", "reconciliation_required", "executing")),
+        )
+        if job_id is not None:
+            q = q.where(OperationIntent.job_id == job_id)
+        return s.scalars(q.limit(1)).first() is not None
+
+
+def _ensure_no_uncertain(db: Database, full_name: str, _job_id: int | None = None) -> None:
+    if has_unresolved_uncertain_operations(db, full_name, job_id=None):
+        raise RepairError(
+            f"unresolved uncertain/executing remote operation exists for {full_name}; "
+            "reconcile before any further remote write"
+        )
+
+
+def prepare_feature_branch(
+    settings: Settings,
+    db: Database,
+    job_id: int,
+    *,
+    namespace: str = "fix",
+    clone_path: Path | None = None,
+) -> dict[str, Any]:
+    """Validate local worktree cleanliness, verification evidence, and deterministic branch spec."""
+    policy = WritePolicy(settings, db)
+    policy.check_stop()
+    policy.require_audit_intact()
+    job, repo, finding = _job_context(db, job_id)
+    if job.status != "proposed" or not job.patch or not job.diff_hash or not job.base_sha:
+        raise RepairError(
+            f"repair job {job_id} is not a verified local proposal (status {job.status})"
+        )
+    valid, reasons = validate_verification_evidence(
+        job.verification,
+        expected_base_sha=job.base_sha,
+        expected_diff_hash=job.diff_hash,
+    )
+    if not valid:
+        raise RepairError("verification evidence is invalid: " + "; ".join(reasons[:5]))
+    if digest(job.diff or "") != job.diff_hash:
+        raise RepairError("stored diff no longer matches verified diff_hash")
+    if clone_path is not None:
+        st = run_git("status", "--porcelain", cwd=clone_path)
+        if st.strip():
+            raise RepairError("local worktree is dirty; isolated clean worktree is required")
+        head = run_git("rev-parse", "HEAD", cwd=clone_path).strip()
+        if head != job.base_sha:
+            raise RepairError(f"worktree HEAD {head} != verified base_sha {job.base_sha}")
+    rule, tool, target_path, _ = _job_metadata(job, finding)
+    fp = finding.fingerprint if finding else (job.subject_key or "00000000")
+    ns = "improve" if job.job_kind == "improvement" else namespace
+    branch = _deterministic_branch(ns, rule, fp, job_id)
+    base = repo.default_branch or "main"
+    policy.check_branch(branch, base)
+    msg = _commit_message(tool, rule, target_path, job)
+    with db.session() as s:
+        row = s.get(RepairJob, job_id)
+        if row is not None:
+            row.branch = branch
+        audit.append(s, ACTOR, "contribution.prepared", repo.full_name, {
+            "job_id": job_id, "branch": branch,
+            "base_sha": job.base_sha, "diff_hash": job.diff_hash,
+        })
+    return {
+        "job_id": job_id,
+        "repository": repo.full_name,
+        "branch": branch,
+        "default_branch": base,
+        "base_sha": job.base_sha,
+        "diff_hash": job.diff_hash,
+        "message": msg,
+        "files": sorted(job.patch),
+    }
+
+
+async def route_proposal(settings: Settings, db: Database, ctx: _Context, finding_id: int | None,
                          job_id: int, outcome: RepairOutcome, *, risk: RiskAssessment,
                          files: int, lines: int, writer: GitHubWriter | None,
                          reader: GitHubClient | None) -> RepairOutcome:
-    """DevOps step: the autonomy policy decides what happens to a verified patch: kept local
-    (deny), an approval request (approval), or published now (allow)."""
+    """DevOps step: keep local proposal if branch pushing is disabled, push an isolated branch if
+    enabled, and ask human approval before PR creation or merge."""
     policy = WritePolicy(settings, db)
     with db.session() as s:
         job = s.get(RepairJob, job_id)
         if job is None or job.status != "proposed" or not job.diff_hash:
             raise RepairError(f"repair job {job_id} is not a verified proposal")
-        diff_hash, explanation = job.diff_hash, job.explanation or ""
+        explanation = job.explanation or ""
+        base_sha = job.base_sha or ctx.scan_head
     outcome.status, outcome.risk_tier = "proposed", risk.tier
-    decision = policy.autonomy.decide_publish(
-        ctx.full_name, category=ctx.category, risk_tier=risk.tier, files=files, lines=lines)
-    if decision.permission == "deny":
-        outcome.reasons = ["verified patch kept as a local proposal: "
-                           + "; ".join(decision.reasons[-2:])]
+    eff = policy.autonomy.effective(ctx.full_name)
+    branch_dec = eff.operations["branch_push"]
+    if branch_dec.permission != "allow":
+        outcome.reasons = [
+            "verified patch kept as a local proposal: "
+            + "; ".join(branch_dec.reasons[-2:])
+        ]
         _set_finding(db, finding_id, "open")
-        return outcome
-    if decision.permission == "approval":
-        approval_id = _ask(db, settings, ctx.full_name, ApprovalRequest(
-            kind="open_pr", repository=ctx.full_name, pin=diff_hash,
-            subject_id=job_id, subject_key=ctx.fingerprint, risk_tier=risk.tier,
-            title=f"Open a PR fixing {ctx.finding.rule} in "
-                  f"{ctx.finding.path or ctx.full_name}",
-            details={"finding_id": finding_id, "category": ctx.category,
-                     "files": files, "lines": lines,
-                     "why": decision.reasons, "explanation": explanation[:1000]}))
-        _update(db, job_id, status="awaiting_approval")
-        outcome.status = "awaiting_approval"
-        # The specific reasons follow the mode line; when the mode alone asks, say so.
-        why = decision.reasons[1:][-3:] or decision.reasons[:1]
-        outcome.reasons = [f"approval #{approval_id} requested: " + "; ".join(why)]
         return outcome
     if writer is None or reader is None:
         outcome.reasons = ["dry run: no GitHub writer configured"]
         _set_finding(db, finding_id, "open")
         return outcome
-    return await publish(settings, db, job_id, writer=writer, reader=reader)
+    ns = "improve" if ctx.job_kind == "improvement" else "fix"
+    pushed = await push_feature_branch(
+        settings, db, job_id, writer=writer, reader=reader, namespace=ns
+    )
+    if pushed.status != "branch_pushed" or not pushed.branch or not pushed.head_sha:
+        return pushed
+    decision = policy.autonomy.decide_publish(
+        ctx.full_name, category=ctx.category, risk_tier=risk.tier, files=files, lines=lines)
+    if decision.permission == "deny":
+        return pushed
+    if decision.permission == "approval":
+        action_verb = (
+            f"improving {ctx.improvement['title']}"
+            if ctx.job_kind == "improvement" and ctx.improvement
+            else f"fixing {ctx.finding.rule}"
+        )
+        approval_id = _ask(db, settings, ctx.full_name, ApprovalRequest(
+            kind="open_pr", repository=ctx.full_name, pin=pushed.head_sha,
+            subject_id=job_id, subject_key=ctx.fingerprint,
+            branch=pushed.branch, commit_sha=pushed.head_sha,
+            parent_sha=base_sha, base_sha=base_sha, diff_hash=job.diff_hash,
+            risk_tier=risk.tier,
+            title=f"Open a PR {action_verb} in "
+                  f"{ctx.finding.path or ctx.full_name}",
+            details={"finding_id": finding_id, "job_kind": ctx.job_kind,
+                     "category": ctx.category,
+                     "benefit": (ctx.improvement or {}).get("expected_benefit"),
+                     "branch": pushed.branch, "commit_sha": pushed.head_sha,
+                     "diff_hash": job.diff_hash,
+                     "files": files, "lines": lines,
+                     "why": decision.reasons, "explanation": explanation[:1000]}))
+        _update(db, job_id, status="awaiting_approval")
+        outcome.status = "awaiting_approval"
+        outcome.branch = pushed.branch
+        outcome.head_sha = pushed.head_sha
+        why = decision.reasons[1:][-3:] or decision.reasons[:1]
+        outcome.reasons = [f"approval #{approval_id} requested: " + "; ".join(why)]
+        return outcome
+    return await open_approved_pr(settings, db, job_id, writer=writer, reader=reader)
 
 
-def record_failure(db: Database, ctx: _Context, finding_id: int, job_id: int,
+def record_failure(db: Database, ctx: _Context, finding_id: int | None, job_id: int,
                    exc: BaseException, outcome: RepairOutcome, *,
                    settings: Settings | None = None) -> RepairOutcome:
     log.warning("repair job %s failed: %s", job_id, exc)
@@ -460,6 +1003,7 @@ async def repair_finding(settings: Settings, db: Database, finding_id: int, *,
                          max_attempts: int = 2) -> RepairOutcome:
     """The whole repair in one call (CLI, fixture E2E, `repair` jobs). The agent workflow runs
     the same steps as separate developer / tester / security / reviewer / devops tasks."""
+    WritePolicy(settings, db).check_stop()
     ctx, job_id = start_repair(db, finding_id)
     job_dir = settings.workspace_dir / "jobs" / f"job-{job_id}"
     outcome = RepairOutcome(job_id, "failed")
@@ -479,7 +1023,9 @@ async def repair_finding(settings: Settings, db: Database, finding_id: int, *,
             if block_critical(db, finding_id, job_id, patch, proposal, outcome):
                 return outcome
             passed, evidence, problems = await asyncio.to_thread(
-                verify_patch, settings, ctx, job_dir, sandbox)
+                verify_patch, settings, ctx, job_dir, sandbox, diff_hash=patch.diff_hash,
+                changed_paths=[c.path for c in patch.changes],
+                baseline_root=clone_path)
             if passed:
                 break
             feedback, patch = problems, None
@@ -496,6 +1042,124 @@ async def repair_finding(settings: Settings, db: Database, finding_id: int, *,
     finally:
         if job_dir.exists():
             await asyncio.to_thread(shutil.rmtree, job_dir, True)
+
+
+async def improve_repository(
+    settings: Settings,
+    db: Database,
+    full_name: str,
+    *,
+    router: AIRouter,
+    writer: GitHubWriter | None = None,
+    reader: GitHubClient | None = None,
+    sandbox: DockerSandbox | None = None,
+    max_attempts: int = 2,
+    ignore_job_ids: Iterable[int] = (),
+) -> RepairOutcome:
+    """Controlled defect-free improvement flow: inspect -> justify -> patch -> verify -> route."""
+    WritePolicy(settings, db).check_operation("propose_patch", full_name)
+    ctx, job_id, decline_reason = await start_improvement_job(
+        settings, db, full_name, router=router, ignore_job_ids=ignore_job_ids, reader=reader
+    )
+    if ctx is None or job_id is None:
+        return RepairOutcome(
+            0,
+            "no_worthwhile_improvement",
+            reasons=[decline_reason or "no worthwhile improvement identified"],
+        )
+    job_dir = settings.workspace_dir / "jobs" / f"job-{job_id}"
+    outcome = RepairOutcome(job_id, "failed")
+    rejected_meaningless = False
+    try:
+        clone_path = await checked_clone(settings, ctx)
+        feedback: str | None = None
+        patch: PatchResult | None = None
+        evidence: dict[str, Any] = {}
+        for attempt in range(1, max_attempts + 1):
+            rejected_meaningless = False
+            try:
+                patch, proposal = await develop_improvement_patch(
+                    settings, db, ctx, job_id,
+                    router=router, clone_path=clone_path, job_dir=job_dir,
+                    attempt=attempt, feedback=feedback,
+                )
+            except EditError as exc:
+                rejected_meaningless = True
+                feedback, patch = f"the edits could not be applied or were rejected: {exc}", None
+                continue
+            if block_critical(db, None, job_id, patch, proposal, outcome):
+                return outcome
+            passed, evidence, problems = await asyncio.to_thread(
+                verify_patch,
+                settings,
+                ctx,
+                job_dir,
+                sandbox,
+                diff_hash=patch.diff_hash,
+                changed_paths=[c.path for c in patch.changes],
+                baseline_root=clone_path,
+            )
+            if passed:
+                break
+            feedback, patch = problems, None
+        if patch is None:
+            terminal = "skipped" if rejected_meaningless else "failed"
+            with db.session() as s:
+                audit.append(
+                    s,
+                    ACTOR,
+                    "improvement.rejected" if rejected_meaningless else "improvement.failed",
+                    full_name,
+                    {"job_id": job_id, "reason": (feedback or "no valid patch")[:300]},
+                )
+            return give_up(
+                db, job_id, None, evidence, feedback, outcome,
+                settings=settings, terminal_status=terminal,
+            )
+        risk = record_proposal(db, job_id, evidence)
+        return await route_proposal(
+            settings, db, ctx, None, job_id, outcome, risk=risk,
+            files=len(patch.changes), lines=sum(c.added + c.removed for c in patch.changes),
+            writer=writer, reader=reader,
+        )
+    except REPAIR_ERRORS as exc:
+        return record_failure(db, ctx, None, job_id, exc, outcome, settings=settings)
+    finally:
+        if job_dir.exists():
+            await asyncio.to_thread(shutil.rmtree, job_dir, True)
+
+
+async def repair_or_improve_repository(
+    settings: Settings,
+    db: Database,
+    full_name: str,
+    *,
+    finding_id: int | None = None,
+    router: AIRouter,
+    writer: GitHubWriter | None = None,
+    reader: GitHubClient | None = None,
+    sandbox: DockerSandbox | None = None,
+    ignore_job_ids: Iterable[int] = (),
+) -> tuple[int | None, RepairOutcome]:
+    """Prioritize genuine defects first; otherwise run justified improvement selection."""
+    from nexus.repair.fixture import next_fixable
+
+    WritePolicy(settings, db).check_operation("propose_patch", full_name)
+    fid = finding_id if finding_id is not None else next_fixable(db, full_name)
+    if fid is not None:
+        return int(fid), await repair_finding(
+            settings, db, int(fid), router=router, writer=writer, reader=reader, sandbox=sandbox
+        )
+    return None, await improve_repository(
+        settings,
+        db,
+        full_name,
+        router=router,
+        writer=writer,
+        reader=reader,
+        sandbox=sandbox,
+        ignore_job_ids=ignore_job_ids,
+    )
 
 
 def _ask(db: Database, settings: Settings, full_name: str, req: ApprovalRequest) -> int:
@@ -527,94 +1191,1659 @@ def _job_context(db: Database, job_id: int) -> tuple[RepairJob, Repository, Scan
         return job, repo, finding
 
 
-async def publish(settings: Settings, db: Database, job_id: int, *, writer: GitHubWriter,
-                  reader: GitHubClient) -> RepairOutcome:
-    """Turn a verified proposal into a branch + pull request, then apply the merge policy.
+def _record_uncertain_intent(
+    db: Database,
+    operation_id: str,
+    *,
+    job_id: int,
+    approval_id: int | None,
+    full_name: str,
+    error: str,
+    status: str = "uncertain",
+) -> None:
+    with db.session() as s:
+        intent = s.scalars(
+            select(OperationIntent).where(OperationIntent.operation_id == operation_id)
+        ).first()
+        if intent is not None:
+            intent.status = status
+            intent.error = error[:2000]
+        job = s.get(RepairJob, job_id)
+        if job is not None:
+            job.status = "uncertain"
+            job.last_operation_id = operation_id
+            job.error = error[:2000]
+        audit.append(s, ACTOR, "contribution.uncertain", full_name, {
+            "job_id": job_id, "operation_id": operation_id,
+            "approval_id": approval_id, "intent_status": status, "error": error[:300],
+        })
+        if approval_id is not None:
+            approvals.mark_uncertain_in_session(s, approval_id, error=error)
 
-    Runs right after verification when the policy allows it, or later for an approved proposal.
-    The patch published is exactly the stored, verified one (pinned by its diff hash); if the
-    default branch moved since verification, nothing is written and the repair must be redone.
+
+def _record_failed_intent(
+    db: Database,
+    operation_id: str,
+    *,
+    approval_id: int | None,
+    error: str,
+) -> None:
+    with db.session() as s:
+        ir = s.scalars(
+            select(OperationIntent).where(OperationIntent.operation_id == operation_id)
+        ).first()
+        if ir is not None:
+            ir.status = "failed"
+            ir.error = error[:2000]
+        s.flush()
+        if approval_id is not None:
+            approvals.mark_executed_in_session(s, approval_id, error=error)
+
+
+def _record_rate_limited_intent(
+    db: Database,
+    operation_id: str,
+    *,
+    approval_id: int | None,
+    kind: str,
+    full_name: str,
+    pin: str,
+    job_id: int,
+    branch: str,
+    commit_sha: str,
+    parent_sha: str,
+    base_sha: str,
+    diff_hash: str,
+    error: str,
+) -> None:
+    with db.session() as s:
+        ir = s.scalars(
+            select(OperationIntent).where(OperationIntent.operation_id == operation_id)
+        ).first()
+        if ir is not None:
+            ir.status = "failed"
+            ir.error = f"rate_limited: {error}"[:2000]
+        if approval_id is not None:
+            approvals.requeue_rate_limited_in_session(
+                s,
+                approval_id,
+                error,
+                kind=kind,
+                repository=full_name,
+                pin=pin,
+                subject_id=job_id,
+                branch=branch,
+                commit_sha=commit_sha,
+                parent_sha=parent_sha,
+                base_sha=base_sha,
+                diff_hash=diff_hash,
+                operation_id=operation_id,
+            )
+
+
+async def push_feature_branch(
+    settings: Settings,
+    db: Database,
+    job_id: int,
+    *,
+    writer: GitHubWriter,
+    reader: GitHubClient,
+    namespace: str = "fix",
+) -> RepairOutcome:
+    """Push a verified patch to an isolated `nexus/{fix,chore,improve}/*` branch only.
+
+    Never opens a pull request, never merges, and never deletes existing remote branches.
     """
-    job, repo, finding = _job_context(db, job_id)
-    if job.status not in ("proposed", "awaiting_approval") or not job.patch \
-            or not job.diff_hash or not job.base_sha:
-        raise RepairError(f"repair job {job_id} has no verified proposal to publish "
-                          f"(status {job.status})")
     policy = WritePolicy(settings, db)
-    full, base = repo.full_name, repo.default_branch or "main"
-    outcome = RepairOutcome(job_id, job.status, job.risk_tier)
-    rule = finding.rule if finding else "finding"
-    tool = finding.tool if finding else "nexus"
-    path = finding.path if finding else None
-    branch: str | None = None
+    policy.check_stop()
+    policy.require_audit_intact()
+
+    job, repo, finding = _job_context(db, job_id)
+    full = repo.full_name
+    base = repo.default_branch or "main"
+    _ensure_no_uncertain(db, full)
+
+    if job.status != "proposed" or not job.patch or not job.diff_hash or not job.base_sha:
+        raise RepairError(
+            f"repair job {job_id} is not ready for branch push (status {job.status})"
+        )
+    valid, reasons = validate_verification_evidence(
+        job.verification,
+        expected_base_sha=job.base_sha,
+        expected_diff_hash=job.diff_hash,
+    )
+    if not valid:
+        raise RepairError("verification evidence is invalid: " + "; ".join(reasons[:5]))
+    if not policy.has_audit_event(
+        "contribution.verified", full, job_id=job_id, diff_hash=job.diff_hash
+    ):
+        raise PolicyViolation(
+            f"prerequisite audit record contribution.verified missing for job {job_id}"
+        )
+
+    policy.check_branch_push_repo(full)
+    rule, tool, target_path, _ = _job_metadata(job, finding)
+    fp = finding.fingerprint if finding else (job.subject_key or "00000000")
+    ns = "improve" if job.job_kind == "improvement" else namespace
+    branch = job.branch or _deterministic_branch(ns, rule, fp, job_id)
+    policy.check_branch(branch, base)
+
+    prot = await verify_live_protection(reader, settings, db, full, branch)
+    if not prot.verified:
+        with db.session() as s:
+            audit.append(s, ACTOR, "contribution.push_blocked", full, {
+                "job_id": job_id, "branch": branch, "status": prot.status,
+                "reason": prot.reason[:300],
+            })
+        raise PolicyViolation(f"live protection check failed ({prot.status}): {prot.reason}")
+    live_base = prot.default_branch or base
+    if prot.default_head_sha != job.base_sha:
+        raise RepairError(
+            "default branch moved since patch verification; rescan and repair again"
+        )
+    await check_patch_integrity(reader, full, job)
+
+    commit_msg = _commit_message(tool, rule, target_path, job)
+    operation_id = uuid.uuid4().hex
+    policy_snap = {
+        "effective": policy.autonomy.effective(full).to_dict(),
+        "protection": prot.to_dict(),
+    }
+    with db.session() as s:
+        intent = OperationIntent(
+            operation_id=operation_id,
+            kind="branch_push",
+            status="pending",
+            repository=full.lower(),
+            job_id=job_id,
+            branch=branch,
+            base_sha=job.base_sha,
+            parent_sha=job.base_sha,
+            diff_hash=job.diff_hash,
+            policy_snapshot=policy_snap,
+            payload={"files": sorted(job.patch), "message": commit_msg},
+        )
+        s.add(intent)
+        s.flush()
+        intent.status = "executing"
+        row = s.get(RepairJob, job_id)
+        if row is not None:
+            row.last_operation_id = operation_id
+
+    outcome = RepairOutcome(job_id, job.status, job.risk_tier, branch=branch,
+                            operation_id=operation_id)
     try:
-        policy.check_repo(full)
-        policy.check_operation("open_pr", full, job.diff_hash)
-        remote_head = await writer.ref_sha(full, base)
-        if remote_head != job.base_sha:
-            raise RepairError("default branch moved since the patch was verified; "
-                              "rescan and repair again (stale base)")
-        await check_patch_integrity(reader, full, job)
-        fingerprint = finding.fingerprint if finding else "00000000"
-        name = f"nexus/fix/{_slug(rule)}-{fingerprint[:8]}-{job_id}"
-        left = await writer.ref_sha(full, name)
-        branch = name
-        if left is not None:
-            # An earlier publish of this same job was cut off (worker stopped, crash) after
-            # creating its branch. Never adopt it (its content is unknown): start it over.
-            await writer.delete_branch(full, name, base)
-            with db.session() as s:
-                audit.append(s, ACTOR, "repair.resumed", full,
-                             {"job_id": job_id, "branch": name, "stale_head": left})
-        await writer.create_branch(full, branch, job.base_sha, base, pin=job.diff_hash)
+        policy.check_stop()
+        await writer.create_feature_branch(
+            full, branch, job.base_sha, live_base, pin=job.diff_hash, operation_id=operation_id
+        )
+        policy.check_stop()
         commit = await writer.commit_files(
-            full, branch, base, job.base_sha, dict(job.patch),
-            f"fix({tool}): {rule} in {path or 'repository'}\n\n{job.explanation or ''}"
-            f"\n\nNEXUS repair job {job_id}")
-        risk = RiskAssessment(job.risk_tier or "critical", list(job.risk_reasons or []))
-        ctx_finding = FindingContext(tool, rule, finding.severity if finding else "info",
-                                     finding.message if finding else "", path,
-                                     finding.line if finding else None)
-        body = pr_body_from_job(ctx_finding, job, risk)
-        pr = await writer.open_pull_request(
-            full, branch, base, f"fix: {rule} in {path or full} (NEXUS)", body,
-            pin=job.diff_hash)
-        _update(db, job_id, status="pr_opened", branch=branch, head_sha=commit.sha,
-                pr_number=int(pr["number"]), pr_url=str(pr["html_url"]))
-        outcome.status, outcome.pr_url = "pr_opened", str(pr["html_url"])
-        with db.session() as s:
-            audit.append(s, ACTOR, "repair.pr_opened", full,
-                         {"job_id": job_id, "pr": pr["number"], "risk": risk.tier})
-        announce(settings, db, job_id, "pr_opened")
+            full, branch, live_base, job.base_sha, dict(job.patch), commit_msg
+        )
     except RateLimitExhausted as exc:
-        return await _rate_limited(db, writer, job, full, base, branch, exc, outcome)
-    except (RepairError, PolicyViolation, GitHubError) as exc:
-        log.warning("publishing repair job %s failed: %s", job_id, exc)
-        status = "failed"
-        keep = policy.autonomy.effective(full).rollback == "keep_branch"
-        if branch and not keep:
-            try:
-                await writer.delete_branch(full, branch, base)
-                status = "rolled_back"
-            except (GitHubError, PolicyViolation) as cleanup:
-                log.error("rollback of %s failed: %s", branch, cleanup)
-        _update(db, job_id, status=status, error=str(exc)[:2000])
-        if job.finding_id:
-            _set_finding(db, job.finding_id, "open")
+        remote_sha = await _safe_ref_sha(reader, full, branch)
+        status_now = "reconciliation_required" if remote_sha else "failed"
         with db.session() as s:
-            audit.append(s, ACTOR, f"repair.{status}", full,
-                         {"job_id": job_id, "error": str(exc)[:300], "branch_kept": keep})
-        outcome.status, outcome.reasons = status, [str(exc)]
-        announce(settings, db, job_id, status, str(exc))
+            intent_row = s.scalars(
+                select(OperationIntent).where(OperationIntent.operation_id == operation_id)
+            ).first()
+            if intent_row is not None:
+                intent_row.status = status_now
+                intent_row.error = str(exc)[:2000]
+            audit.append(s, ACTOR, "repair.rate_limited", full, {
+                "job_id": job_id, "operation_id": operation_id,
+                "remote_branch_present": remote_sha is not None, "error": str(exc)[:300],
+            })
+        outcome.status = "uncertain" if remote_sha else "rate_limited"
+        outcome.reasons = [str(exc)]
         return outcome
-    merged = await try_merge(settings, db, job_id, writer=writer, reader=reader)
-    outcome.status, outcome.merge_sha, outcome.reasons = (
-        merged.status, merged.merge_sha, merged.reasons)
+    except GitHubError as exc:
+        if exc.status == 0 or await _safe_ref_sha(reader, full, branch) is not None:
+            _record_uncertain_intent(
+                db, operation_id, job_id=job_id, approval_id=None, full_name=full,
+                error=f"uncertain branch_push after GitHubError({exc.status}): {exc}",
+            )
+            outcome.status, outcome.reasons = "uncertain", [str(exc)]
+            return outcome
+        with db.session() as s:
+            intent_row = s.scalars(
+                select(OperationIntent).where(OperationIntent.operation_id == operation_id)
+            ).first()
+            if intent_row is not None:
+                intent_row.status = "failed"
+                intent_row.error = str(exc)[:2000]
+        raise
+    except BaseException as exc:
+        if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt)):
+            _record_uncertain_intent(
+                db, operation_id, job_id=job_id, approval_id=None, full_name=full,
+                error=f"interrupted branch_push ({exc.__class__.__name__}): {exc}",
+                status="uncertain",
+            )
+            raise
+        remote_sha = await _safe_ref_sha(reader, full, branch)
+        if remote_sha is not None or not isinstance(exc, PolicyViolation):
+            _record_uncertain_intent(
+                db, operation_id, job_id=job_id, approval_id=None, full_name=full,
+                error=f"interrupted branch_push ({exc.__class__.__name__}): {exc}",
+                status="reconciliation_required" if remote_sha else "uncertain",
+            )
+            outcome.status, outcome.reasons = "uncertain", [str(exc)]
+            return outcome
+        with db.session() as s:
+            intent_row = s.scalars(
+                select(OperationIntent).where(OperationIntent.operation_id == operation_id)
+            ).first()
+            if intent_row is not None:
+                intent_row.status = "failed"
+                intent_row.error = str(exc)[:2000]
+        raise
+
+    # Independently verify remote branch ref, parent SHA, and exact diff via read client.
+    try:
+        verification = await verify_remote_push(
+            reader,
+            full,
+            branch,
+            expected_base_sha=job.base_sha,
+            expected_commit_sha=commit.sha,
+            expected_patch=dict(job.patch),
+            expected_diff=job.diff or "",
+        )
+    except Exception as exc:  # noqa: BLE001 - fail closed into uncertain reconciliation state
+        _record_uncertain_intent(
+            db,
+            operation_id,
+            job_id=job_id,
+            approval_id=None,
+            full_name=full,
+            error=f"remote push verification failed after commit {commit.sha}: {exc}",
+            status="reconciliation_required",
+        )
+        outcome.status = "uncertain"
+        outcome.head_sha = commit.sha
+        outcome.reasons = [f"remote push verification failed: {exc}"]
+        return outcome
+
+    now = datetime.now(UTC)
+    with db.session() as s:
+        audit_ev = audit.append(s, ACTOR, "contribution.pushed", full, {
+            "job_id": job_id,
+            "operation_id": operation_id,
+            "branch": branch,
+            "commit_sha": commit.sha,
+            "parent_sha": job.base_sha,
+            "base_sha": job.base_sha,
+            "diff_hash": job.diff_hash,
+            "tree_sha": commit.tree,
+            "files": sorted(job.patch),
+            "verification_schema": 2,
+            "remote_verified": True,
+            "remote_sha": verification["remote_sha"],
+            "remote_diff_matched": verification["diff_matched"],
+        })
+        intent_row = s.scalars(
+            select(OperationIntent).where(OperationIntent.operation_id == operation_id)
+        ).first()
+        if intent_row is not None:
+            intent_row.status = "succeeded"
+            intent_row.commit_sha = commit.sha
+            intent_row.audit_event_id = audit_ev.id
+            intent_row.result = {
+                "branch": branch,
+                "commit_sha": commit.sha,
+                "tree": commit.tree,
+                "remote_verification": verification,
+            }
+        job_row = s.get(RepairJob, job_id)
+        if job_row is not None:
+            job_row.status = "branch_pushed"
+            job_row.branch = branch
+            job_row.head_sha = commit.sha
+            job_row.commit_parent_sha = job.base_sha
+            job_row.pushed_at = now
+            job_row.push_audit_id = audit_ev.id
+            job_row.branch_push_policy_snapshot = {
+                **policy_snap,
+                "remote_verification": verification,
+            }
+            job_row.last_operation_id = operation_id
+    outcome.status = "branch_pushed"
+    outcome.head_sha = commit.sha
+    outcome.reasons = [
+        f"pushed and remotely verified branch {branch} at {commit.sha[:12]}"
+    ]
+    return outcome
+
+
+async def _fetch_tree_blobs(
+    reader: GitHubClient, full_name: str, tree_sha: str
+) -> dict[str, str] | None:
+    """Return ``{path: blob_sha}`` for a non-truncated tree, or ``None`` if unavailable."""
+    data = await reader.get_json(
+        f"/repos/{full_name}/git/trees/{quote(tree_sha)}",
+        params={"recursive": "1"},
+        allow=(404,),
+    )
+    if not isinstance(data, dict) or data.get("truncated"):
+        return None
+    entries = data.get("tree")
+    if not isinstance(entries, list):
+        return None
+    return {
+        str(e["path"]): str(e["sha"])
+        for e in entries
+        if isinstance(e, dict) and e.get("type") == "blob" and e.get("path") and e.get("sha")
+    }
+
+
+async def verify_remote_push(
+    reader: GitHubClient,
+    full_name: str,
+    branch: str,
+    *,
+    expected_base_sha: str,
+    expected_commit_sha: str,
+    expected_patch: dict[str, str | None],
+    expected_diff: str,
+) -> dict[str, Any]:
+    """Independently verify remote branch ref SHA, parent commit, changed paths, and diff."""
+    remote_sha = await _safe_ref_sha(reader, full_name, branch)
+    if not remote_sha:
+        raise RepairError(f"remote branch {branch!r} not found after push")
+    if remote_sha != expected_commit_sha:
+        raise RepairError(
+            f"remote ref SHA mismatch ({remote_sha} != {expected_commit_sha})"
+        )
+    commit_data = await reader.get_json(
+        f"/repos/{full_name}/git/commits/{quote(expected_commit_sha)}"
+    )
+    if not isinstance(commit_data, dict):
+        raise RepairError("remote commit metadata missing or invalid")
+    parents = [
+        str(p.get("sha") or "")
+        for p in (commit_data.get("parents") or [])
+        if isinstance(p, dict)
+    ]
+    if parents != [expected_base_sha]:
+        raise RepairError(
+            f"remote commit parent mismatch ({parents} != [{expected_base_sha}])"
+        )
+
+    base_data = await reader.get_json(
+        f"/repos/{full_name}/git/commits/{quote(expected_base_sha)}"
+    )
+    base_tree_sha = str(((base_data.get("tree") or {}).get("sha")) or "") if isinstance(
+        base_data, dict
+    ) else ""
+    commit_tree_sha = str(((commit_data.get("tree") or {}).get("sha")) or "")
+    extra_changed: list[str] = []
+    if base_tree_sha and commit_tree_sha:
+        base_blobs = await _fetch_tree_blobs(reader, full_name, base_tree_sha)
+        head_blobs = await _fetch_tree_blobs(reader, full_name, commit_tree_sha)
+        if base_blobs is not None and head_blobs is not None:
+            changed_remote = {
+                p
+                for p in (set(base_blobs) | set(head_blobs))
+                if base_blobs.get(p) != head_blobs.get(p)
+            }
+            extra_changed = sorted(changed_remote - set(expected_patch))
+            if extra_changed:
+                raise RepairError(
+                    "remote commit modified unexpected path(s): "
+                    + ", ".join(extra_changed[:5])
+                )
+
+    originals: dict[str, str] = {}
+    remote_contents: dict[str, str] = {}
+    for path, expected_val in expected_patch.items():
+        originals[path] = await _base_text(reader, full_name, path, expected_base_sha)
+        data = await reader.get_json(
+            f"/repos/{full_name}/contents/{quote(path, safe='/')}",
+            params={"ref": expected_commit_sha},
+            allow=(404,),
+        )
+        if expected_val is None:
+            if data is not None:
+                raise RepairError(f"deleted path {path!r} still exists on remote commit")
+            continue
+        if not isinstance(data, dict) or data.get("encoding") != "base64":
+            raise RepairError(f"cannot read remote file {path!r} at {expected_commit_sha}")
+        actual = normalise(base64.b64decode(str(data.get("content", ""))).decode("utf-8"))
+        if actual != normalise(expected_val):
+            raise RepairError(f"remote content mismatch for {path!r}")
+        remote_contents[path] = actual
+
+    if expected_diff and render_diff(originals, remote_contents) != expected_diff:
+        raise RepairError("remote commit diff does not match reviewed local diff")
+
+    return {
+        "remote_verified": True,
+        "remote_sha": remote_sha,
+        "parent_sha": expected_base_sha,
+        "diff_matched": True,
+        "files_verified": sorted(expected_patch),
+        "verified_at": datetime.now(UTC).isoformat(),
+    }
+
+
+async def _safe_ref_sha(reader: GitHubClient, full_name: str, branch: str) -> str | None:
+    try:
+        owner, name = full_name.split("/", 1)
+        data = await reader.get_json(
+            f"/repos/{quote(owner)}/{quote(name)}/git/ref/heads/{quote(branch, safe='/')}",
+            allow=(404,),
+        )
+        if isinstance(data, dict):
+            return str(((data.get("object") or {}).get("sha")) or "") or None
+    except Exception:
+        return None
+    return None
+
+
+async def reconcile_operation_intent(
+    db: Database, reader: GitHubClient, operation_id: str
+) -> dict[str, Any]:
+    """Read-only reconciliation for uncertain/crashed external operations; never retries blindly."""
+    with db.session() as s:
+        intent = s.scalars(
+            select(OperationIntent).where(OperationIntent.operation_id == operation_id)
+        ).first()
+        if intent is None:
+            raise RepairError(f"operation intent {operation_id!r} not found")
+        snapshot = {
+            "id": intent.id,
+            "operation_id": intent.operation_id,
+            "kind": intent.kind,
+            "status": intent.status,
+            "repository": intent.repository,
+            "job_id": intent.job_id,
+            "approval_id": intent.approval_id,
+            "branch": intent.branch,
+            "base_sha": intent.base_sha,
+            "parent_sha": intent.parent_sha,
+            "commit_sha": intent.commit_sha,
+            "diff_hash": intent.diff_hash,
+            "payload": dict(intent.payload or {}),
+            "result": dict(intent.result or {}),
+            "error": intent.error,
+        }
+    full = str(snapshot["repository"])
+    owner, name = full.split("/", 1)
+    now = datetime.now(UTC)
+
+    if snapshot["status"] in ("succeeded", "failed"):
+        return _repair_finalized_intent_mismatch(db, snapshot, now)
+
+    if snapshot["kind"] == "branch_push":
+        branch = str(snapshot["branch"] or "")
+        live_sha = await _safe_ref_sha(reader, full, branch)
+        if live_sha is None:
+            with db.session() as s:
+                row = s.get(OperationIntent, snapshot["id"])
+                if row is not None:
+                    row.status = "failed"
+                    row.reconciled_at = now
+                    row.result = {"reconciled": "branch_absent"}
+                audit.append(s, ACTOR, "contribution.reconciled", full, {
+                    "operation_id": operation_id, "kind": "branch_push", "outcome": "absent",
+                })
+            return {"operation_id": operation_id, "status": "failed", "outcome": "branch_absent"}
+        commit_data = await reader.get_json(
+            f"/repos/{quote(owner)}/{quote(name)}/git/commits/{quote(live_sha)}", allow=(404,)
+        )
+        parents = [str(p.get("sha") or "") for p in (commit_data or {}).get("parents") or []]
+        commit_msg = str((commit_data or {}).get("message") or "")
+        job_patch: dict[str, str | None] | None = None
+        policy_snap_saved: dict[str, Any] | None = None
+        if snapshot["job_id"] is not None:
+            with db.session() as s:
+                jr_pre = s.get(RepairJob, snapshot["job_id"])
+                if jr_pre is not None and isinstance(jr_pre.patch, dict):
+                    job_patch = dict(jr_pre.patch)
+                ir_pre = s.get(OperationIntent, snapshot["id"])
+                if ir_pre is not None and ir_pre.policy_snapshot:
+                    policy_snap_saved = dict(ir_pre.policy_snapshot)
+        if isinstance(commit_data, dict) and live_sha == snapshot["base_sha"]:
+            # Branch exists only at base_sha without our commit -> needs human inspection.
+            new_status = "reconciliation_required"
+            outcome_label = "empty_branch_without_commit"
+        elif (
+            isinstance(commit_data, dict)
+            and snapshot["parent_sha"] in parents
+            and snapshot["job_id"] is not None
+            and f"NEXUS-Job: {snapshot['job_id']}" in commit_msg
+            and (not snapshot["diff_hash"] or "NEXUS-Diff:" not in commit_msg
+                 or f"NEXUS-Diff: {snapshot['diff_hash']}" in commit_msg)
+        ):
+            content_matches = True
+            if job_patch:
+                for rel_path, expected_text in job_patch.items():
+                    file_resp = await reader.get_json(
+                        f"/repos/{quote(owner)}/{quote(name)}/contents/{quote(rel_path)}",
+                        params={"ref": live_sha},
+                        allow=(404,),
+                    )
+                    if expected_text is None:
+                        if file_resp is not None:
+                            content_matches = False
+                            break
+                    elif not isinstance(file_resp, dict) or file_resp.get("encoding") != "base64":
+                        content_matches = False
+                        break
+                    else:
+                        remote_text = normalise(
+                            base64.b64decode(str(file_resp.get("content", ""))).decode("utf-8")
+                        )
+                        if remote_text != normalise(str(expected_text)):
+                            content_matches = False
+                            break
+            if content_matches:
+                new_status = "succeeded"
+                outcome_label = "matched_commit"
+            else:
+                new_status = "reconciliation_required"
+                outcome_label = "foreign_commit_on_branch"
+        else:
+            new_status = "reconciliation_required"
+            outcome_label = "foreign_commit_on_branch"
+        with db.session() as s:
+            row = s.get(OperationIntent, snapshot["id"])
+            if row is not None:
+                row.status = new_status
+                row.commit_sha = live_sha
+                row.reconciled_at = now
+                row.result = {"reconciled": outcome_label, "live_sha": live_sha}
+            if new_status == "succeeded" and snapshot["job_id"] is not None:
+                job_row = s.get(RepairJob, snapshot["job_id"])
+                audit_ev = audit.append(s, ACTOR, "contribution.pushed", full, {
+                    "job_id": snapshot["job_id"], "operation_id": operation_id,
+                    "branch": branch, "commit_sha": live_sha,
+                    "parent_sha": snapshot["parent_sha"], "base_sha": snapshot["base_sha"],
+                    "diff_hash": snapshot["diff_hash"], "reconciled": True,
+                })
+                if job_row is not None:
+                    job_row.status = "branch_pushed"
+                    job_row.branch = branch
+                    job_row.head_sha = live_sha
+                    job_row.commit_parent_sha = snapshot["parent_sha"]
+                    job_row.pushed_at = now
+                    job_row.push_audit_id = audit_ev.id
+                    if policy_snap_saved and not job_row.branch_push_policy_snapshot:
+                        job_row.branch_push_policy_snapshot = policy_snap_saved
+                if row is not None:
+                    row.audit_event_id = audit_ev.id
+            audit.append(s, ACTOR, "contribution.reconciled", full, {
+                "operation_id": operation_id, "kind": "branch_push",
+                "outcome": outcome_label, "status": new_status, "live_sha": live_sha,
+            })
+        return {"operation_id": operation_id, "status": new_status,
+                "outcome": outcome_label, "live_sha": live_sha}
+
+    if snapshot["kind"] == "open_pr":
+        return await _reconcile_open_pr(db, reader, snapshot, owner, name, now)
+
+    if snapshot["kind"] == "create_repo":
+        return await _reconcile_create_repo(db, reader, snapshot, owner, name, now)
+
+    # merge reconciliation
+    job_id = snapshot["job_id"]
+    pr_number = None
+    if job_id is not None:
+        with db.session() as s:
+            jr = s.get(RepairJob, job_id)
+            pr_number = jr.pr_number if jr else None
+    pr_data = (
+        await reader.get_json(
+            f"/repos/{quote(owner)}/{quote(name)}/pulls/{pr_number}", allow=(404,)
+        )
+        if pr_number is not None else None
+    )
+    if isinstance(pr_data, dict) and pr_data.get("merged"):
+        merge_sha = str(pr_data.get("merge_commit_sha") or "")
+        with db.session() as s:
+            row = s.get(OperationIntent, snapshot["id"])
+            if row is not None:
+                row.status = "succeeded"
+                row.reconciled_at = now
+                row.result = {"merged": True, "merge_sha": merge_sha}
+            if job_id is not None:
+                jr = s.get(RepairJob, job_id)
+                if jr is not None:
+                    jr.status = "merged"
+                    jr.merge_sha = merge_sha
+                    if jr.finding_id:
+                        f = s.get(ScanFinding, jr.finding_id)
+                        if f is not None:
+                            f.status = "fixed"
+            audit.append(s, ACTOR, "contribution.reconciled", full, {
+                "operation_id": operation_id, "kind": "merge",
+                "outcome": "merged", "merge_sha": merge_sha,
+            })
+            s.flush()
+            if snapshot["approval_id"] is not None:
+                approvals.mark_executed_in_session(
+                    s, int(snapshot["approval_id"]),
+                    {"merged": True, "merge_sha": merge_sha},
+                    allow_uncertain=True,
+                )
+        return {"operation_id": operation_id, "status": "succeeded", "merge_sha": merge_sha}
+    pr_still_open = (
+        isinstance(pr_data, dict)
+        and str(pr_data.get("state") or "").lower() == "open"
+    )
+    with db.session() as s:
+        row = s.get(OperationIntent, snapshot["id"])
+        if row is not None:
+            row.status = "failed"
+            row.reconciled_at = now
+            row.result = {"reconciled": "not_merged", "pr_open": pr_still_open}
+        if job_id is not None:
+            jr = s.get(RepairJob, job_id)
+            if jr is not None and jr.status == "uncertain":
+                if pr_still_open and jr.pr_number:
+                    jr.status = "pr_opened"
+                elif jr.branch and jr.head_sha:
+                    jr.status = "branch_pushed"
+                    jr.pr_number = None
+        audit.append(s, ACTOR, "contribution.reconciled", full, {
+            "operation_id": operation_id, "kind": "merge", "outcome": "not_merged",
+        })
+        s.flush()
+        if snapshot["approval_id"] is not None:
+            approvals.mark_executed_in_session(
+                s, int(snapshot["approval_id"]),
+                {"reconciled": "not_merged"},
+                error="reconciled: pull request not merged",
+                allow_uncertain=True,
+            )
+    return {"operation_id": operation_id, "status": "failed", "outcome": "not_merged"}
+
+
+def _repair_finalized_intent_mismatch(
+    db: Database, snapshot: dict[str, Any], now: datetime
+) -> dict[str, Any]:
+    """Repair a finalized intent if its Approval, RepairJob, or ProjectIdea stayed unfinished."""
+    operation_id = str(snapshot["operation_id"])
+    full = str(snapshot["repository"])
+    kind = str(snapshot["kind"])
+    st_val = str(snapshot["status"])
+    res_data = dict(snapshot.get("result") or {})
+    payload = dict(snapshot.get("payload") or {})
+    with db.session() as s:
+        ap = (
+            s.get(Approval, int(snapshot["approval_id"]))
+            if snapshot["approval_id"] is not None
+            else None
+        )
+        jr = s.get(RepairJob, int(snapshot["job_id"])) if snapshot["job_id"] is not None else None
+        idea_id: int | None = (
+            int(payload["idea_id"])
+            if kind == "create_repo" and payload.get("idea_id") is not None
+            else int(ap.subject_id)
+            if kind == "create_repo" and ap is not None and ap.subject_id is not None
+            else None
+        )
+        idea = s.get(ProjectIdea, idea_id) if idea_id is not None else None
+        needs_ap = ap is not None and ap.status in ("executing", "uncertain")
+        needs_jr = False
+        needs_idea = kind == "create_repo" and st_val == "succeeded" and (
+            idea is not None and idea.status != "created"
+        )
+        if jr is not None:
+            if st_val == "succeeded":
+                if kind == "open_pr" and res_data.get("merged"):
+                    needs_jr = jr.status != "merged"
+                elif kind == "open_pr":
+                    needs_jr = jr.status not in ("pr_opened", "merged")
+                elif kind == "merge":
+                    needs_jr = jr.status != "merged"
+                elif kind == "branch_push":
+                    needs_jr = jr.status not in ("branch_pushed", "pr_opened", "merged")
+            elif st_val == "failed" and jr.status == "uncertain":
+                needs_jr = True
+        if not needs_ap and not needs_jr and not needs_idea:
+            return {"operation_id": operation_id, "status": st_val, "changed": False}
+
+        if st_val == "succeeded":
+            if kind == "create_repo" and idea is not None and idea.status != "created":
+                idea.status = "created"
+                idea.repo_full_name = full
+                idea.error = None
+                audit.append(s, "creator", "project.created", full, {
+                    "idea_id": idea_id,
+                    "template": payload.get("template"),
+                    "manifest_sha256": payload.get("manifest_sha256"),
+                    "commit_sha": snapshot.get("commit_sha") or res_data.get("commit_sha"),
+                    "operation_id": operation_id,
+                    "reconciled": True,
+                })
+            if jr is not None:
+                if kind == "open_pr" and res_data.get("merged"):
+                    jr.status = "merged"
+                    jr.pr_number = res_data.get("number") or jr.pr_number
+                    jr.pr_url = res_data.get("html_url") or jr.pr_url
+                    jr.merge_sha = res_data.get("merge_sha") or jr.merge_sha
+                    if jr.finding_id:
+                        f = s.get(ScanFinding, jr.finding_id)
+                        if f is not None:
+                            f.status = "fixed"
+                elif kind == "open_pr" and jr.status not in ("pr_opened", "merged"):
+                    jr.status = "pr_opened"
+                    jr.pr_number = res_data.get("number") or jr.pr_number
+                    jr.pr_url = res_data.get("html_url") or jr.pr_url
+                elif kind == "merge" and jr.status != "merged":
+                    jr.status = "merged"
+                    jr.merge_sha = res_data.get("merge_sha") or jr.merge_sha
+                    if jr.finding_id:
+                        f = s.get(ScanFinding, jr.finding_id)
+                        if f is not None:
+                            f.status = "fixed"
+                elif kind == "branch_push" and jr.status not in (
+                    "branch_pushed",
+                    "pr_opened",
+                    "merged",
+                ):
+                    jr.status = "branch_pushed"
+                    jr.branch = snapshot["branch"] or jr.branch
+                    jr.head_sha = snapshot["commit_sha"] or jr.head_sha
+            if ap is not None and ap.status in ("executing", "uncertain"):
+                approvals.mark_executed_in_session(s, ap.id, res_data, allow_uncertain=True)
+        else:
+            if jr is not None and jr.status == "uncertain":
+                if kind == "merge" and jr.pr_number:
+                    jr.status = "pr_opened"
+                elif jr.branch and jr.head_sha:
+                    jr.status = "branch_pushed"
+                    if kind == "open_pr":
+                        jr.pr_number = None
+            if ap is not None and ap.status in ("executing", "uncertain"):
+                approvals.mark_executed_in_session(
+                    s, ap.id, res_data,
+                    error=str(snapshot.get("error") or f"reconciled: {kind} failed"),
+                    allow_uncertain=True,
+                )
+        row = s.get(OperationIntent, snapshot["id"])
+        if row is not None and row.reconciled_at is None:
+            row.reconciled_at = now
+        audit.append(s, ACTOR, "contribution.reconciled", full, {
+            "operation_id": operation_id, "kind": kind,
+            "outcome": "finalized_unfinished_approval", "status": st_val,
+        })
+    return {
+        "operation_id": operation_id,
+        "status": st_val,
+        "changed": True,
+        "outcome": "finalized_unfinished_approval",
+    }
+
+
+async def _reconcile_create_repo(
+    db: Database,
+    reader: GitHubClient,
+    snapshot: dict[str, Any],
+    owner: str,
+    name: str,
+    now: datetime,
+) -> dict[str, Any]:
+    """Read-only reconciliation for interrupted/uncertain `create_repo` operations."""
+    operation_id = str(snapshot["operation_id"])
+    full = str(snapshot["repository"])
+    payload = dict(snapshot.get("payload") or {})
+    result_prev = dict(snapshot.get("result") or {})
+
+    idea_id: int | None = (
+        int(payload["idea_id"]) if payload.get("idea_id") is not None else None
+    )
+    if idea_id is None and snapshot["approval_id"] is not None:
+        with db.session() as s:
+            ap_row = s.get(Approval, int(snapshot["approval_id"]))
+            if ap_row is not None and ap_row.subject_id is not None:
+                idea_id = int(ap_row.subject_id)
+
+    def _finish_failed(
+        outcome_label: str, error_msg: str, details: dict[str, Any]
+    ) -> dict[str, Any]:
+        with db.session() as s:
+            row = s.get(OperationIntent, snapshot["id"])
+            if row is not None:
+                row.status = "failed"
+                row.reconciled_at = now
+                row.error = error_msg[:2000]
+                row.result = {"reconciled": outcome_label, **details}
+            s.flush()
+            if snapshot["approval_id"] is not None:
+                approvals.mark_executed_in_session(
+                    s, int(snapshot["approval_id"]),
+                    {"reconciled": outcome_label, **details},
+                    error=error_msg,
+                    allow_uncertain=True,
+                )
+            audit.append(s, ACTOR, "contribution.reconciled", full, {
+                "operation_id": operation_id, "kind": "create_repo",
+                "outcome": outcome_label, **details,
+            })
+        return {
+            "operation_id": operation_id,
+            "status": "failed",
+            "outcome": outcome_label,
+            **details,
+        }
+
+    def _record_manual(outcome_label: str, details: dict[str, Any]) -> dict[str, Any]:
+        with db.session() as s:
+            row = s.get(OperationIntent, snapshot["id"])
+            if row is not None:
+                row.status = "reconciliation_required"
+                row.reconciled_at = now
+                row.result = {**result_prev, "reconciled": outcome_label, **details}
+            if snapshot["approval_id"] is not None:
+                approvals.mark_uncertain_in_session(
+                    s, int(snapshot["approval_id"]),
+                    {"reconciled": outcome_label, **details},
+                    error=f"reconciliation_required: {outcome_label}",
+                )
+            audit.append(s, ACTOR, "contribution.reconciled", full, {
+                "operation_id": operation_id, "kind": "create_repo",
+                "outcome": outcome_label, **details,
+            })
+        return {
+            "operation_id": operation_id,
+            "status": "reconciliation_required",
+            "outcome": outcome_label,
+            **details,
+        }
+
+    repo_data = await reader.get_json(f"/repos/{quote(owner)}/{quote(name)}", allow=(404,))
+    if repo_data is None:
+        return _finish_failed(
+            "repo_absent",
+            "reconciled: remote repository absent",
+            {"repository": full},
+        )
+    if not isinstance(repo_data, dict):
+        return _record_manual("repo_state_mismatch", {"reason": "unexpected repo payload"})
+
+    actual_full = str(repo_data.get("full_name") or "").lower()
+    raw_owner = repo_data.get("owner")
+    actual_owner = str(raw_owner.get("login") or "").lower() if isinstance(raw_owner, dict) else ""
+    if (
+        actual_full != full.lower()
+        or (actual_owner and actual_owner != owner.lower())
+        or repo_data.get("private") is not True
+        or repo_data.get("fork") is True
+        or repo_data.get("archived") is True
+    ):
+        return _record_manual("repo_state_mismatch", {
+            "actual_full_name": repo_data.get("full_name"),
+            "actual_owner": actual_owner or None,
+            "private": repo_data.get("private"),
+            "fork": repo_data.get("fork"),
+            "archived": repo_data.get("archived"),
+        })
+
+    live_default = str(
+        repo_data.get("default_branch") or result_prev.get("default_branch") or "main"
+    )
+    if snapshot["branch"] and live_default != snapshot["branch"]:
+        return _record_manual("default_branch_mismatch", {
+            "expected_branch": snapshot["branch"], "actual_branch": live_default,
+        })
+
+    live_sha = await _safe_ref_sha(reader, full, live_default)
+    if live_sha is None:
+        return _record_manual("repo_created_no_default_branch", {"default_branch": live_default})
+
+    commit_data = await reader.get_json(
+        f"/repos/{quote(owner)}/{quote(name)}/git/commits/{quote(live_sha)}", allow=(404,)
+    )
+    file_hashes = payload.get("file_hashes")
+    if not isinstance(file_hashes, dict) or not file_hashes:
+        return _record_manual("missing_expected_manifest", {"live_sha": live_sha})
+
+    mismatches: list[str] = []
+    missing_files: list[str] = []
+    for rel_path, expected_sha256 in sorted(file_hashes.items()):
+        file_resp = await reader.get_json(
+            f"/repos/{quote(owner)}/{quote(name)}/contents/{quote(str(rel_path))}",
+            params={"ref": live_sha},
+            allow=(404,),
+        )
+        if file_resp is None:
+            missing_files.append(str(rel_path))
+            continue
+        if not isinstance(file_resp, dict) or file_resp.get("encoding") != "base64":
+            mismatches.append(str(rel_path))
+            continue
+        actual_sha256 = hashlib.sha256(
+            base64.b64decode(str(file_resp.get("content", "")))
+        ).hexdigest()
+        if actual_sha256 != str(expected_sha256):
+            mismatches.append(str(rel_path))
+
+    commit_msg = str((commit_data or {}).get("message") or "")
+    if missing_files or mismatches:
+        only_auto_init_readme = set(mismatches) <= {"README.md"} and len(missing_files) >= max(
+            1, len(file_hashes) - 1
+        )
+        outcome = (
+            "repo_created_scaffold_incomplete"
+            if only_auto_init_readme
+            else "repo_state_mismatch"
+        )
+        return _record_manual(outcome, {
+            "live_sha": live_sha,
+            "missing_files": missing_files[:10],
+            "mismatched_files": mismatches[:10],
+        })
+
+    if "starter project scaffolded by NEXUS AI" not in commit_msg and not (
+        snapshot["commit_sha"] and live_sha == snapshot["commit_sha"]
+    ):
+        return _record_manual("foreign_commit_on_repo", {
+            "live_sha": live_sha, "message": commit_msg[:200],
+        })
+
+    tree_sha = str(((commit_data or {}).get("tree") or {}).get("sha") or "")
+    if not tree_sha:
+        return _record_manual("missing_commit_tree", {"live_sha": live_sha})
+    tree_data = await reader.get_json(
+        f"/repos/{quote(owner)}/{quote(name)}/git/trees/{quote(tree_sha)}",
+        params={"recursive": "1"},
+        allow=(404,),
+    )
+    if (
+        not isinstance(tree_data, dict)
+        or tree_data.get("truncated") is not False
+        or not isinstance(tree_data.get("tree"), list)
+        or not tree_data["tree"]
+    ):
+        return _record_manual("missing_commit_tree", {"live_sha": live_sha, "tree_sha": tree_sha})
+    if not isinstance(file_hashes, dict) or not file_hashes:
+        return _record_manual("missing_commit_tree", {"live_sha": live_sha, "tree_sha": tree_sha})
+    if "sha" in tree_data and str(tree_data.get("sha") or "") != tree_sha:
+        return _record_manual("missing_commit_tree", {
+            "live_sha": live_sha,
+            "tree_sha": tree_sha,
+            "returned_tree_sha": str(tree_data.get("sha") or ""),
+        })
+
+    expected_hashes = {str(p): str(sha) for p, sha in file_hashes.items()}
+    expected_dirs: set[str] = set()
+    for exp_path in expected_hashes:
+        if (
+            not exp_path
+            or exp_path.startswith("/")
+            or exp_path.endswith("/")
+            or "\\" in exp_path
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in exp_path)
+        ):
+            return _record_manual("invalid_expected_manifest", {"path": exp_path})
+        exp_parts = PurePosixPath(exp_path).parts
+        if any(part in ("", ".", "..") for part in exp_parts) or "/".join(exp_parts) != exp_path:
+            return _record_manual("invalid_expected_manifest", {"path": exp_path})
+        if exp_parts[-1] == ".gitmodules":
+            return _record_manual("unexpected_submodule_or_gitlink", {
+                "live_sha": live_sha,
+                "path": exp_path,
+            })
+        for idx in range(1, len(exp_parts)):
+            expected_dirs.add("/".join(exp_parts[:idx]))
+
+    seen_paths: set[str] = set()
+    seen_blobs: set[str] = set()
+    seen_dirs: set[str] = set()
+    submodules: list[dict[str, Any]] = []
+    unexpected_modes: list[dict[str, Any]] = []
+    unexpected_types: list[dict[str, Any]] = []
+    unexpected_files: list[str] = []
+    unexpected_dirs: list[str] = []
+
+    for entry in tree_data["tree"]:
+        if not isinstance(entry, dict):
+            return _record_manual(
+                "invalid_tree_entry", {"live_sha": live_sha, "tree_sha": tree_sha}
+            )
+        raw_path = entry.get("path")
+        raw_type = entry.get("type")
+        raw_mode = entry.get("mode")
+        raw_sha = entry.get("sha")
+        if (
+            not isinstance(raw_path, str)
+            or not raw_path
+            or not isinstance(raw_type, str)
+            or not raw_type
+            or not isinstance(raw_mode, str)
+            or not raw_mode
+            or not isinstance(raw_sha, str)
+            or not raw_sha.strip()
+        ):
+            return _record_manual("invalid_tree_entry", {
+                "live_sha": live_sha,
+                "path": raw_path,
+                "type": raw_type,
+                "mode": raw_mode,
+            })
+        if (
+            raw_path.startswith("/")
+            or raw_path.endswith("/")
+            or "\\" in raw_path
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path)
+        ):
+            return _record_manual("invalid_tree_entry", {"live_sha": live_sha, "path": raw_path})
+        posix_parts = PurePosixPath(raw_path).parts
+        if (
+            any(part in ("", ".", "..") for part in posix_parts)
+            or "/".join(posix_parts) != raw_path
+        ):
+            return _record_manual("invalid_tree_entry", {"live_sha": live_sha, "path": raw_path})
+        if raw_path in seen_paths:
+            return _record_manual("duplicate_tree_entry", {"live_sha": live_sha, "path": raw_path})
+        seen_paths.add(raw_path)
+
+        if raw_type == "commit" or raw_mode == "160000" or posix_parts[-1] == ".gitmodules":
+            submodules.append({"path": raw_path, "type": raw_type, "mode": raw_mode})
+            continue
+
+        if raw_type == "blob":
+            if raw_mode != "100644":
+                unexpected_modes.append({"path": raw_path, "type": raw_type, "mode": raw_mode})
+            elif raw_path not in expected_hashes:
+                unexpected_files.append(raw_path)
+            else:
+                seen_blobs.add(raw_path)
+        elif raw_type == "tree":
+            if raw_mode != "040000":
+                unexpected_modes.append({"path": raw_path, "type": raw_type, "mode": raw_mode})
+            elif raw_path not in expected_dirs:
+                unexpected_dirs.append(raw_path)
+            else:
+                seen_dirs.add(raw_path)
+        else:
+            unexpected_types.append({"path": raw_path, "type": raw_type, "mode": raw_mode})
+
+    if submodules:
+        return _record_manual("unexpected_submodule_or_gitlink", {
+            "live_sha": live_sha,
+            **submodules[0],
+        })
+    if unexpected_types:
+        return _record_manual("unexpected_tree_entry_type", {
+            "live_sha": live_sha,
+            **unexpected_types[0],
+        })
+    if unexpected_modes:
+        return _record_manual("unexpected_tree_entry_mode", {
+            "live_sha": live_sha,
+            **unexpected_modes[0],
+        })
+    if unexpected_files:
+        return _record_manual("unexpected_files_on_repo", {
+            "live_sha": live_sha,
+            "unexpected_files": sorted(unexpected_files)[:10],
+        })
+    if unexpected_dirs:
+        return _record_manual("unexpected_remote_directory", {
+            "live_sha": live_sha,
+            "unexpected_directories": sorted(unexpected_dirs)[:10],
+        })
+
+    missing_files = sorted(set(expected_hashes) - seen_blobs)
+    if missing_files:
+        return _record_manual("missing_expected_files", {
+            "live_sha": live_sha,
+            "missing_files": missing_files[:10],
+        })
+    missing_dirs = sorted(expected_dirs - seen_dirs)
+    if missing_dirs:
+        return _record_manual("missing_expected_directories", {
+            "live_sha": live_sha,
+            "missing_directories": missing_dirs[:10],
+        })
+
+    with db.session() as s:
+        if idea_id is not None:
+            idea = s.get(ProjectIdea, idea_id)
+            if idea is not None:
+                idea.status = "created"
+                idea.repo_full_name = full
+                idea.error = None
+        audit_ev = audit.append(s, "creator", "project.created", full, {
+            "idea_id": idea_id,
+            "template": payload.get("template"),
+            "manifest_sha256": payload.get("manifest_sha256"),
+            "files": len(file_hashes),
+            "commit_sha": live_sha,
+            "operation_id": operation_id,
+            "reconciled": True,
+        })
+        row = s.get(OperationIntent, snapshot["id"])
+        if row is not None:
+            row.status = "succeeded"
+            row.branch = live_default
+            row.commit_sha = live_sha
+            row.reconciled_at = now
+            row.audit_event_id = audit_ev.id
+            row.error = None
+            row.result = {
+                "repository": full,
+                "branch": live_default,
+                "commit_sha": live_sha,
+                "manifest_sha256": payload.get("manifest_sha256"),
+                "repo_created": True,
+                "scaffolded": True,
+                "reconciled": "matched_scaffold",
+            }
+        s.flush()
+        if snapshot["approval_id"] is not None:
+            approvals.mark_executed_in_session(
+                s,
+                int(snapshot["approval_id"]),
+                {
+                    "repository": full,
+                    "branch": live_default,
+                    "commit_sha": live_sha,
+                    "operation_id": operation_id,
+                    "reconciled": True,
+                },
+                allow_uncertain=True,
+            )
+        audit.append(s, ACTOR, "contribution.reconciled", full, {
+            "operation_id": operation_id, "kind": "create_repo",
+            "outcome": "matched_scaffold", "commit_sha": live_sha,
+        })
+    return {
+        "operation_id": operation_id,
+        "status": "succeeded",
+        "outcome": "matched_scaffold",
+        "repository": full,
+        "commit_sha": live_sha,
+    }
+
+
+async def _resolve_expected_base(
+    db: Database, reader: GitHubClient, full_name: str, snapshot: dict[str, Any]
+) -> str:
+    payload_base = str((snapshot.get("payload") or {}).get("base") or "").strip()
+    if payload_base:
+        return payload_base
+    with db.session() as s:
+        if snapshot["job_id"] is not None:
+            jr = s.get(RepairJob, snapshot["job_id"])
+            if jr is not None:
+                repo = s.get(Repository, jr.repository_id)
+                if repo is not None and repo.default_branch:
+                    return str(repo.default_branch)
+        repo_by_name = s.scalars(
+            select(Repository).where(func.lower(Repository.full_name) == full_name.lower())
+        ).first()
+        if repo_by_name is not None and repo_by_name.default_branch:
+            return str(repo_by_name.default_branch)
+    owner, name = full_name.split("/", 1)
+    live_repo = await reader.get_json(f"/repos/{quote(owner)}/{quote(name)}", allow=(404,))
+    if isinstance(live_repo, dict) and live_repo.get("default_branch"):
+        return str(live_repo["default_branch"])
+    return "main"
+
+
+async def _reconcile_open_pr(
+    db: Database,
+    reader: GitHubClient,
+    snapshot: dict[str, Any],
+    owner: str,
+    name: str,
+    now: datetime,
+) -> dict[str, Any]:
+    operation_id = str(snapshot["operation_id"])
+    full = str(snapshot["repository"])
+    branch = str(snapshot["branch"] or "")
+    target_sha = str(snapshot["commit_sha"] or "")
+    expected_base = await _resolve_expected_base(db, reader, full, snapshot)
+
+    pulls = await reader.get_json(
+        f"/repos/{quote(owner)}/{quote(name)}/pulls",
+        params={"head": f"{owner}:{branch}", "state": "all"},
+        allow=(404,),
+    )
+    pulls_list = [p for p in (pulls or []) if isinstance(p, dict)]
+    sha_matches = [
+        p for p in pulls_list
+        if str((p.get("head") or {}).get("sha") or "") == target_sha
+        and (
+            not (p.get("head") or {}).get("ref")
+            or str((p.get("head") or {}).get("ref") or "") == branch
+        )
+    ]
+
+    def _record_ambiguous(outcome_label: str, details: dict[str, Any]) -> dict[str, Any]:
+        with db.session() as s:
+            row = s.get(OperationIntent, snapshot["id"])
+            if row is not None:
+                row.status = "reconciliation_required"
+                row.reconciled_at = now
+                row.result = {"reconciled": outcome_label, **details}
+            if snapshot["job_id"] is not None:
+                jr = s.get(RepairJob, snapshot["job_id"])
+                if jr is not None:
+                    jr.status = "uncertain"
+                    jr.error = f"reconciliation_required: {outcome_label}"[:2000]
+            if snapshot["approval_id"] is not None:
+                approvals.mark_uncertain_in_session(
+                    s, int(snapshot["approval_id"]),
+                    {"reconciled": outcome_label, **details},
+                    error=f"reconciliation_required: {outcome_label}",
+                )
+            audit.append(s, ACTOR, "contribution.reconciled", full, {
+                "operation_id": operation_id, "kind": "open_pr",
+                "outcome": outcome_label, **details,
+            })
+        return {
+            "operation_id": operation_id,
+            "status": "reconciliation_required",
+            "outcome": outcome_label,
+            **details,
+        }
+
+    if len(sha_matches) > 1:
+        summaries = [
+            {
+                "number": p.get("number"),
+                "state": str(p.get("state") or "").lower(),
+                "base": str((p.get("base") or {}).get("ref") or ""),
+            }
+            for p in sha_matches
+        ]
+        return _record_ambiguous(
+            "ambiguous_pull_requests",
+            {"candidates": summaries, "expected_base": expected_base},
+        )
+
+    if not sha_matches:
+        if pulls_list:
+            mismatched = [
+                {
+                    "number": p.get("number"),
+                    "state": str(p.get("state") or "").lower(),
+                    "base": str((p.get("base") or {}).get("ref") or ""),
+                    "head_sha": str((p.get("head") or {}).get("sha") or "")[:12],
+                }
+                for p in pulls_list
+            ]
+            return _record_ambiguous("head_sha_mismatch", {"pulls": mismatched})
+
+        with db.session() as s:
+            row = s.get(OperationIntent, snapshot["id"])
+            if row is not None:
+                row.status = "failed"
+                row.reconciled_at = now
+                row.result = {"reconciled": "pr_absent"}
+            if snapshot["job_id"] is not None:
+                job_row = s.get(RepairJob, snapshot["job_id"])
+                if job_row is not None and job_row.status == "uncertain" \
+                        and job_row.branch and job_row.head_sha:
+                    job_row.status = "branch_pushed"
+            audit.append(s, ACTOR, "contribution.reconciled", full, {
+                "operation_id": operation_id, "kind": "open_pr", "outcome": "absent",
+            })
+            s.flush()
+            if snapshot["approval_id"] is not None:
+                approvals.mark_executed_in_session(
+                    s, int(snapshot["approval_id"]),
+                    {"reconciled": "pr_absent"},
+                    error="reconciled: remote pull request absent",
+                    allow_uncertain=True,
+                )
+        return {"operation_id": operation_id, "status": "failed", "outcome": "pr_absent"}
+
+    matched = sha_matches[0]
+    pr_num = int(matched["number"])
+    pr_url = str(matched.get("html_url") or "")
+    p_state = str(matched.get("state") or "").lower()
+    p_base = str((matched.get("base") or {}).get("ref") or "")
+
+    is_merged: bool | None = None
+    merge_sha = str(matched.get("merge_commit_sha") or "")
+    if "merged" in matched:
+        is_merged = bool(matched.get("merged"))
+    elif "merged_at" in matched:
+        is_merged = bool(matched.get("merged_at"))
+    elif p_state == "open":
+        is_merged = False
+    if (p_state == "closed" and is_merged is None) or (is_merged and not merge_sha):
+        detail = await reader.get_json(
+            f"/repos/{quote(owner)}/{quote(name)}/pulls/{pr_num}", allow=(404,)
+        )
+        if isinstance(detail, dict):
+            if is_merged is None:
+                is_merged = bool(detail.get("merged") or detail.get("merged_at"))
+            merge_sha = str(detail.get("merge_commit_sha") or merge_sha)
+
+    if not p_base or p_base != expected_base:
+        return _record_ambiguous(
+            "wrong_base_branch",
+            {"pr": pr_num, "base": p_base, "expected_base": expected_base},
+        )
+    if is_merged is None or p_state not in ("open", "closed"):
+        return _record_ambiguous(
+            "ambiguous_pr_state",
+            {"pr": pr_num, "state": p_state},
+        )
+
+    if is_merged:
+        with db.session() as s:
+            row = s.get(OperationIntent, snapshot["id"])
+            if row is not None:
+                row.status = "succeeded"
+                row.reconciled_at = now
+                row.result = {
+                    "number": pr_num, "html_url": pr_url,
+                    "state": "closed", "merged": True, "merge_sha": merge_sha,
+                }
+            if snapshot["job_id"] is not None:
+                job_row = s.get(RepairJob, snapshot["job_id"])
+                if job_row is not None:
+                    job_row.status = "merged"
+                    job_row.pr_number = pr_num
+                    job_row.pr_url = pr_url
+                    job_row.merge_sha = merge_sha or job_row.merge_sha
+                    if job_row.finding_id:
+                        f = s.get(ScanFinding, job_row.finding_id)
+                        if f is not None:
+                            f.status = "fixed"
+            audit.append(s, ACTOR, "contribution.reconciled", full, {
+                "operation_id": operation_id, "kind": "open_pr",
+                "outcome": "closed_merged", "pr": pr_num, "merge_sha": merge_sha,
+            })
+            s.flush()
+            if snapshot["approval_id"] is not None:
+                approvals.mark_executed_in_session(
+                    s, int(snapshot["approval_id"]),
+                    {"number": pr_num, "html_url": pr_url, "merged": True, "merge_sha": merge_sha},
+                    allow_uncertain=True,
+                )
+        return {
+            "operation_id": operation_id, "status": "succeeded",
+            "outcome": "closed_merged", "pr": pr_num, "merge_sha": merge_sha,
+        }
+
+    if p_state == "closed":
+        with db.session() as s:
+            row = s.get(OperationIntent, snapshot["id"])
+            if row is not None:
+                row.status = "failed"
+                row.reconciled_at = now
+                row.result = {
+                    "reconciled": "pr_closed_unmerged", "number": pr_num, "html_url": pr_url,
+                }
+            if snapshot["job_id"] is not None:
+                job_row = s.get(RepairJob, snapshot["job_id"])
+                if job_row is not None and job_row.status == "uncertain" \
+                        and job_row.branch and job_row.head_sha:
+                    job_row.status = "branch_pushed"
+                    job_row.pr_number = None
+                    job_row.error = f"reconciled: remote PR #{pr_num} closed without merge"[:2000]
+            audit.append(s, ACTOR, "contribution.reconciled", full, {
+                "operation_id": operation_id, "kind": "open_pr",
+                "outcome": "pr_closed_unmerged", "pr": pr_num,
+            })
+            s.flush()
+            if snapshot["approval_id"] is not None:
+                approvals.mark_executed_in_session(
+                    s, int(snapshot["approval_id"]),
+                    {"reconciled": "pr_closed_unmerged", "number": pr_num},
+                    error=f"reconciled: remote pull request #{pr_num} closed without merge",
+                    allow_uncertain=True,
+                )
+        return {
+            "operation_id": operation_id, "status": "failed",
+            "outcome": "pr_closed_unmerged", "pr": pr_num,
+        }
+
+    with db.session() as s:
+        row = s.get(OperationIntent, snapshot["id"])
+        if row is not None:
+            row.status = "succeeded"
+            row.reconciled_at = now
+            row.result = {
+                "number": pr_num, "html_url": pr_url,
+                "state": "open", "base": p_base,
+            }
+        if snapshot["job_id"] is not None:
+            job_row = s.get(RepairJob, snapshot["job_id"])
+            if job_row is not None:
+                job_row.status = "pr_opened"
+                job_row.pr_number = pr_num
+                job_row.pr_url = pr_url
+        audit.append(s, ACTOR, "contribution.reconciled", full, {
+            "operation_id": operation_id, "kind": "open_pr",
+            "outcome": "open", "pr": pr_num,
+        })
+        s.flush()
+        if snapshot["approval_id"] is not None:
+            approvals.mark_executed_in_session(
+                s, int(snapshot["approval_id"]),
+                {"number": pr_num, "html_url": pr_url},
+                allow_uncertain=True,
+            )
+    return {"operation_id": operation_id, "status": "succeeded", "outcome": "open", "pr": pr_num}
+
+
+async def open_approved_pr(
+    settings: Settings,
+    db: Database,
+    job_id: int,
+    *,
+    writer: GitHubWriter,
+    reader: GitHubClient,
+    approval_id: int | None = None,
+) -> RepairOutcome:
+    """Open a pull request from an already-pushed verified branch (never merges)."""
+    policy = WritePolicy(settings, db)
+    policy.check_stop()
+    policy.require_audit_intact()
+
+    job, repo, finding = _job_context(db, job_id)
+    full, base = repo.full_name, repo.default_branch or "main"
+    _ensure_no_uncertain(db, full)
+
+    if job.status not in ("branch_pushed", "awaiting_approval") or not job.branch \
+            or not job.head_sha or not job.diff_hash or not job.base_sha:
+        raise RepairError(
+            f"repair job {job_id} has no pushed branch ready for PR (status {job.status})"
+        )
+    valid, reasons = validate_verification_evidence(
+        job.verification, expected_base_sha=job.base_sha, expected_diff_hash=job.diff_hash
+    )
+    if not valid:
+        raise RepairError("verification evidence invalid: " + "; ".join(reasons[:5]))
+    if not policy.has_audit_event(
+        "contribution.pushed", full, job_id=job_id,
+        branch=job.branch, commit_sha=job.head_sha,
+    ):
+        raise PolicyViolation(
+            f"prerequisite audit record contribution.pushed missing for job {job_id}"
+        )
+
+    live_head = await writer.ref_sha(full, job.branch)
+    if live_head != job.head_sha:
+        raise RepairError(
+            f"remote branch {job.branch} moved ({live_head} != {job.head_sha}); refusing PR"
+        )
+
+    stats = job.change_stats or {}
+    gate_data = dict(job.gate or {})
+    job_category = (
+        finding.category
+        if finding is not None
+        else str(
+            gate_data.get("category")
+            or ("tests" if job.job_kind == "improvement" else "lint")
+        )
+    )
+    decision = policy.autonomy.decide_publish(
+        full,
+        category=job_category,
+        risk_tier=job.risk_tier or "critical",
+        files=int(stats.get("files", 0)),
+        lines=int(stats.get("lines", 0)),
+    )
+    if decision.permission == "deny":
+        raise PolicyViolation(
+            f"open_pr on {full} is not permitted: " + "; ".join(decision.reasons[-2:])
+        )
+
+    claimed_id: int | None = None
+    claimed_pin = job.head_sha
+    parent_sha = job.commit_parent_sha or job.base_sha
+    operation_id = uuid.uuid4().hex
+    if decision.permission == "approval" or approval_id is not None:
+        claimed = approvals.claim_atomic(
+            db,
+            approval_id,
+            kind="open_pr",
+            repository=full,
+            pin=job.head_sha,
+            subject_id=job_id,
+            branch=job.branch,
+            commit_sha=job.head_sha,
+            parent_sha=parent_sha,
+            base_sha=job.base_sha,
+            diff_hash=job.diff_hash,
+            intent_operation_id=operation_id,
+            intent_job_id=job_id,
+            intent_payload={"base": base},
+        )
+        if claimed is None:
+            raise PolicyViolation(
+                f"open_pr on {full} needs an unexpired, unused approval pinned to "
+                f"commit {job.head_sha[:12]}"
+            )
+        claimed_id = int(claimed["id"])
+        claimed_pin = str(claimed["pin"])
+    else:
+        with db.session() as s:
+            s.add(OperationIntent(
+                operation_id=operation_id,
+                kind="open_pr",
+                status="executing",
+                repository=full.lower(),
+                job_id=job_id,
+                approval_id=None,
+                branch=job.branch,
+                base_sha=job.base_sha,
+                parent_sha=parent_sha,
+                commit_sha=job.head_sha,
+                diff_hash=job.diff_hash,
+                payload={"base": base},
+            ))
+            jr = s.get(RepairJob, job_id)
+            if jr is not None:
+                jr.last_operation_id = operation_id
+
+    is_imp = job.job_kind == "improvement"
+    rule, tool, path, summary_msg = _job_metadata(job, finding)
+    risk = RiskAssessment(job.risk_tier or "critical", list(job.risk_reasons or []))
+    ctx_finding = FindingContext(
+        tool, rule, finding.severity if finding else "info",
+        summary_msg, path, finding.line if finding else None,
+    )
+    body = pr_body_from_job(ctx_finding, job, risk)
+    outcome = RepairOutcome(
+        job_id, job.status, job.risk_tier, branch=job.branch, head_sha=job.head_sha,
+        operation_id=operation_id,
+    )
+    pr_prefix = f"improve({tool})" if is_imp else "fix"
+    try:
+        pr = await writer.open_pull_request(
+            full,
+            job.branch,
+            base,
+            f"{pr_prefix}: {rule} in {path or full} (NEXUS)"[:240],
+            body,
+            pin=claimed_pin,
+            head_sha=job.head_sha,
+            parent_sha=parent_sha,
+            base_sha=job.base_sha,
+            diff_hash=job.diff_hash,
+            claimed_approval_id=claimed_id,
+        )
+        pr_num = int(pr["number"])
+        pr_url = str(pr["html_url"])
+        with db.session() as s:
+            audit_ev = audit.append(s, ACTOR, "repair.pr_opened", full, {
+                "job_id": job_id, "pr": pr_num, "branch": job.branch,
+                "commit_sha": job.head_sha, "approval_id": claimed_id, "risk": risk.tier,
+            })
+            ir = s.scalars(
+                select(OperationIntent).where(OperationIntent.operation_id == operation_id)
+            ).first()
+            if ir is not None:
+                ir.status = "succeeded"
+                ir.audit_event_id = audit_ev.id
+                ir.result = {"number": pr_num, "html_url": pr_url, "state": "open", "base": base}
+            jr = s.get(RepairJob, job_id)
+            if jr is not None:
+                jr.status = "pr_opened"
+                jr.pr_number = pr_num
+                jr.pr_url = pr_url
+                jr.last_operation_id = operation_id
+            s.flush()
+            if claimed_id is not None:
+                approvals.mark_executed_in_session(
+                    s, claimed_id, {"number": pr_num, "html_url": pr_url}
+                )
+    except RateLimitExhausted as exc:
+        _record_rate_limited_intent(
+            db,
+            operation_id,
+            approval_id=claimed_id,
+            kind="open_pr",
+            full_name=full,
+            pin=claimed_pin,
+            job_id=job_id,
+            branch=job.branch,
+            commit_sha=job.head_sha,
+            parent_sha=parent_sha,
+            base_sha=job.base_sha,
+            diff_hash=job.diff_hash,
+            error=str(exc),
+        )
+        raise
+    except GitHubError as exc:
+        if exc.status == 0 or exc.status >= 500:
+            _record_uncertain_intent(
+                db, operation_id, job_id=job_id, approval_id=claimed_id, full_name=full,
+                error=f"uncertain open_pr after HTTP {exc.status}: {exc}",
+            )
+            outcome.status, outcome.reasons = "uncertain", [str(exc)]
+            return outcome
+        _record_failed_intent(db, operation_id, approval_id=claimed_id, error=str(exc))
+        raise
+    except PolicyViolation as exc:
+        _record_failed_intent(
+            db, operation_id, approval_id=claimed_id, error=f"refused by policy: {exc}"
+        )
+        raise
+    except BaseException as exc:
+        _record_uncertain_intent(
+            db, operation_id, job_id=job_id, approval_id=claimed_id, full_name=full,
+            error=f"interrupted open_pr ({exc.__class__.__name__}): {exc}",
+        )
+        if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt)):
+            raise
+        outcome.status, outcome.reasons = "uncertain", [str(exc)]
+        return outcome
+
+    outcome.status = "pr_opened"
+    outcome.pr_url = pr_url
+    outcome.reasons = [f"opened pull request #{pr_num}"]
+    announce(settings, db, job_id, "pr_opened")
     return outcome
 
 
 async def _base_text(reader: GitHubClient, full: str, path: str, sha: str) -> str:
-    data = await reader.get_json(f"/repos/{full}/contents/{quote(path)}", {"ref": sha},
+    data = await reader.get_json(f"/repos/{full}/contents/{quote(path, safe='/')}", {"ref": sha},
                                  allow=(404,))
     if data is None:
         return ""  # created by the patch
@@ -625,8 +2854,7 @@ async def _base_text(reader: GitHubClient, full: str, path: str, sha: str) -> st
 
 async def check_patch_integrity(reader: GitHubClient, full: str, job: RepairJob) -> None:
     """What is committed must be exactly the diff that was verified and approved: the stored
-    diff must match its hash (the approval's pin), and the stored file contents must produce
-    that same diff against the base commit. Raises RepairError before anything is written."""
+    diff must match its hash, and the stored file contents must produce that same diff."""
     diff, patch = job.diff or "", dict(job.patch or {})
     if digest(diff) != job.diff_hash:
         raise RepairError("the stored diff no longer matches the hash that was verified and "
@@ -640,35 +2868,9 @@ async def check_patch_integrity(reader: GitHubClient, full: str, job: RepairJob)
                           "approved; nothing was written")
 
 
-async def _rate_limited(db: Database, writer: GitHubWriter, job: RepairJob, full: str,
-                        base: str, branch: str | None, exc: RateLimitExhausted,
-                        outcome: RepairOutcome) -> RepairOutcome:
-    """A rate limit is not a failed repair. Remove a half-made branch if GitHub lets us (a later
-    publish cleans it up otherwise) and keep the job as it was, so an approval is not used up
-    and the next cycle publishes it again. A proposal published without an approval goes back
-    to being a local proposal and its finding reopens."""
-    log.warning("publishing repair job %s hit the GitHub rate limit: %s", job.id, exc)
-    if branch:
-        try:
-            await writer.delete_branch(full, branch, base)
-        except (GitHubError, PolicyViolation) as cleanup:
-            log.info("branch %s left for the next attempt: %s", branch, cleanup)
-    if job.status == "proposed" and job.finding_id:
-        _set_finding(db, job.finding_id, "open")
-    with db.session() as s:
-        audit.append(s, ACTOR, "repair.rate_limited", full,
-                     {"job_id": job.id, "status_kept": job.status, "error": str(exc)[:300]})
-    outcome.status = "rate_limited"
-    outcome.reasons = [f"{exc}; nothing was used up, retried by the next cycle"]
-    return outcome
-
-
 def recover_interrupted_repairs(db: Database, *, older_than: timedelta = timedelta(hours=6),
                                 now: datetime | None = None) -> int:
-    """Repairs still `generating`/`verifying` long after their last update were cut off (the
-    process that ran them stopped). Mark them failed and reopen their findings, so a finding is
-    never stuck in `fixing`. Jobs of a repository with a repair goal still in progress are left
-    to that goal: the agents resume their own work from checkpoints."""
+    """Repairs still `generating`/`verifying` long after their last update were cut off."""
     from nexus.db.models import AgentGoal
 
     cutoff = (now or datetime.now(UTC)) - older_than
@@ -695,6 +2897,123 @@ def recover_interrupted_repairs(db: Database, *, older_than: timedelta = timedel
     return fixed
 
 
+async def recover_stale_executing_operations(
+    db: Database,
+    reader: GitHubClient | None = None,
+    *,
+    skip_repositories: set[str] | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Reconcile or freeze stale `executing` OperationIntents and Approvals safely on restart."""
+    skip = {r.strip().lower() for r in (skip_repositories or set()) if r}
+    cur_now = now or datetime.now(UTC)
+    reconciled: list[dict[str, Any]] = []
+    frozen = 0
+
+    with db.session() as s:
+        executing_ops = [
+            (it.operation_id, it.repository)
+            for it in s.scalars(
+                select(OperationIntent).where(OperationIntent.status == "executing")
+                .order_by(OperationIntent.id)
+            )
+        ]
+
+    for op_id, repo_name in executing_ops:
+        if repo_name.lower() in skip:
+            continue
+        if reader is not None:
+            try:
+                res = await reconcile_operation_intent(db, reader, op_id)
+                reconciled.append(res)
+                continue
+            except Exception as exc:  # noqa: BLE001 - freeze fail-closed when remote check fails
+                err_msg = f"stale executing operation reconciliation deferred ({exc})"
+        else:
+            err_msg = "interrupted while executing; reconciliation required"
+
+        with db.session() as s:
+            ir = s.scalars(
+                select(OperationIntent).where(OperationIntent.operation_id == op_id)
+            ).first()
+            if ir is not None and ir.status == "executing":
+                ir.status = "uncertain"
+                ir.error = err_msg[:2000]
+                if ir.job_id is not None:
+                    jr = s.get(RepairJob, ir.job_id)
+                    if jr is not None:
+                        jr.status = "uncertain"
+                        jr.error = err_msg[:2000]
+                if ir.approval_id is not None:
+                    approvals.mark_uncertain_in_session(s, ir.approval_id, error=err_msg)
+                audit.append(s, ACTOR, "contribution.uncertain", ir.repository, {
+                    "operation_id": op_id, "approval_id": ir.approval_id,
+                    "error": err_msg[:300],
+                })
+                frozen += 1
+
+    with db.session() as s:
+        stale_approvals = list(s.scalars(
+            select(Approval).where(Approval.status == "executing").order_by(Approval.id)
+        ))
+        stale_info = [
+            (ap.id, ap.repository, ap.kind)
+            for ap in stale_approvals
+            if ap.repository.lower() not in skip
+        ]
+
+    for ap_id, repo_name, _kind in stale_info:
+        with db.session() as s:
+            latest = s.scalars(
+                select(OperationIntent)
+                .where(OperationIntent.approval_id == ap_id)
+                .order_by(OperationIntent.id.desc())
+            ).first()
+            latest_op_id = latest.operation_id if latest is not None else None
+            latest_status = latest.status if latest is not None else None
+        if latest_op_id is not None and latest_status in ("succeeded", "failed"):
+            with db.session() as s:
+                row = s.scalars(
+                    select(OperationIntent).where(OperationIntent.operation_id == latest_op_id)
+                ).first()
+                if row is None:
+                    continue
+                snap = {
+                    "id": row.id,
+                    "operation_id": row.operation_id,
+                    "kind": row.kind,
+                    "status": row.status,
+                    "repository": row.repository,
+                    "job_id": row.job_id,
+                    "approval_id": row.approval_id,
+                    "branch": row.branch,
+                    "base_sha": row.base_sha,
+                    "parent_sha": row.parent_sha,
+                    "commit_sha": row.commit_sha,
+                    "diff_hash": row.diff_hash,
+                    "payload": dict(row.payload or {}),
+                    "result": dict(row.result or {}),
+                    "error": row.error,
+                }
+            res = _repair_finalized_intent_mismatch(db, snap, cur_now)
+            reconciled.append(res)
+            continue
+
+        with db.session() as s:
+            ap = s.get(Approval, ap_id)
+            if ap is not None and ap.status == "executing":
+                approvals.mark_uncertain_in_session(
+                    s, ap_id, error="stale executing approval frozen for reconciliation"
+                )
+                audit.append(s, ACTOR, "contribution.uncertain", repo_name, {
+                    "approval_id": ap_id,
+                    "error": "stale executing approval without finalized intent",
+                })
+                frozen += 1
+
+    return {"reconciled": reconciled, "frozen": frozen}
+
+
 def _diff_files(diff: str) -> dict[str, tuple[int, int]]:
     files: dict[str, tuple[int, int]] = {}
     current: str | None = None
@@ -711,15 +3030,20 @@ def _diff_files(diff: str) -> dict[str, tuple[int, int]]:
     return files
 
 
-async def try_merge(settings: Settings, db: Database, job_id: int, *, writer: GitHubWriter,
-                    reader: GitHubClient) -> RepairOutcome:
-    """Apply the merge policy to a PR NEXUS opened.
+async def merge_approved_pr(
+    settings: Settings,
+    db: Database,
+    job_id: int,
+    *,
+    writer: GitHubWriter,
+    reader: GitHubClient,
+    approval_id: int | None = None,
+) -> RepairOutcome:
+    """Merge an open PR through the merge gate without deleting remote branches automatically."""
+    policy = WritePolicy(settings, db)
+    policy.check_stop()
+    policy.require_audit_intact()
 
-    allow    -> evaluate the merge gate; merge if every condition holds.
-    approval -> ask a person once (pinned to the PR head SHA); merge through the gate once an
-                approval for exactly that SHA exists.
-    deny     -> leave the PR for people to review.
-    """
     with db.session() as s:
         job = s.get(RepairJob, job_id)
         if job is None or job.status != "pr_opened" or not job.pr_number or not job.head_sha \
@@ -730,30 +3054,45 @@ async def try_merge(settings: Settings, db: Database, job_id: int, *, writer: Gi
             raise RepairError("repository missing")
         files = _diff_files(job.diff or "")
         full, risk_tier = repo.full_name, job.risk_tier or "critical"
+        parent_sha = job.commit_parent_sha or job.base_sha
+        base_sha = job.base_sha
+        diff_hash = job.diff_hash
         gi_parts = (repo.full_name, repo.default_branch, job.pr_number, job.branch,
-                    job.head_sha, risk_tier, bool((job.verification or {}).get("passed")))
+                    job.head_sha, risk_tier,
+                    validate_verification_evidence(
+                        job.verification, expected_base_sha=job.base_sha,
+                        expected_diff_hash=job.diff_hash,
+                    )[0])
         finding_id, pr_url, prev_gate = job.finding_id, job.pr_url, dict(job.gate or {})
-    policy = WritePolicy(settings, db)
+
+    _ensure_no_uncertain(db, full)
     decision = policy.autonomy.decide_merge(full, risk_tier)
-    outcome = RepairOutcome(job_id, "pr_opened", risk_tier, pr_url=pr_url)
+    outcome = RepairOutcome(job_id, "pr_opened", risk_tier, pr_url=pr_url,
+                            branch=gi_parts[3], head_sha=gi_parts[4])
     if decision.permission == "deny":
         outcome.reasons = ["left for people to review: " + "; ".join(decision.reasons[-2:])]
         return outcome
     head_sha = gi_parts[4]
-    if decision.permission == "approval" and \
-            policy.autonomy.approved("merge", full, head_sha) is None:
+    if decision.permission == "approval" and policy.autonomy.approved(
+        "merge", full, head_sha, branch=gi_parts[3], commit_sha=head_sha,
+        parent_sha=parent_sha, base_sha=base_sha, diff_hash=diff_hash,
+    ) is None:
         latest = approvals.find(db, "merge", full, head_sha)
-        if latest is not None and latest["status"] in ("rejected", "failed"):
+        if latest is not None and latest["status"] in ("rejected", "failed", "uncertain"):
             outcome.reasons = [f"merge {latest['status']} (approval #{latest['id']}); "
                                "the PR is left open for people"]
             return outcome
-        approval_id = _ask(db, settings, full, ApprovalRequest(
+        req_id = _ask(db, settings, full, ApprovalRequest(
             kind="merge", repository=full, pin=head_sha, subject_id=job_id,
+            branch=gi_parts[3], commit_sha=head_sha, parent_sha=parent_sha,
+            base_sha=base_sha, diff_hash=diff_hash,
             risk_tier=risk_tier, title=f"Merge NEXUS PR #{gi_parts[2]} in {full}",
             details={"pr_url": pr_url, "why": decision.reasons, "files": len(files)}))
-        outcome.reasons = [f"waiting for merge approval #{approval_id}"]
+        outcome.reasons = [f"waiting for merge approval #{req_id}"]
         return outcome
-    gi = GateInput(*gi_parts, files, await writer.login())
+
+    gi = GateInput(*gi_parts, files, await writer.login(),
+                   parent_sha=parent_sha, base_sha=base_sha, diff_hash=diff_hash)
     gate = await evaluate(reader, policy, gi)
     _update(db, job_id, gate=gate.to_dict())
     outcome.reasons = gate.reasons
@@ -763,16 +3102,128 @@ async def try_merge(settings: Settings, db: Database, job_id: int, *, writer: Gi
                                  "NEXUS merge gate: not merging.\n\n" +
                                  "\n".join(f"- {r}" for r in gate.reasons))
         return outcome
-    merge_sha = await writer.merge_pull_request(
-        gi.full_name, gi.pr_number, gi.head_sha, f"fix: NEXUS repair job {job_id}")
-    await writer.delete_branch(gi.full_name, gi.branch, gi.default_branch)
-    _update(db, job_id, status="merged", merge_sha=merge_sha)
-    if finding_id:
-        _set_finding(db, finding_id, "fixed")
-    with db.session() as s:
-        audit.append(s, ACTOR, "repair.merged", gi.full_name,
-                     {"job_id": job_id, "pr": gi.pr_number, "merge_sha": merge_sha,
-                      "approved": decision.permission == "approval"})
+
+    claimed_id: int | None = None
+    operation_id = uuid.uuid4().hex
+    outcome.operation_id = operation_id
+    if decision.permission == "approval":
+        claimed = approvals.claim_atomic(
+            db, approval_id, kind="merge", repository=full, pin=head_sha,
+            subject_id=job_id, branch=gi.branch, commit_sha=head_sha,
+            parent_sha=parent_sha, base_sha=base_sha, diff_hash=diff_hash,
+            intent_operation_id=operation_id,
+            intent_job_id=job_id,
+        )
+        if claimed is None:
+            outcome.reasons = ["merge approval was already claimed, expired, or mismatched"]
+            return outcome
+        claimed_id = int(claimed["id"])
+    else:
+        with db.session() as s:
+            s.add(OperationIntent(
+                operation_id=operation_id,
+                kind="merge",
+                status="executing",
+                repository=full.lower(),
+                job_id=job_id,
+                approval_id=None,
+                branch=gi.branch,
+                base_sha=base_sha,
+                parent_sha=parent_sha,
+                commit_sha=head_sha,
+                diff_hash=diff_hash,
+            ))
+            jr = s.get(RepairJob, job_id)
+            if jr is not None:
+                jr.last_operation_id = operation_id
+
+    try:
+        merge_sha = await writer.merge_pull_request(
+            gi.full_name,
+            gi.pr_number,
+            gi.head_sha,
+            f"fix: NEXUS repair job {job_id}",
+            branch=gi.branch,
+            parent_sha=parent_sha,
+            base_sha=base_sha,
+            diff_hash=diff_hash,
+            claimed_approval_id=claimed_id,
+        )
+        with db.session() as s:
+            audit_ev = audit.append(s, ACTOR, "repair.merged", gi.full_name, {
+                "job_id": job_id, "pr": gi.pr_number, "merge_sha": merge_sha,
+                "approved": decision.permission == "approval", "approval_id": claimed_id,
+            })
+            ir = s.scalars(
+                select(OperationIntent).where(OperationIntent.operation_id == operation_id)
+            ).first()
+            if ir is not None:
+                ir.status = "succeeded"
+                ir.audit_event_id = audit_ev.id
+                ir.result = {"merge_sha": merge_sha, "pr": gi.pr_number}
+            jr = s.get(RepairJob, job_id)
+            if jr is not None:
+                jr.status = "merged"
+                jr.merge_sha = merge_sha
+                jr.last_operation_id = operation_id
+            if finding_id:
+                f_row = s.get(ScanFinding, finding_id)
+                if f_row is not None:
+                    f_row.status = "fixed"
+            s.flush()
+            if claimed_id is not None:
+                approvals.mark_executed_in_session(
+                    s, claimed_id, {"merged": True, "merge_sha": merge_sha}
+                )
+    except RateLimitExhausted as exc:
+        _record_rate_limited_intent(
+            db,
+            operation_id,
+            approval_id=claimed_id,
+            kind="merge",
+            full_name=full,
+            pin=head_sha,
+            job_id=job_id,
+            branch=gi.branch,
+            commit_sha=head_sha,
+            parent_sha=parent_sha or "",
+            base_sha=base_sha or "",
+            diff_hash=diff_hash or "",
+            error=str(exc),
+        )
+        raise
+    except GitHubError as exc:
+        if exc.status == 0 or exc.status >= 500:
+            _record_uncertain_intent(
+                db, operation_id, job_id=job_id, approval_id=claimed_id, full_name=full,
+                error=f"uncertain merge after HTTP {exc.status}: {exc}",
+            )
+            outcome.status, outcome.reasons = "uncertain", [str(exc)]
+            return outcome
+        _record_failed_intent(db, operation_id, approval_id=claimed_id, error=str(exc))
+        raise
+    except PolicyViolation as exc:
+        _record_failed_intent(
+            db, operation_id, approval_id=claimed_id, error=f"refused by policy: {exc}"
+        )
+        raise
+    except BaseException as exc:
+        _record_uncertain_intent(
+            db, operation_id, job_id=job_id, approval_id=claimed_id, full_name=full,
+            error=f"interrupted merge ({exc.__class__.__name__}): {exc}",
+        )
+        if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt)):
+            raise
+        outcome.status, outcome.reasons = "uncertain", [str(exc)]
+        return outcome
+
     outcome.status, outcome.merge_sha = "merged", merge_sha
+    outcome.operation_id = operation_id
     announce(settings, db, job_id, "merged")
     return outcome
+
+
+async def try_merge(settings: Settings, db: Database, job_id: int, *, writer: GitHubWriter,
+                    reader: GitHubClient) -> RepairOutcome:
+    """Compatibility wrapper forwarding to decoupled `merge_approved_pr`."""
+    return await merge_approved_pr(settings, db, job_id, writer=writer, reader=reader)

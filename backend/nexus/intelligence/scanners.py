@@ -41,6 +41,7 @@ class ScanStep:
     # output that means the scanner's own tool is missing: the step is logged as skipped (not
     # run), never parsed into findings against the repository
     unavailable: str | None = None
+    underlying_script: str = ""
 
 
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
@@ -53,7 +54,11 @@ def _msg(text: str, limit: int = 300) -> str:
 
 def _rel(path: str) -> str:
     path = path.replace("\\", "/")
-    return path.split("/work/", 1)[1] if "/work/" in path else path.lstrip("./")
+    return (
+        path.split("/work/", 1)[1]
+        if "/work/" in path
+        else re.sub(r"^(?:\./)+", "", path)
+    )
 
 
 _NOISE = re.compile(r"^\s*(Progress:|Packages:|\[WARN\] (Request took|Tarball download)|[+\-]{3,}"
@@ -72,6 +77,7 @@ def _tail(step: StepResult, lines: int = 12) -> str:
 
 # =============================================================================== Python
 VENV = "/work/.nexus/venv"
+PYTEST_COLLECT_START = "__NEXUS_PYTEST_COLLECT_START__"
 
 
 def python_steps(project: PythonProject, run_tests: bool) -> list[ScanStep]:
@@ -85,23 +91,32 @@ def python_steps(project: PythonProject, run_tests: bool) -> list[ScanStep]:
         # the working directory's path) must not shadow the standard library here, because this
         # step may use the shared pip cache.
         ScanStep(f"python-tools:{label}", PYTHON_IMAGE,
-                 f"cd /tmp && python -I -m venv {VENV} && {pip} ruff bandit pip-audit pytest",
+                 f"cd /tmp && python -I -m venv {VENV} && {pip} ruff bandit pip-audit pytest"
+                 + (f" {project.typecheck_tool}" if project.has_typecheck and project.typecheck_tool
+                    else ""),
                  network=True, required=True, group=tools_group, analysis=False,
                  # 600 s: usually ~50 s, but scan #131 took over 300 s on a slow link right
                  # after Docker started, and that one timeout skipped lint, security and tests
                  parser=_deps_parser("python-tools"), timeout_s=600, cache="pip"),
         ScanStep(f"ruff:{label}", PYTHON_IMAGE,
-                 f"{VENV}/bin/ruff check {d} --no-cache --output-format json --exit-zero "
+                 f"{VENV}/bin/ruff check {d} --no-cache --output-format json "
                  "--select E9,F,B --extend-exclude .nexus,node_modules",
                  network=False, parser=parse_ruff, group=tools_group),
         ScanStep(f"bandit:{label}", PYTHON_IMAGE,
-                 f"{VENV}/bin/bandit -r {d} -f json -q -x ./.nexus,./node_modules,./tests,./test"
-                 " || true", network=False, parser=parse_bandit, group=tools_group),
+                 f"{VENV}/bin/bandit -r {d} -f json -q -x ./.nexus,./node_modules,./tests,./test",
+                 network=False, parser=parse_bandit, group=tools_group),
     ]
+    if project.has_typecheck and project.typecheck_tool in ("mypy", "pyright"):
+        tc_cmd = (f"cd {d} && {VENV}/bin/mypy ." if project.typecheck_tool == "mypy"
+                  else f"cd {d} && {VENV}/bin/pyright")
+        steps.append(ScanStep(
+            f"python-typecheck:{label}", PYTHON_IMAGE, tc_cmd,
+            network=False, parser=None, group=tools_group,
+        ))
     for req in project.requirement_files:
         steps.append(ScanStep(
             f"pip-audit:{req}", PYTHON_IMAGE,
-            f"{VENV}/bin/pip-audit -r {shlex.quote(req)} -f json --progress-spinner off || true",
+            f"{VENV}/bin/pip-audit -r {shlex.quote(req)} -f json --progress-spinner off",
             network=True, parser=parse_pip_audit, timeout_s=600, group=tools_group))
     if run_tests and project.has_tests:
         # 2. Project dependencies: only needed by the test run; failure skips tests only.
@@ -117,7 +132,9 @@ def python_steps(project: PythonProject, run_tests: bool) -> list[ScanStep]:
         steps.append(ScanStep(
             f"pytest:{label}", PYTHON_IMAGE,
             f"cd {d} && {VENV}/bin/python -m pytest -q -p no:cacheprovider --no-header "
-            "--maxfail=20 2>&1", network=False, parser=parse_pytest, group=tests_group,
+            f"--maxfail=20 2>&1 && printf '\\n{PYTEST_COLLECT_START}\\n' "
+            f"&& {VENV}/bin/python -m pytest --collect-only -q -p no:cacheprovider "
+            "--no-header 2>&1", network=False, parser=parse_pytest, group=tests_group,
             needs=(tools_group,), unavailable=r"No module named ['\"]?pytest['\"]?\s*$"))
     return steps
 
@@ -127,11 +144,110 @@ _RUFF_PROBABLE = {"F821", "F822", "F823", "F632", "F701", "F702", "F704", "F706"
                   "B006", "B008", "B017", "B023", "B904"}
 
 
+_JSON_LIST_TOOLS = frozenset({"ruff", "eslint"})
+_JSON_DICT_TOOLS = frozenset({"bandit", "pip-audit", "npm-audit"})
+_MASKED_EXIT_RE = re.compile(
+    r"(?:^|[\s;|&(])--exit-zero(?:$|[\s;|&)])"
+    r"|\|\|\s*(?:true|:|exit\s+0)(?:$|[\s;|&)])"
+    r"|(?:^|[;&\n])\s*(?:true|:|exit\s+0|set\s+\+e)\s*(?:$|[;&\n])"
+)
+
+
+def has_masked_exit_command(cmd: str, *, allow_standalone: bool = True) -> bool:
+    """Return True if `cmd` masks non-zero exit status (e.g. --exit-zero, ||true, ; true)."""
+    text = (cmd or "").strip()
+    if not text:
+        return False
+    if not allow_standalone and text in ("true", ":", "exit 0"):
+        return True
+    if text in ("true", ":", "exit 0"):
+        return False
+    return bool(_MASKED_EXIT_RE.search(text))
+
+
+def validate_step_output(
+    step: StepResult,
+    script: str = "",
+    *,
+    underlying_script: str = "",
+    analysis: bool = True,
+) -> tuple[bool, str | None, bool]:
+    """Check whether a step produced structurally valid, unmasked verification output."""
+    allow_standalone = not analysis
+    masked = has_masked_exit_command(script, allow_standalone=allow_standalone) or (
+        bool(underlying_script)
+        and has_masked_exit_command(underlying_script, allow_standalone=False)
+    )
+    if masked:
+        return (
+            False,
+            "step command uses masked exit status (--exit-zero / || true / ; true / || :)",
+            True,
+        )
+    if getattr(step, "cancelled", False):
+        return False, "step cancelled", False
+    if step.timed_out:
+        return False, "step timed out", False
+    if step.exit_code is None:
+        return False, "missing exit code", False
+    tool = step.name.split(":", 1)[0]
+    raw = (step.stdout or "").strip()
+    if tool in _JSON_LIST_TOOLS:
+        if step.exit_code not in (0, 1):
+            return False, f"{tool} exited with error code {step.exit_code}", False
+        start = step.stdout.find("[")
+        if not raw or start < 0:
+            return False, f"{tool} produced empty or non-JSON output", False
+        try:
+            parsed = json.loads(step.stdout[start:])
+        except ValueError:
+            return False, f"{tool} produced invalid JSON output", False
+        if not isinstance(parsed, list):
+            return False, f"{tool} JSON output must be a list", False
+        return True, None, False
+    if tool in _JSON_DICT_TOOLS:
+        if tool != "npm-audit" and step.exit_code not in (0, 1):
+            return False, f"{tool} exited with error code {step.exit_code}", False
+        start = step.stdout.find("{")
+        if not raw or start < 0:
+            return False, f"{tool} produced empty or non-JSON output", False
+        try:
+            parsed = json.loads(step.stdout[start:])
+        except ValueError:
+            return False, f"{tool} produced invalid JSON output", False
+        if not isinstance(parsed, dict):
+            return False, f"{tool} JSON output must be an object", False
+        if tool == "npm-audit" and "error" in parsed:
+            return False, f"npm-audit error: {parsed.get('error')}", False
+        return True, None, False
+    if tool == "pytest" and step.exit_code == 0 and PYTEST_COLLECT_START in script:
+        if PYTEST_COLLECT_START not in (step.stdout or ""):
+            return False, "pytest collection output missing from step output", False
+        from nexus.repair.test_validation import parse_pytest_collected_ids
+
+        collect_part = (step.stdout or "").split(PYTEST_COLLECT_START, 1)[1]
+        _, collect_err = parse_pytest_collected_ids(collect_part)
+        if collect_err:
+            return False, collect_err, False
+    return True, None, False
+
+
+def _invalid_json_finding(tool: str, step: StepResult, msg: str) -> list[Finding]:
+    if not step.stdout.strip() and step.exit_code == 0:
+        return []
+    return [Finding(tool, f"{tool}-execution-error", "medium", "probable", "environment",
+                    _msg(f"{msg}: {_tail(step)}"), None)]
+
+
 def parse_ruff(step: StepResult, _project: str) -> list[Finding]:
     try:
         items = json.loads(step.stdout or "[]")
     except ValueError:
-        return []
+        return _invalid_json_finding("ruff", step, "ruff failed to emit valid JSON")
+    if not isinstance(items, list):
+        return _invalid_json_finding("ruff", step, "ruff emitted non-list JSON")
+    if step.exit_code not in (0, 1):
+        return _invalid_json_finding("ruff", step, f"ruff exited with {step.exit_code}")
     out: list[Finding] = []
     for item in items[:MAX_FINDINGS_PER_TOOL]:
         code = str(item.get("code") or "syntax")
@@ -151,7 +267,11 @@ def parse_bandit(step: StepResult, _project: str) -> list[Finding]:
     try:
         data = json.loads(step.stdout or "{}")
     except ValueError:
-        return []
+        return _invalid_json_finding("bandit", step, "bandit failed to emit valid JSON")
+    if not isinstance(data, dict):
+        return _invalid_json_finding("bandit", step, "bandit emitted non-object JSON")
+    if step.exit_code not in (0, 1):
+        return _invalid_json_finding("bandit", step, f"bandit exited with {step.exit_code}")
     out: list[Finding] = []
     for item in (data.get("results") or [])[:MAX_FINDINGS_PER_TOOL]:
         sev = str(item.get("issue_severity", "LOW")).lower()
@@ -170,7 +290,11 @@ def parse_pip_audit(step: StepResult, _project: str) -> list[Finding]:
     try:
         data = json.loads(step.stdout[start:]) if start >= 0 else {}
     except ValueError:
-        return []
+        return _invalid_json_finding("pip-audit", step, "pip-audit failed to emit valid JSON")
+    if not isinstance(data, dict) or (step.exit_code not in (0, 1)):
+        return _invalid_json_finding(
+            "pip-audit", step, f"pip-audit exited with {step.exit_code}"
+        )
     out: list[Finding] = []
     for dep in data.get("dependencies") or []:
         for vuln in dep.get("vulns") or []:
@@ -295,7 +419,7 @@ def node_steps(project: NodeProject, deep: bool) -> list[ScanStep]:
     if (project.package_manager == "npm" and project.has_lockfile
             and not project.workspace_member):
         steps.append(ScanStep(f"npm-audit:{label}", NODE_IMAGE,
-                              f"cd {d} && npm audit --json --omit=dev || true",
+                              f"cd {d} && npm audit --json --omit=dev",
                               network=True, parser=parse_npm_audit, timeout_s=300,
                               group=group))
     if project.has_typescript and project.has_tsconfig:
@@ -308,17 +432,19 @@ def node_steps(project: NodeProject, deep: bool) -> list[ScanStep]:
         # repository's code
         steps.append(ScanStep(f"eslint:{label}", NODE_IMAGE,
                               f"{_in(d)} && eslint . -f json --ignore-pattern '.nexus/**' "
-                              "--no-error-on-unmatched-pattern 2>/dev/null || true",
+                              "--no-error-on-unmatched-pattern 2>/dev/null",
                               network=False, parser=parse_eslint, group=group))
     if project.test_runner:
         steps.append(ScanStep(f"node-test:{label}", NODE_IMAGE,
                               f"{_in(d)} && {_run_script(project, 'test')} 2>&1",
-                              network=False, parser=parse_node_test, group=group))
+                              network=False, parser=parse_node_test, group=group,
+                              underlying_script=str(project.scripts.get("test") or "")))
     if deep and "build" in project.scripts:
         steps.append(ScanStep(f"node-build:{label}", NODE_IMAGE,
                               f"{_in(d)} && {_run_script(project, 'build')} 2>&1",
                               network=False, parser=parse_node_build, timeout_s=1200,
-                              group=group))
+                              group=group,
+                              underlying_script=str(project.scripts.get("build") or "")))
     return steps
 
 
@@ -351,7 +477,9 @@ def parse_eslint(step: StepResult, _project: str) -> list[Finding]:
     try:
         files = json.loads(step.stdout[start:]) if start >= 0 else []
     except ValueError:
-        return []
+        return _invalid_json_finding("eslint", step, "eslint failed to emit valid JSON")
+    if step.exit_code not in (0, 1):
+        return _invalid_json_finding("eslint", step, f"eslint exited with {step.exit_code}")
     out: list[Finding] = []
     for f in files:
         for m in f.get("messages") or []:
@@ -378,7 +506,9 @@ def parse_npm_audit(step: StepResult, project: str) -> list[Finding]:
     try:
         data = json.loads(step.stdout[start:]) if start >= 0 else {}
     except ValueError:
-        return []
+        return _invalid_json_finding("npm-audit", step, "npm audit failed to emit valid JSON")
+    if not isinstance(data, dict) or "error" in data:
+        return _invalid_json_finding("npm-audit", step, "npm audit reported an execution error")
     out: list[Finding] = []
     for name, vuln in (data.get("vulnerabilities") or {}).items():
         sev = {"critical": "critical", "high": "high", "moderate": "medium"}.get(

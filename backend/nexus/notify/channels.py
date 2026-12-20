@@ -24,6 +24,7 @@ from nexus.ai.keys import _keyring_get  # noqa: PLC2701 - shared Credential Mana
 from nexus.config import Settings
 from nexus.db.models import Notification
 from nexus.execution.process import run
+from nexus.github.auth import strip_github_credential_env
 from nexus.notify.service import Channel, DeliveryError, channel_minimums
 
 # Names of the secrets (not the secrets themselves).
@@ -128,7 +129,8 @@ class DesktopChannel:
     def send(self, notification: Notification) -> str | None:
         if sys.platform != "win32":
             raise DeliveryError("desktop notifications need Windows", permanent=True)
-        env = {**os.environ, "NEXUS_TOAST_TITLE": _headline(notification)[:120],
+        env = {**strip_github_credential_env(os.environ),
+               "NEXUS_TOAST_TITLE": _headline(notification)[:120],
                "NEXUS_TOAST_BODY": _body(notification, 240) or notification.category,
                "NEXUS_TOAST_TAG": f"nexus-{notification.id}"[:64],
                "NEXUS_TOAST_APP": POWERSHELL_APP_ID}

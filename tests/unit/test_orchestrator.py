@@ -79,7 +79,8 @@ async def test_worker_runs_handlers_and_honours_stop(tmp_path: Path, db: Databas
 
 
 def test_daily_cycle_plan(tmp_path: Path, db: Database) -> None:
-    settings = settings_for(tmp_path, NEXUS_DAILY_SCAN_LIMIT="2")
+    settings = settings_for(tmp_path, NEXUS_DAILY_SCAN_LIMIT="2",
+                            NEXUS_FIXTURE_MODE_ENABLED="true")
     with db.session() as s:
         for i, name in enumerate(["nexus-sandbox-fixture", "alpha", "beta", "gamma"], start=1):
             s.add(Repository(id=i, full_name=f"{OWNER}/{name}", name=name, owner=OWNER,

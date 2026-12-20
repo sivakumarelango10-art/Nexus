@@ -8,12 +8,19 @@ from __future__ import annotations
 
 import contextlib
 import logging
-from collections.abc import Mapping
+import os
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 
 log = logging.getLogger(__name__)
 KEYRING_SERVICE = "nexus-ai"
 SLOTS = {"gemini": 10, "groq": 5}
+GITHUB_TOKEN_ROLES: dict[str, str] = {
+    "NEXUS_GITHUB_READ_TOKEN": "read",
+    "NEXUS_GITHUB_CLONE_TOKEN": "clone",
+    "NEXUS_GITHUB_TOKEN": "write",
+}
+GITHUB_TOKEN_NAMES: tuple[str, ...] = tuple(GITHUB_TOKEN_ROLES)
 
 
 @dataclass(frozen=True)
@@ -54,7 +61,10 @@ def _keyring_get(name: str) -> str | None:
 def keyring_set(name: str, value: str) -> None:
     import keyring
 
-    keyring.set_password(KEYRING_SERVICE, name, value)
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError("empty value cannot be stored in Windows Credential Manager")
+    keyring.set_password(KEYRING_SERVICE, name, cleaned)
 
 
 def keyring_delete(name: str) -> None:
@@ -63,6 +73,29 @@ def keyring_delete(name: str) -> None:
 
     with contextlib.suppress(PasswordDeleteError):
         keyring.delete_password(KEYRING_SERVICE, name)
+
+
+def resolve_secret(
+    name: str,
+    env: Mapping[str, str] | None = None,
+    *,
+    use_keyring: bool = True,
+    keyring_lookup: Callable[[str], str | None] | None = None,
+) -> tuple[str | None, str]:
+    """Resolve a named secret from process env first, then Windows Credential Manager.
+
+    Returns ``(value, source)`` where ``source`` is ``"env"``, ``"keyring"``, or ``"missing"``.
+    """
+    source_env = os.environ if env is None else env
+    env_val = (source_env.get(name) or "").strip()
+    if env_val:
+        return env_val, "env"
+    if use_keyring:
+        lookup = keyring_lookup if keyring_lookup is not None else _keyring_get
+        kr_val = (lookup(name) or "").strip()
+        if kr_val:
+            return kr_val, "keyring"
+    return None, "missing"
 
 
 def load_slots(env: Mapping[str, str], use_keyring: bool = True) -> list[KeySlot]:

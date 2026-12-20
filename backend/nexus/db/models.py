@@ -233,8 +233,9 @@ class RepairJob(Base):
     )
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow)
-    # generating|verifying|failed|proposed|awaiting_approval|pr_opened|merged|rolled_back|blocked
-    status: Mapped[str] = mapped_column(String(20), default="generating", index=True)
+    # generating|verifying|failed|proposed|branch_pushed|awaiting_approval|
+    # pr_opened|merged|rolled_back|blocked|uncertain
+    status: Mapped[str] = mapped_column(String(32), default="generating", index=True)
     base_sha: Mapped[str | None] = mapped_column(String(64))
     risk_tier: Mapped[str | None] = mapped_column(String(16))
     risk_reasons: Mapped[list[Any]] = mapped_column(default=list)
@@ -257,6 +258,16 @@ class RepairJob(Base):
     patch: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     # {"files": n, "lines": m} of the stored patch (the autonomy size limits use these).
     change_stats: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    pushed_at: Mapped[datetime | None] = mapped_column(nullable=True)
+    commit_parent_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    push_audit_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    branch_push_policy_snapshot: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON, nullable=True
+    )
+    last_operation_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    job_kind: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    subject_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    benefit: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class RepositoryPolicy(Base):
@@ -274,6 +285,9 @@ class RepositoryPolicy(Base):
     max_lines: Mapped[int | None] = mapped_column(Integer, nullable=True)
     max_prs_per_day: Mapped[int | None] = mapped_column(Integer, nullable=True)
     rollback: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    allow_unprotected_default_branch: Mapped[bool | None] = mapped_column(
+        Boolean, nullable=True
+    )
     note: Mapped[str | None] = mapped_column(String(300), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow)
     updated_by: Mapped[str] = mapped_column(String(32), default="owner")
@@ -281,8 +295,9 @@ class RepositoryPolicy(Base):
 
 class Approval(Base):
     """A side effect NEXUS may perform only after a person says yes. Pinned to exactly what was
-    reviewed (`pin`: diff hash, head SHA or repository name); a different change needs a new
-    approval. pending -> approved|rejected|expired; approved -> executed|failed."""
+    reviewed (`pin`: diff hash, commit SHA, head SHA or repository name); a different change needs
+    a new approval. pending -> approved|rejected|expired;
+    approved -> executing -> executed|failed|uncertain."""
 
     __tablename__ = "approvals"
 
@@ -293,18 +308,52 @@ class Approval(Base):
     subject_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     subject_key: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     pin: Mapped[str] = mapped_column(String(128))
+    branch: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    commit_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    parent_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    base_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    diff_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     risk_tier: Mapped[str | None] = mapped_column(String(16), nullable=True)
     title: Mapped[str] = mapped_column(String(200))
     details: Mapped[dict[str, Any]] = mapped_column(default=dict)
-    status: Mapped[str] = mapped_column(String(10), default="pending", index=True)
+    status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
     requested_by: Mapped[str] = mapped_column(String(32))
     expires_at: Mapped[datetime]
     decided_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
     decided_at: Mapped[datetime | None] = mapped_column(nullable=True)
     reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(nullable=True)
     executed_at: Mapped[datetime | None] = mapped_column(nullable=True)
     result: Mapped[dict[str, Any]] = mapped_column(default=dict)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class OperationIntent(Base):
+    """Durable pre-write intent and reconciliation state for external GitHub operations."""
+
+    __tablename__ = "operation_intents"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    operation_id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    kind: Mapped[str] = mapped_column(String(24), index=True)  # branch_push|open_pr|merge
+    # pending|executing|succeeded|failed|uncertain|reconciliation_required
+    status: Mapped[str] = mapped_column(String(32), default="pending", index=True)
+    repository: Mapped[str] = mapped_column(String(255), index=True)
+    job_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    approval_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    branch: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    base_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    parent_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    commit_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    diff_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    policy_snapshot: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    payload: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    result: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    audit_event_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow, index=True)
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow)
+    reconciled_at: Mapped[datetime | None] = mapped_column(nullable=True)
 
 
 class ProjectIdea(Base):

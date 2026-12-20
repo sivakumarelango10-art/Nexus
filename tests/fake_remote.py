@@ -8,6 +8,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass, field
+from pathlib import PurePosixPath
 from typing import Any
 from urllib.parse import unquote
 
@@ -26,6 +27,7 @@ class Repo:
     refs: dict[str, str] = field(default_factory=dict)
     commits: dict[str, dict[str, Any]] = field(default_factory=dict)
     trees: dict[str, dict[str, str]] = field(default_factory=dict)
+    tree_entries: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     pulls: dict[int, dict[str, Any]] = field(default_factory=dict)
     workflows: int = 0
     check_runs: list[dict[str, Any]] = field(default_factory=list)
@@ -33,6 +35,16 @@ class Repo:
     comments: list[str] = field(default_factory=list)
     mergeable: bool | None = True
     mergeable_state: str = "clean"
+    private: bool = True
+    fork: bool = False
+    archived: bool = False
+    disabled: bool = False
+    can_push: bool | None = True
+    default_protected: bool = True
+    protection_status: int | None = None
+    protection_payload: dict[str, Any] | None = None
+    branch_rules: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    rulesets: list[dict[str, Any]] = field(default_factory=list)
 
 
 class FakeRemote:
@@ -95,8 +107,40 @@ class FakeRemote:
         full, rest = m.group(1), m.group(2) or ""
         repo = self.repos[full]
         if rest == "" and method == "GET":
-            return httpx.Response(200, json={"full_name": full, "private": True,
-                                             "default_branch": repo.default})
+            data: dict[str, Any] = {
+                "full_name": full, "private": repo.private, "default_branch": repo.default,
+                "fork": repo.fork, "archived": repo.archived, "disabled": repo.disabled,
+            }
+            if repo.can_push is not None:
+                data["permissions"] = {"push": repo.can_push, "pull": True}
+            return httpx.Response(200, json=data)
+
+        if method == "GET" and (g := re.match(r"^/branches/(.+)/protection$", rest)):
+            name = unquote(g.group(1))
+            if repo.protection_status is not None and repo.protection_status >= 400:
+                return httpx.Response(repo.protection_status,
+                                      json={"message": f"HTTP {repo.protection_status}"})
+            if name == repo.default and repo.default_protected:
+                payload = repo.protection_payload or {
+                    "allow_force_pushes": {"enabled": False},
+                    "allow_deletions": {"enabled": False},
+                }
+                return httpx.Response(200, json=payload)
+            return httpx.Response(404, json={"message": "Branch not protected"})
+        if method == "GET" and (g := re.match(r"^/branches/(.+)$", rest)):
+            name = unquote(g.group(1))
+            if name not in repo.refs:
+                return httpx.Response(404, json={"message": "Branch not found"})
+            return httpx.Response(200, json={
+                "name": name,
+                "protected": name == repo.default and repo.default_protected,
+                "commit": {"sha": repo.refs[name]},
+            })
+        if method == "GET" and (g := re.match(r"^/rules/branches/(.+)$", rest)):
+            name = unquote(g.group(1))
+            return httpx.Response(200, json=repo.branch_rules.get(name, []))
+        if method == "GET" and rest == "/rulesets":
+            return httpx.Response(200, json=repo.rulesets)
 
         if method == "GET" and (g := re.match(r"^/git/ref/heads/(.+)$", rest)):
             sha = repo.refs[g.group(1)]
@@ -109,7 +153,52 @@ class FakeRemote:
                                              "content": base64.b64encode(raw).decode()})
         if method == "GET" and (g := re.match(r"^/git/commits/(\w+)$", rest)):
             c = repo.commits[g.group(1)]
-            return httpx.Response(200, json={"sha": g.group(1), "tree": {"sha": c["tree"]}})
+            return httpx.Response(200, json={
+                "sha": g.group(1),
+                "tree": {"sha": c["tree"]},
+                "parents": [{"sha": p} for p in c["parents"]],
+                "message": c.get("message", ""),
+            })
+        if method == "GET" and (g := re.match(r"^/git/trees/(\w+)$", rest)):
+            tsha = g.group(1)
+            if tsha in repo.tree_entries:
+                return httpx.Response(200, json={
+                    "sha": tsha,
+                    "truncated": False,
+                    "tree": repo.tree_entries[tsha],
+                })
+            if tsha not in repo.trees:
+                return httpx.Response(404, json={"message": "Not Found"})
+            files = repo.trees[tsha]
+            dirs: set[str] = set()
+            for p in files:
+                parent = PurePosixPath(p).parent
+                while str(parent) not in ("", "."):
+                    dirs.add(str(parent))
+                    parent = parent.parent
+            entries: list[dict[str, Any]] = [
+                {
+                    "path": d,
+                    "mode": "040000",
+                    "type": "tree",
+                    "sha": _sha("dir", d),
+                }
+                for d in sorted(dirs)
+            ]
+            entries.extend(
+                {
+                    "path": p,
+                    "mode": "100644",
+                    "type": "blob",
+                    "sha": _sha("blob", txt),
+                }
+                for p, txt in sorted(files.items())
+            )
+            return httpx.Response(200, json={
+                "sha": tsha,
+                "truncated": False,
+                "tree": entries,
+            })
         if method == "POST" and rest == "/git/blobs":
             content = base64.b64decode(body["content"]).decode()
             sha = _sha("blob", content)
@@ -127,7 +216,11 @@ class FakeRemote:
             return httpx.Response(201, json={"sha": tree})
         if method == "POST" and rest == "/git/commits":
             sha = _sha("commit", body["tree"], *body["parents"], body["message"])
-            repo.commits[sha] = {"tree": body["tree"], "parents": body["parents"]}
+            repo.commits[sha] = {
+                "tree": body["tree"],
+                "parents": body["parents"],
+                "message": body["message"],
+            }
             return httpx.Response(201, json={"sha": sha})
         if method == "POST" and rest == "/git/refs":
             name = body["ref"].removeprefix("refs/heads/")
@@ -145,6 +238,25 @@ class FakeRemote:
         if method == "DELETE" and (g := re.match(r"^/git/refs/heads/(.+)$", rest)):
             repo.refs.pop(g.group(1), None)
             return httpx.Response(204)
+        if method == "GET" and rest == "/pulls":
+            state = self._params.get("state", "open")
+            head_filter = self._params.get("head")
+            out = []
+            for num, pr in repo.pulls.items():
+                if state != "all" and pr["state"] != state:
+                    continue
+                if head_filter:
+                    ref_name = head_filter.split(":", 1)[-1]
+                    if pr["head"] != ref_name:
+                        continue
+                out.append({
+                    "number": num,
+                    "html_url": f"https://github.com/{full}/pull/{num}",
+                    "state": pr["state"],
+                    "head": {"ref": pr["head"], "sha": repo.refs.get(pr["head"])},
+                    "base": {"ref": pr["base"]},
+                })
+            return httpx.Response(200, json=out)
         if method == "POST" and rest == "/pulls":
             number = len(repo.pulls) + 1
             repo.pulls[number] = {"head": body["head"], "base": body["base"], "state": "open",
@@ -158,6 +270,8 @@ class FakeRemote:
                 "head": {"ref": pr["head"], "sha": repo.refs.get(pr["head"]),
                          "repo": {"full_name": full}},
                 "base": {"ref": pr["base"]}, "mergeable": repo.mergeable,
+                "merged": pr["merged"],
+                "merge_commit_sha": repo.refs.get(pr["base"]) if pr["merged"] else None,
                 "mergeable_state": repo.mergeable_state})
         if (g := re.match(r"^/pulls/(\d+)/files$", rest)) and method == "GET":
             pr = repo.pulls[int(g.group(1))]

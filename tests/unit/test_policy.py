@@ -13,11 +13,19 @@ OWNER = "octo"
 def make(tmp_path: Path, db: Database, **env: str) -> WritePolicy:
     base = {"NEXUS_GITHUB_OWNER": OWNER, "NEXUS_DATA_DIR": str(tmp_path),
             "NEXUS_WRITE_ALLOWLIST": "", "NEXUS_MAX_PRS_PER_DAY": "2",
-            "NEXUS_MAX_NEW_REPOS_PER_WEEK": "1", "NEXUS_AUTO_MERGE": "true"}
+            "NEXUS_MAX_NEW_REPOS_PER_WEEK": "1", "NEXUS_AUTO_MERGE": "true",
+            "NEXUS_FIXTURE_MODE_ENABLED": "true", "NEXUS_BRANCH_PUSH_ENABLED": "true"}
     return WritePolicy(Settings.load(env={**base, **env}, root=tmp_path), db)
 
 
 def test_only_fixture_and_allowlist_are_writable(tmp_path: Path, db: Database) -> None:
+    default_pol = WritePolicy(
+        Settings.load(env={"NEXUS_GITHUB_OWNER": OWNER, "NEXUS_DATA_DIR": str(tmp_path)},
+                      root=tmp_path), db)
+    assert default_pol.write_scope() == frozenset()
+    with pytest.raises(PolicyViolation):
+        default_pol.check_repo(f"{OWNER}/nexus-sandbox-fixture")
+
     policy = make(tmp_path, db, NEXUS_WRITE_ALLOWLIST="demo, octo/other")
     policy.check_repo(f"{OWNER}/nexus-sandbox-fixture")
     policy.check_repo(f"{OWNER}/demo")

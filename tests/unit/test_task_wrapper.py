@@ -277,3 +277,65 @@ def test_concurrent_run_of_the_same_command_is_skipped(tmp_path: Path) -> None:
     ends = {m["pid"]: m for m in _markers(_log(root)) if m["wrapper"] == "end"}
     assert ends[first.pid]["exit"] == 0
     assert ends[skipped[0]]["exit"] == 3 and ends[skipped[0]]["skipped"] is True
+
+
+def test_wrapper_isolates_scratch_root_env_and_working_directory(tmp_path: Path) -> None:
+    root = tmp_path / "scratch-nexus"
+    root.mkdir()
+    proj = tmp_path / "code-repo"
+    proj.mkdir()
+    (proj / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    uv = bin_dir / "uv.cmd"
+    uv.write_text(
+        "@echo off\r\n"
+        'echo ROOT=%NEXUS_ROOT%\r\n'
+        'echo DATA=%NEXUS_DATA_DIR%\r\n'
+        'echo DB=%NEXUS_DATABASE_URL%\r\n'
+        'echo CWD=%CD%\r\n'
+        "exit /b 0\r\n",
+        encoding="ascii",
+    )
+    env = _env(tmp_path)
+    env["NEXUS_DATABASE_URL"] = "sqlite:///F:/Nexus/data/database/nexus.db"
+    env["NEXUS_SCAN_ALLOWLIST"] = "restaurant,storeside,safeguard"
+    env["NEXUS_WRITE_ALLOWLIST"] = "restaurant"
+    env["NEXUS_BRANCH_PUSH_ENABLED"] = "true"
+    env["NEXUS_DAILY_COMMIT"] = "true"
+    env["NEXUS_AUTO_OPEN_PR"] = "true"
+    env["NEXUS_AUTO_MERGE"] = "true"
+    (root / ".env").write_text(
+        "NEXUS_SCAN_ALLOWLIST=nexus-sandbox-fixture\n"
+        "NEXUS_DAILY_COMMIT=false\n",
+        encoding="utf-8",
+    )
+    uv.write_text(
+        "@echo off\r\n"
+        "echo ROOT=%NEXUS_ROOT%\r\n"
+        "echo DATA=%NEXUS_DATA_DIR%\r\n"
+        "echo DB=%NEXUS_DATABASE_URL%\r\n"
+        "echo SCAN=%NEXUS_SCAN_ALLOWLIST%\r\n"
+        "echo WRITE=%NEXUS_WRITE_ALLOWLIST%\r\n"
+        "echo BP=%NEXUS_BRANCH_PUSH_ENABLED%\r\n"
+        "echo DC=%NEXUS_DAILY_COMMIT%\r\n"
+        "echo PR=%NEXUS_AUTO_OPEN_PR%\r\n"
+        "echo MERGE=%NEXUS_AUTO_MERGE%\r\n"
+        "echo CWD=%CD%\r\n"
+        "exit /b 0\r\n",
+        encoding="ascii",
+    )
+    done = _run(_command(root, uv, "-ProjectRoot", str(proj)), env)
+    assert done.returncode == 0, done.stderr
+    text = (root / "data" / "logs" / "scheduler-health-check.log").read_text(encoding="utf-8")
+    assert f"ROOT={root}" in text
+    assert f"DATA={root / 'data'}" in text
+    assert "nexus.db" in text and "F:/Nexus/" not in text
+    assert "SCAN=nexus-sandbox-fixture" in text
+    assert "restaurant" not in text
+    assert "WRITE=" in text and "WRITE=restaurant" not in text
+    assert "BP=false" in text
+    assert "DC=false" in text
+    assert "PR=false" in text
+    assert "MERGE=false" in text
+    assert f"CWD={proj}" in text

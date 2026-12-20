@@ -39,8 +39,10 @@ def github_factory(calls: list[str], *, fail: bool = False) -> Any:
         return httpx.Response(200, json={"login": "owner"})
 
     def factory(_settings: Settings) -> GitHubClient:
-        return GitHubClient(GitHubCredential(AuthMode.ENV_TOKEN, FAKE_TOKEN),
-                            transport=httpx.MockTransport(handler))
+        return GitHubClient(
+            GitHubCredential(AuthMode.ENV_TOKEN, FAKE_TOKEN, purpose="read"),
+            transport=httpx.MockTransport(handler),
+        )
     return factory
 
 

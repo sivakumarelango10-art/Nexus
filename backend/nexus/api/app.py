@@ -34,10 +34,11 @@ from nexus.db.models import (
     RepositoryScan,
 )
 from nexus.db.session import Database
-from nexus.github.auth import resolve_credential
+from nexus.github.auth import CredentialError, resolve_read_credential
 from nexus.github.client import GitHubClient
 from nexus.inventory.service import DiscoverySummary, run_discovery
 from nexus.notify.service import summary as notify_summary
+from nexus.redaction import redact
 
 
 class LanguageOut(BaseModel):
@@ -261,7 +262,7 @@ ClientFactory = Callable[[Settings], GitHubClient]
 
 
 def default_client_factory(settings: Settings) -> GitHubClient:
-    credential = resolve_credential(settings.github_auth_mode, os.environ)
+    credential = resolve_read_credential(settings.github_auth_mode, os.environ)
     return GitHubClient(credential, settings.github_api_url, settings.http_timeout_s)
 
 
@@ -462,7 +463,11 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         require_token(x_nexus_token)
         if discovery_lock.locked():
             raise HTTPException(409, "a discovery run is already in progress")
-        async with discovery_lock, client_factory(settings) as client:
+        try:
+            client = client_factory(settings)
+        except CredentialError as exc:
+            raise HTTPException(503, redact(str(exc))) from None
+        async with discovery_lock, client:
             result: DiscoverySummary = await run_discovery(
                 database, client, settings.github_owner, enrich=enrich,
                 rate_reserve=settings.rate_limit_reserve,
@@ -1003,7 +1008,16 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
 
         require_token(x_nexus_token)
         if target == "github":
-            result = await ig.test_github(client_factory(settings))
+            try:
+                client = client_factory(settings)
+            except CredentialError as exc:
+                result = {
+                    "ok": False,
+                    "mode": settings.github_auth_mode,
+                    "error": redact(str(exc))[:200],
+                }
+            else:
+                result = await ig.test_github(client)
             receipt = {k: result.get(k) for k in ("mode", "authenticated", "remaining", "limit",
                                                   "error")}
         elif target == "ai":

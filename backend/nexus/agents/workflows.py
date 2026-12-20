@@ -33,7 +33,10 @@ def start_goal(settings: Settings, db: Database, kind: str, target: str, *,
     """Create a goal (or return the active one doing the same work). → (goal id, created)."""
     if kind not in GOAL_KINDS:
         raise ValueError(f"unknown goal kind {kind!r}; use one of {', '.join(GOAL_KINDS)}")
-    WritePolicy(settings, db).check_scan_repo(target)
+    policy = WritePolicy(settings, db)
+    policy.check_scan_repo(target)
+    if kind == "repair":
+        policy.check_operation("propose_patch", target)
     params = dict(params or {})
     key = f"{kind}:{target.lower()}"
     budget = ai_calls if ai_calls is not None else (8 if kind == "repair" else 4)
@@ -90,8 +93,11 @@ def goal_outcome(goal: Any, tasks: list[Any], status: str) -> tuple[str, dict[st
     extra: dict[str, Any] = {}
     by_step = {f"{t.role}.{t.step}": t for t in sorted(tasks, key=lambda t: t.id)}
     plan = by_step.get("manager.plan")
-    if plan is not None and plan.output.get("status") == "nothing_to_fix":
-        extra["result"] = "nothing_to_fix"
+    if plan is not None and plan.output.get("status") in (
+        "nothing_to_fix",
+        "no_worthwhile_improvement",
+    ):
+        extra["result"] = plan.output["status"]
     route = by_step.get("devops.route")
     if route is not None and route.status == "succeeded":
         extra["result"] = route.output.get("status")

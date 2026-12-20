@@ -69,13 +69,32 @@ def spawn_recovery(settings: Settings) -> int:
         # health-check task ends; without permission to break away, start it normally.
         flag_sets = [base | subprocess.CREATE_BREAKAWAY_FROM_JOB, base]
     last_error: OSError | None = None
+    child_env = dict(os.environ)
+    child_env["NEXUS_ROOT"] = str(settings.project_root)
+    child_env["NEXUS_DATA_DIR"] = str(settings.data_dir)
+    child_env["NEXUS_DATABASE_URL"] = settings.database_url
+    child_env["NEXUS_DAILY_COMMIT"] = "true" if settings.daily_commit else "false"
+    child_env["NEXUS_SCAN_ALLOWLIST"] = ",".join(settings.scan_allowlist)
+    child_env["NEXUS_WRITE_ALLOWLIST"] = ",".join(settings.write_allowlist)
+    child_env["NEXUS_BRANCH_PUSH_ENABLED"] = (
+        "true" if settings.branch_push_enabled else "false"
+    )
+    child_env["NEXUS_BRANCH_PUSH_SCOPE"] = settings.branch_push_scope
+    child_env["NEXUS_BRANCH_PUSH_ALLOWLIST"] = ",".join(settings.branch_push_allowlist)
+    child_env["NEXUS_AUTO_OPEN_PR"] = "true" if settings.auto_open_pr else "false"
+    child_env["NEXUS_AUTO_MERGE"] = "true" if settings.auto_merge else "false"
+    child_env["NEXUS_SNAPSHOT_PUBLISH"] = "true" if settings.snapshot_publish else "false"
+    child_env["NEXUS_FIXTURE_MODE_ENABLED"] = (
+        "true" if settings.fixture_mode_enabled else "false"
+    )
     out = append_only_fd(log_path)
     try:
         for flags in flag_sets:
             try:
                 process = subprocess.Popen(  # noqa: S603 - fixed argv, no shell
                     [sys.executable, "-m", "nexus.cli", "health-check", "--recover"],
-                    cwd=settings.project_root, stdin=subprocess.DEVNULL, stdout=out,
+                    cwd=settings.project_root, env=child_env,
+                    stdin=subprocess.DEVNULL, stdout=out,
                     stderr=subprocess.STDOUT, creationflags=flags,
                     start_new_session=sys.platform != "win32")
                 return process.pid

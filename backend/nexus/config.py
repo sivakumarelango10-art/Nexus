@@ -59,8 +59,16 @@ class Settings:
     # --- autonomy policy ---
     write_allowlist: tuple[str, ...] = ()
     scan_allowlist: tuple[str, ...] = ()
+    branch_push_enabled: bool = False
+    branch_push_scope: str = "allowlist"  # off | allowlist | inventory
+    branch_push_allowlist: tuple[str, ...] = ()
+    branch_push_denylist: tuple[str, ...] = ()
+    branch_push_require_protected_default: bool = True
     fixture_repo: str = "nexus-sandbox-fixture"
-    auto_merge: bool = True
+    fixture_mode_enabled: bool = False
+    auto_open_pr: bool = False
+    auto_merge: bool = False
+    allow_auto_branch_delete: bool = False
     new_repo_visibility: str = "private"
     max_new_repos_per_week: int = 1
     max_prs_per_day: int = 3
@@ -165,8 +173,18 @@ class Settings:
             dep_cache_max_mb=int(merged.get("NEXUS_DEP_CACHE_MAX_MB") or 10240),
             write_allowlist=_csv(merged.get("NEXUS_WRITE_ALLOWLIST")),
             scan_allowlist=_csv(merged.get("NEXUS_SCAN_ALLOWLIST")),
+            branch_push_enabled=_bool(merged.get("NEXUS_BRANCH_PUSH_ENABLED"), False),
+            branch_push_scope=_branch_push_scope(merged.get("NEXUS_BRANCH_PUSH_SCOPE")),
+            branch_push_allowlist=_csv(merged.get("NEXUS_BRANCH_PUSH_ALLOWLIST")),
+            branch_push_denylist=_csv(merged.get("NEXUS_BRANCH_PUSH_DENYLIST")),
+            branch_push_require_protected_default=_bool(
+                merged.get("NEXUS_BRANCH_PUSH_REQUIRE_PROTECTED_DEFAULT"), True),
             fixture_repo=merged.get("NEXUS_FIXTURE_REPO") or "nexus-sandbox-fixture",
-            auto_merge=_bool(merged.get("NEXUS_AUTO_MERGE"), True),
+            fixture_mode_enabled=_bool(merged.get("NEXUS_FIXTURE_MODE_ENABLED"), False),
+            auto_open_pr=_bool(merged.get("NEXUS_AUTO_OPEN_PR"), False),
+            auto_merge=_bool(merged.get("NEXUS_AUTO_MERGE"), False),
+            allow_auto_branch_delete=_bool(
+                merged.get("NEXUS_ALLOW_AUTO_BRANCH_DELETE"), False),
             new_repo_visibility=_visibility(merged.get("NEXUS_NEW_REPO_VISIBILITY")),
             max_new_repos_per_week=int(merged.get("NEXUS_MAX_NEW_REPOS_PER_WEEK") or 1),
             max_prs_per_day=int(merged.get("NEXUS_MAX_PRS_PER_DAY") or 3),
@@ -233,6 +251,12 @@ def _bool(value: str | None, default: bool) -> bool:
     if value is None or not value.strip():
         return default
     return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _branch_push_scope(value: str | None) -> str:
+    """Fail closed to 'off' on unrecognised values; 'allowlist' when unset."""
+    v = (value or "allowlist").strip().lower()
+    return v if v in ("off", "allowlist", "inventory") else "off"
 
 
 def _visibility(value: str | None) -> str:

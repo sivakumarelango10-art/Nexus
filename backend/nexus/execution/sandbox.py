@@ -16,6 +16,7 @@ other than the read-only source during prepare, never the Docker socket.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 import uuid
@@ -23,14 +24,22 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from nexus.execution.process import CancelHook, ProcessResult, run
+from nexus.github.auth import SUBPROCESS_BLOCKED_GITHUB_ENV_VARS, strip_github_credential_env
 
 log = logging.getLogger(__name__)
 
 SANDBOX_UID = "10001:10001"
 PYTHON_IMAGE = "python:3.12-slim-bookworm"
 NODE_IMAGE = "node:22-bookworm-slim"
+_BLOCKED_SANDBOX_ENV = SUBPROCESS_BLOCKED_GITHUB_ENV_VARS
+
+
+def _sandbox_host_env() -> dict[str, str]:
+    """Host environment for ``docker`` CLI calls with GitHub and askpass secrets stripped."""
+    return strip_github_credential_env(os.environ)
 
 Runner = Callable[..., ProcessResult]
 
@@ -119,18 +128,31 @@ class DockerSandbox:
         return bool((cancel_event is not None and cancel_event.is_set())
                     or (should_cancel is not None and should_cancel()))
 
+    def _run_docker(
+        self,
+        args: list[str],
+        *,
+        timeout_s: float,
+        cancel_event: threading.Event | None = None,
+        should_cancel: CancelHook | None = None,
+    ) -> ProcessResult:
+        """Invoke a Docker CLI subprocess with a sanitized host environment."""
+        run_kwargs: dict[str, Any] = {"timeout_s": timeout_s, "env": _sandbox_host_env()}
+        if cancel_event is not None:
+            run_kwargs["cancel_event"] = cancel_event
+        if should_cancel is not None:
+            run_kwargs["should_cancel"] = should_cancel
+        return self._run(args, **run_kwargs)
+
     def _run_container(self, container: str, args: list[str], *, timeout_s: float,
                        cancel_event: threading.Event | None = None,
                        should_cancel: CancelHook | None = None) -> ProcessResult:
         with self._lock:
             self._active_containers.add(container)
-        run_kwargs: dict[str, object] = {"timeout_s": timeout_s}
-        if cancel_event is not None:
-            run_kwargs["cancel_event"] = cancel_event
-        if should_cancel is not None:
-            run_kwargs["should_cancel"] = should_cancel
         try:
-            result = self._run(args, **run_kwargs)
+            result = self._run_docker(
+                args, timeout_s=timeout_s, cancel_event=cancel_event, should_cancel=should_cancel
+            )
         except BaseException:
             self._force_cleanup_container(container, remove=True)
             raise
@@ -144,21 +166,21 @@ class DockerSandbox:
         return result
 
     def _force_cleanup_container(self, container: str, *, remove: bool) -> None:
-        kill_res = self._run([self._docker, "kill", container], timeout_s=30)
+        kill_res = self._run_docker([self._docker, "kill", container], timeout_s=30)
         if remove or not kill_res.ok:
-            self._run([self._docker, "rm", "-f", container], timeout_s=30)
+            self._run_docker([self._docker, "rm", "-f", container], timeout_s=30)
 
     # ------------------------------------------------------------------ helpers
     def available(self) -> bool:
-        return self._run([self._docker, "info", "--format", "{{.ServerVersion}}"],
-                         timeout_s=20).ok
+        return self._run_docker([self._docker, "info", "--format", "{{.ServerVersion}}"],
+                                timeout_s=20).ok
 
     def image_present(self, image: str) -> bool:
-        return self._run([self._docker, "image", "inspect", image], timeout_s=20).ok
+        return self._run_docker([self._docker, "image", "inspect", image], timeout_s=20).ok
 
     def ensure_image(self, image: str) -> None:
         if not self.image_present(image):
-            pulled = self._run([self._docker, "pull", image], timeout_s=900)
+            pulled = self._run_docker([self._docker, "pull", image], timeout_s=900)
             if not pulled.ok:
                 raise SandboxError(f"cannot pull {image}: {pulled.stderr[-300:]}")
 
@@ -185,8 +207,9 @@ class DockerSandbox:
             raise SandboxError("cancelled before sandbox prepare")
         self.ensure_image(image)
         volume = f"nexus-work-{uuid.uuid4().hex[:12]}"
-        created = self._run([self._docker, "volume", "create", "--label", "nexus=1", volume],
-                            timeout_s=60)
+        created = self._run_docker(
+            [self._docker, "volume", "create", "--label", "nexus=1", volume], timeout_s=60
+        )
         if not created.ok:
             raise SandboxError(f"volume create failed: {created.stderr[-300:]}")
         container = f"nexus-prepare-{uuid.uuid4().hex[:12]}"
@@ -237,6 +260,8 @@ class DockerSandbox:
                     "COREPACK_HOME": "/work/.nexus/corepack",
                     "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0"}
         for key, value in {**base_env, **(env or {})}.items():
+            if key.upper() in _BLOCKED_SANDBOX_ENV:
+                continue
             if value != "":
                 envs += ["-e", f"{key}={value}"]
         extra: list[str] = []
@@ -261,15 +286,16 @@ class DockerSandbox:
 
     def ensure_owned_volume(self, volume: str, image: str) -> None:
         """Create a named volume (if missing) writable by the sandbox user."""
-        inspect = self._run([self._docker, "volume", "inspect", volume], timeout_s=30)
+        inspect = self._run_docker([self._docker, "volume", "inspect", volume], timeout_s=30)
         if inspect.ok:
             return
         self.ensure_image(image)
-        created = self._run([self._docker, "volume", "create", "--label", "nexus=cache",
-                             volume], timeout_s=60)
+        created = self._run_docker(
+            [self._docker, "volume", "create", "--label", "nexus=cache", volume], timeout_s=60
+        )
         if not created.ok:
             raise SandboxError(f"volume create failed: {created.stderr[-300:]}")
-        chowned = self._run([
+        chowned = self._run_docker([
             self._docker, "run", "--rm", "--user", "0:0", "--cap-drop", "ALL",
             "--cap-add", "CHOWN", "--security-opt", "no-new-privileges", "--network", "none",
             "--mount", f"type=volume,src={volume},dst=/cache", image,
@@ -279,7 +305,7 @@ class DockerSandbox:
             raise SandboxError(f"cache volume setup failed: {chowned.stderr[-300:]}")
 
     def volume_size_mb(self, volume: str, image: str) -> float | None:
-        result = self._run([
+        result = self._run_docker([
             self._docker, "run", "--rm", "--user", SANDBOX_UID, "--network", "none",
             "--cap-drop", "ALL", "--mount", f"type=volume,src={volume},dst=/cache,readonly",
             image, "du", "-sk", "/cache"], timeout_s=300)
@@ -291,7 +317,7 @@ class DockerSandbox:
             return None
 
     def destroy(self, volume: str) -> None:
-        self._run([self._docker, "volume", "rm", "-f", volume], timeout_s=120)
+        self._run_docker([self._docker, "volume", "rm", "-f", volume], timeout_s=120)
 
     def cleanup_orphans(self, *, protected_containers: set[str] | None = None,
                         protected_volumes: set[str] | None = None,
@@ -302,8 +328,8 @@ class DockerSandbox:
         skip_v = protected_volumes or set()
         seen: dict[str, tuple[str, str]] = {}
         for filt in ("label=nexus=1", "name=nexus-step-", "name=nexus-prepare-"):
-            res = self._run([self._docker, "ps", "-a", "--filter", filt,
-                             "--format", "{{.ID}}\t{{.Names}}\t{{.Status}}"], timeout_s=30)
+            res = self._run_docker([self._docker, "ps", "-a", "--filter", filt,
+                                    "--format", "{{.ID}}\t{{.Names}}\t{{.Status}}"], timeout_s=30)
             if not res.ok:
                 continue
             for line in res.stdout.splitlines():
@@ -319,12 +345,12 @@ class DockerSandbox:
                 continue
             if not include_running and status.lower().startswith("up"):
                 continue
-            if self._run([self._docker, "rm", "-f", cid], timeout_s=30).ok:
+            if self._run_docker([self._docker, "rm", "-f", cid], timeout_s=30).ok:
                 removed_containers.append(cname or cid)
 
         removed_volumes: list[str] = []
-        vol_res = self._run([self._docker, "volume", "ls", "--filter", "label=nexus=1",
-                             "--format", "{{.Name}}"], timeout_s=30)
+        vol_res = self._run_docker([self._docker, "volume", "ls", "--filter", "label=nexus=1",
+                                    "--format", "{{.Name}}"], timeout_s=30)
         if vol_res.ok:
             for line in vol_res.stdout.splitlines():
                 vol = line.strip()
@@ -332,7 +358,7 @@ class DockerSandbox:
                     continue
                 # Non-forced remove first so any container still attached prevents deletion;
                 # containers belonging to dead jobs were already cleared above.
-                if self._run([self._docker, "volume", "rm", vol], timeout_s=30).ok:
+                if self._run_docker([self._docker, "volume", "rm", vol], timeout_s=30).ok:
                     removed_volumes.append(vol)
         return {"containers": removed_containers, "volumes": removed_volumes}
 

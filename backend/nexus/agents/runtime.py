@@ -266,8 +266,19 @@ class AgentRuntime:
 
     async def _heartbeat(self, task: ClaimedTask, ctx: AgentContext,
                          work: asyncio.Task[dict[str, Any]]) -> None:
+        poll_s = min(max(self.heartbeat_s, 0.05), 1.0)
+        last_db_beat = 0.0
         while not work.done():
-            await asyncio.sleep(self.heartbeat_s)
+            await asyncio.sleep(poll_s)
+            if self.settings.stop_file.exists():
+                ctx.cancel_event.set()
+                ctx.thread_cancel.set()
+                work.cancel()
+                return
+            last_db_beat += poll_s
+            if last_db_beat < self.heartbeat_s:
+                continue
+            last_db_beat = 0.0
             try:
                 mine = await asyncio.to_thread(self.store.heartbeat, task.id, self.owner)
                 stop = await asyncio.to_thread(self.store.cancel_requested, task.goal_id)
@@ -277,8 +288,7 @@ class AgentRuntime:
             if stop or not mine or self.settings.stop_file.exists():
                 ctx.cancel_event.set()
                 ctx.thread_cancel.set()
-                if stop or not mine:
-                    work.cancel()
+                work.cancel()
                 return
 
     def _audit(self, action: str, task: ClaimedTask, details: dict[str, Any]) -> None:

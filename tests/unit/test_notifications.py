@@ -458,7 +458,9 @@ def test_doctor_warns_about_a_half_configured_channel(tmp_path: Path) -> None:
     assert check.data["config_problems"]
 
 
-def test_desktop_channel_passes_text_by_environment_not_command_line() -> None:
+def test_desktop_channel_passes_text_by_environment_not_command_line(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     calls: list[tuple[list[str], dict[str, str]]] = []
 
     class Result:
@@ -467,6 +469,16 @@ def test_desktop_channel_passes_text_by_environment_not_command_line() -> None:
     def runner(args: list[str], env: dict[str, str], timeout_s: float) -> Result:
         calls.append((args, env))
         return Result()
+
+    monkeypatch.setenv("NEXUS_GITHUB_CLONE_TOKEN", "ghp_ToastMustNotSeeClone1234567890")
+    monkeypatch.setenv("NEXUS_GITHUB_READ_TOKEN", "ghp_ToastMustNotSeeRead12345678901")
+    monkeypatch.setenv("NEXUS_GITHUB_TOKEN", "ghp_ToastMustNotSeeWrite1234567890")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_ToastMustNotSeeGh123456789012")
+    monkeypatch.setenv("GH_TOKEN", "ghp_ToastMustNotSeeGhCli123456789")
+    monkeypatch.setenv("_NEXUS_GIT_CLONE_TOKEN", "ghp_ToastMustNotSeeAskpass1234567")
+    monkeypatch.setenv("GIT_ASKPASS", "/tmp/askpass")
+    monkeypatch.setenv("SSH_ASKPASS", "/tmp/ssh-askpass")
+    monkeypatch.setenv("NEXUS_TEST_KEEP_ENV", "preserved")
 
     row = Notification(id=1, category="test", severity="WARNING", title="'; rm -rf / #",
                        message="<b>x</b>", source="t", dedupe_key="k", created_at=NOW,
@@ -478,6 +490,13 @@ def test_desktop_channel_passes_text_by_environment_not_command_line() -> None:
     assert all("rm -rf" not in a for a in args)
     assert env["NEXUS_TOAST_TITLE"].endswith("'; rm -rf / #")
     assert env["NEXUS_TOAST_BODY"] == "<b>x</b>"
+    assert env["NEXUS_TEST_KEEP_ENV"] == "preserved"
+    for forbidden in (
+        "NEXUS_GITHUB_CLONE_TOKEN", "NEXUS_GITHUB_READ_TOKEN",
+        "NEXUS_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN",
+        "_NEXUS_GIT_CLONE_TOKEN", "GIT_ASKPASS", "SSH_ASKPASS",
+    ):
+        assert forbidden not in env
 
 
 # ---------------------------------------------------------------- scheduler reliability

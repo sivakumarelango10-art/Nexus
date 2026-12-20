@@ -5,11 +5,12 @@ from __future__ import annotations
 import contextlib
 import inspect
 import logging
+import os
 import re
 import threading
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -35,10 +36,12 @@ from nexus.intelligence.coverage import capped_health, coverage_of, coverage_rep
 from nexus.intelligence.findings import SEVERITIES, Finding, health_score
 from nexus.intelligence.profile import NodeProject, PythonProject, build_profile
 from nexus.intelligence.scanners import (
+    PYTEST_COLLECT_START,
     ScanStep,
     node_steps,
     python_steps,
     static_node_findings,
+    validate_step_output,
 )
 from nexus.intelligence.secrets_scan import load_fingerprint_key, scan_secrets
 from nexus.workspace.clones import CloneError, ensure_clone
@@ -78,6 +81,7 @@ class Analysis:
     findings: list[Finding]
     steps: list[dict[str, object]]
     profile: dict[str, object]
+    secret_scan_meta: dict[str, object] = field(default_factory=dict)
 
     @property
     def coverage(self) -> float:
@@ -112,6 +116,94 @@ def _cancelled(cancel_event: threading.Event | None,
                 or (should_cancel is not None and should_cancel()))
 
 
+_MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)")
+_DOC_FILE_EXTS = frozenset({".md", ".rst", ".txt", ".adoc"})
+_SKIP_DOC_DIRS = frozenset({".git", "node_modules", ".nexus", ".venv", "venv", "__pycache__"})
+
+
+def _check_documentation_tree(root: Path) -> tuple[dict[str, object], list[Finding]]:
+    """Read-only verification of documentation-only trees (UTF-8, non-empty, local links)."""
+    started_at = datetime.now(UTC).isoformat()
+    root_res = root.resolve()
+    doc_files: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root_res):
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in _SKIP_DOC_DIRS and not d.startswith(".")
+        )
+        for name in sorted(filenames):
+            p = Path(dirpath) / name
+            if p.is_symlink():
+                continue
+            if p.suffix.lower() in _DOC_FILE_EXTS or (
+                name.upper().startswith("README") and p.suffix == ""
+            ):
+                doc_files.append(p)
+
+    doc_findings: list[Finding] = []
+    non_empty = 0
+    for df in doc_files:
+        rel = df.resolve().relative_to(root_res).as_posix()
+        try:
+            raw = df.read_bytes()
+            text = raw.decode("utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            doc_findings.append(Finding(
+                "doc-check", "invalid-encoding", "medium", "confirmed", "lint",
+                f"documentation file is not valid UTF-8: {exc}", rel, 1,
+            ))
+            continue
+        if text.strip():
+            non_empty += 1
+        if df.suffix.lower() == ".md":
+            for lineno, line in enumerate(text.splitlines(), 1):
+                for m in _MD_LINK_RE.finditer(line):
+                    target = m.group(1).strip().strip("<>")
+                    if (
+                        not target
+                        or target.startswith("#")
+                        or "://" in target
+                        or target.startswith(("mailto:", "tel:"))
+                    ):
+                        continue
+                    rel_part = target.split("#", 1)[0].split("?", 1)[0].strip()
+                    if not rel_part:
+                        continue
+                    resolved = (root_res / rel_part[1:] if rel_part.startswith("/")
+                                else (df.parent / rel_part)).resolve()
+                    if not resolved.is_relative_to(root_res) or not resolved.exists():
+                        doc_findings.append(Finding(
+                            "doc-check", "broken-doc-link", "medium", "confirmed", "lint",
+                            f"broken local documentation link target {target!r}", rel, lineno,
+                        ))
+    if not doc_files or non_empty == 0:
+        doc_findings.append(Finding(
+            "doc-check", "empty-docs", "low", "confirmed", "lint",
+            "documentation repository has no non-empty documentation files", None, None,
+        ))
+    completed_at = datetime.now(UTC).isoformat()
+    passed = len(doc_findings) == 0
+    step: dict[str, object] = {
+        "name": "doc-check:.",
+        "tool": "doc-check",
+        "tool_version": "builtin",
+        "category": "documentation",
+        "exit_code": 0 if passed else 1,
+        "timed_out": False,
+        "output_valid": True,
+        "started_at": started_at,
+        "completed_at": completed_at,
+        "duration_s": 0.01,
+        "image": "host-read-only",
+        "output_summary": (
+            f"verified {len(doc_files)} documentation file(s)"
+            if passed
+            else f"{len(doc_findings)} documentation issue(s)"
+        ),
+        "analysis": True,
+    }
+    return step, doc_findings
+
+
 def analyze_tree(settings: Settings, root: Path, deep: bool,
                  sandbox: DockerSandbox | None = None,
                  on_phase: PhaseHook | None = None,
@@ -123,10 +215,35 @@ def analyze_tree(settings: Settings, root: Path, deep: bool,
     if _cancelled(cancel_event, should_cancel):
         raise ScanCancelled("cancelled before profiling")
     profile = build_profile(root)
+    sec_started = datetime.now(UTC).isoformat()
     findings = list(scan_secrets(root, key=load_fingerprint_key(settings.data_dir)))
+    sec_completed = datetime.now(UTC).isoformat()
+    sec_meta: dict[str, object] = {
+        "tool": "nexus-secrets",
+        "tool_version": "builtin",
+        "exit_code": 0,
+        "timed_out": False,
+        "output_valid": True,
+        "started_at": sec_started,
+        "completed_at": sec_completed,
+        "image": "host-read-only",
+        "output_summary": f"secret scan findings={len(findings)}",
+    }
     for node in profile.node:
         findings += static_node_findings(node)
     step_log: list[dict[str, object]] = []
+    if profile.docs_only:
+        doc_step, doc_findings = _check_documentation_tree(root)
+        step_log.append(doc_step)
+        findings += doc_findings
+    if profile.java:
+        for java_check in ("java-compile:.", "java-test:.", "java-static:."):
+            step_log.append({
+                "name": java_check,
+                "tool": java_check.split(":", 1)[0],
+                "skipped": "Java/Spring Boot sandbox image is not configured on this host",
+                "analysis": True,
+            })
     steps = plan_steps(profile.python, profile.node, deep)
     if steps:
         box = sandbox or DockerSandbox(SandboxLimits(
@@ -151,9 +268,11 @@ def analyze_tree(settings: Settings, root: Path, deep: bool,
                     raise ScanCancelled(f"cancelled before {st.name}")
                 if on_phase:
                     on_phase("installing" if not st.analysis else "scanning")
+                started_at = datetime.now(UTC).isoformat()
                 result, cache_note = _run_step(
                     session, st, root, cache, repository,
                     cancel_event=cancel_event, should_cancel=should_cancel)
+                completed_at = datetime.now(UTC).isoformat()
                 if (getattr(result, "cancelled", False)
                         or getattr(result, "exit_code", None) == 130
                         or _cancelled(cancel_event, should_cancel)):
@@ -164,17 +283,51 @@ def analyze_tree(settings: Settings, root: Path, deep: bool,
                     step_log.append({"name": st.name, "skipped": "scanner tool unavailable",
                                      "analysis": st.analysis})
                     continue
-                entry: dict[str, object] = {**result.summary(), "analysis": st.analysis}
+                valid_out, parse_err, masked = validate_step_output(
+                    result,
+                    st.script,
+                    underlying_script=st.underlying_script,
+                    analysis=st.analysis,
+                )
+                entry: dict[str, object] = {
+                    **result.summary(),
+                    "analysis": st.analysis,
+                    "image": st.image,
+                    "tool": st.name.split(":", 1)[0],
+                    "tool_version": f"{st.name.split(':', 1)[0]}@{st.image}",
+                    "output_valid": valid_out,
+                    "started_at": started_at,
+                    "completed_at": completed_at,
+                }
+                if parse_err:
+                    entry["parse_error"] = parse_err
+                if masked:
+                    entry["command_flags_masked"] = True
+                project = st.name.split(":", 1)[-1]
+                project = "" if project == "." else project
+                if st.name.startswith("pytest:") and valid_out:
+                    if result.exit_code == 5:
+                        entry["collected_tests"] = []
+                        entry["collected_count"] = 0
+                    elif result.exit_code == 0 and PYTEST_COLLECT_START in (result.stdout or ""):
+                        from nexus.repair.test_validation import parse_pytest_collected_ids
+
+                        collect_part = (result.stdout or "").split(PYTEST_COLLECT_START, 1)[1]
+                        collected, collect_err = parse_pytest_collected_ids(collect_part, project)
+                        if collect_err:
+                            entry["output_valid"] = False
+                            entry["parse_error"] = collect_err
+                        else:
+                            entry["collected_tests"] = collected
+                            entry["collected_count"] = len(collected)
                 if cache_note:
                     entry["cache"] = cache_note
                 step_log.append(entry)
-                project = st.name.split(":", 1)[-1]
-                project = "" if project == "." else project
                 if st.parser:
                     findings += st.parser(result, project)
                 if st.required and not result.ok:
                     failed_groups.add(st.group)
-    return Analysis(dedupe(findings), step_log, profile.to_dict())
+    return Analysis(dedupe(findings), step_log, profile.to_dict(), sec_meta)
 
 
 def _run_step(session: SandboxSession, st: ScanStep, root: Path,
@@ -273,7 +426,7 @@ def scan_repository(settings: Settings, db: Database, full_name: str, *, deep: b
     try:
         phase("cloning")
         clone = ensure_clone(settings.workspace_dir, full_name, branch, size_kb,
-                             settings.max_repo_size_mb)
+                             settings.max_repo_size_mb, auth_mode=settings.github_auth_mode)
         head_sha = clone.head_sha
         phase("scanning")
         # the shared cache only on the real Docker path (tests inject fake sandboxes)

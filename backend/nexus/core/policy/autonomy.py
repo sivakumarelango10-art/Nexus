@@ -35,8 +35,21 @@ from sqlalchemy.orm import Session
 
 from nexus.config import Settings
 from nexus.core.policy.risk import TIERS
-from nexus.db.models import Approval, AuditLog, Repository, RepositoryPolicy, SystemState
+from nexus.db.models import (
+    Approval,
+    AuditLog,
+    OperationIntent,
+    Repository,
+    RepositoryPolicy,
+    SystemState,
+)
 from nexus.db.session import Database
+from nexus.db.validators import (
+    UNICODE_WHITESPACE_STR,
+    is_valid_actor_identifier,
+    is_valid_canonical_timestamp,
+    parse_canonical_timestamp,
+)
 
 MODES: dict[int, str] = {1: "observe", 2: "analyze", 3: "assist", 4: "controlled", 5: "full"}
 MODE_SUMMARY: dict[int, str] = {
@@ -46,30 +59,48 @@ MODE_SUMMARY: dict[int, str] = {
     4: "Opens pull requests on its own for approved categories; merges need a person.",
     5: "Runs the whole pipeline, merging through the gate only where the hard rules allow.",
 }
-OPERATIONS = ("scan", "ai_analysis", "propose_patch", "open_pr", "merge", "create_repo")
+OPERATIONS = ("scan", "ai_analysis", "propose_patch", "branch_push",
+              "open_pr", "merge", "create_repo")
 REPO_OPERATIONS = OPERATIONS[:-1]  # create_repo is global
 PERMISSIONS = ("deny", "approval", "allow")  # strictest first
 _A, _P, _D = "allow", "approval", "deny"
 MODE_DEFAULTS: dict[int, dict[str, str]] = {
-    1: {"scan": _A, "ai_analysis": _D, "propose_patch": _D, "open_pr": _D, "merge": _D,
-        "create_repo": _D},
-    2: {"scan": _A, "ai_analysis": _A, "propose_patch": _D, "open_pr": _D, "merge": _D,
-        "create_repo": _D},
-    3: {"scan": _A, "ai_analysis": _A, "propose_patch": _A, "open_pr": _P, "merge": _P,
-        "create_repo": _P},
-    4: {"scan": _A, "ai_analysis": _A, "propose_patch": _A, "open_pr": _A, "merge": _P,
-        "create_repo": _P},
-    5: {"scan": _A, "ai_analysis": _A, "propose_patch": _A, "open_pr": _A, "merge": _A,
-        "create_repo": _P},
+    1: {"scan": _A, "ai_analysis": _D, "propose_patch": _D, "branch_push": _D,
+        "open_pr": _D, "merge": _D, "create_repo": _D},
+    2: {"scan": _A, "ai_analysis": _A, "propose_patch": _D, "branch_push": _D,
+        "open_pr": _D, "merge": _D, "create_repo": _D},
+    3: {"scan": _A, "ai_analysis": _A, "propose_patch": _A, "branch_push": _A,
+        "open_pr": _P, "merge": _P, "create_repo": _P},
+    4: {"scan": _A, "ai_analysis": _A, "propose_patch": _A, "branch_push": _A,
+        "open_pr": _A, "merge": _P, "create_repo": _P},
+    5: {"scan": _A, "ai_analysis": _A, "propose_patch": _A, "branch_push": _A,
+        "open_pr": _A, "merge": _A, "create_repo": _P},
 }
 APPROVAL_KINDS = ("open_pr", "merge", "create_repo")
-REPAIR_CATEGORIES = ("build", "type", "lint", "security", "test", "dependency", "secret",
-                     "environment")
+IMPROVEMENT_CATEGORIES = (
+    "tests",
+    "maintainability",
+    "accessibility",
+    "performance",
+    "documentation",
+    "reliability",
+)
+REPAIR_CATEGORIES = (
+    "build",
+    "type",
+    "lint",
+    "security",
+    "test",
+    "dependency",
+    "secret",
+    "environment",
+    *IMPROVEMENT_CATEGORIES,
+)
 DEFAULT_REPAIR_CATEGORIES = ("lint", "type", "test", "build")
 AUTO_RISKS = ("low", "medium")  # the loosest automatic risk ceiling a policy may set
 ROLLBACKS = ("delete_branch", "keep_branch")
 DEFAULT_LIMITS = {"max_risk": "low", "max_files": 3, "max_lines": 60, "max_prs_per_day": 1,
-                  "rollback": "delete_branch"}
+                  "rollback": "keep_branch"}
 HARD_MAX_FILES, HARD_MAX_LINES, HARD_MAX_PRS = 10, 300, 10
 MIN_REASON = 5
 
@@ -87,12 +118,61 @@ def _normalize_repo(entry: str, owner: str) -> str:
 
 
 def write_scope(settings: Settings) -> frozenset[str]:
-    """Repositories the owner has authorised for writes: the fixture plus the allowlist."""
+    """Repositories the owner has authorised for general writes (allowlist + opt-in fixture)."""
     owner = settings.github_owner
-    names = {settings.fixture_full_name.lower()}
+    names: set[str] = set()
+    if settings.fixture_mode_enabled:
+        names.add(settings.fixture_full_name.lower())
     for entry in settings.write_allowlist:
         names.add(_normalize_repo(entry, owner))
     return frozenset(names)
+
+
+def branch_push_allowlist_scope(settings: Settings) -> frozenset[str]:
+    """Repositories explicitly listed for isolated `nexus/*` branch pushing."""
+    owner = settings.github_owner
+    names = set(write_scope(settings))
+    for entry in settings.branch_push_allowlist:
+        names.add(_normalize_repo(entry, owner))
+    return frozenset(names)
+
+
+def is_branch_push_allowed(settings: Settings, full_name: str,
+                           repo: Repository | None = None) -> tuple[bool, str]:
+    """Check whether isolated `nexus/*` feature-branch pushing is permitted for `full_name`."""
+    key = full_name.strip().lower()
+    if key.count("/") != 1:
+        return False, "repository must be given as owner/name"
+    owner = key.split("/", 1)[0]
+    if owner != settings.github_owner.lower():
+        return False, f"not owned by {settings.github_owner}"
+    if not settings.branch_push_enabled:
+        return False, "NEXUS_BRANCH_PUSH_ENABLED=false: branch pushing is disabled"
+    if key == settings.daily_commit_full_name.lower():
+        return False, "daily log repository uses an isolated append-only path"
+    deny = {_normalize_repo(entry, settings.github_owner)
+            for entry in settings.branch_push_denylist}
+    if key in deny:
+        return False, "repository is excluded by NEXUS_BRANCH_PUSH_DENYLIST"
+    if repo is not None:
+        if repo.is_fork:
+            return False, "forked repositories are excluded from branch pushing"
+        if repo.is_archived or repo.is_disabled or repo.access_status != "accessible":
+            return False, "repository is archived, disabled or inaccessible"
+        if repo.can_push is False:
+            return False, "repository metadata does not permit push access"
+    if settings.branch_push_scope == "off":
+        return False, "NEXUS_BRANCH_PUSH_SCOPE=off: branch pushing is disabled"
+    if settings.branch_push_scope == "allowlist":
+        if key not in branch_push_allowlist_scope(settings):
+            return False, ("not in branch-push allowlist (NEXUS_BRANCH_PUSH_ALLOWLIST / "
+                           "NEXUS_WRITE_ALLOWLIST)")
+        return True, "allowlist"
+    if settings.branch_push_scope == "inventory":
+        if repo is None:
+            return False, "repository is not registered in the NEXUS inventory"
+        return True, "inventory"
+    return False, f"unrecognised branch_push_scope {settings.branch_push_scope!r}"
 
 
 def scan_scope(settings: Settings) -> frozenset[str] | None:
@@ -150,6 +230,7 @@ class EffectivePolicy:
     max_lines: int
     max_prs_per_day: int
     rollback: str
+    branch_push_authorized: bool = False
     stored: dict[str, Any] | None = None
 
     @property
@@ -168,6 +249,7 @@ class EffectivePolicy:
             "repair_categories": list(self.repair_categories), "max_risk": self.max_risk,
             "max_files": self.max_files, "max_lines": self.max_lines,
             "max_prs_per_day": self.max_prs_per_day, "rollback": self.rollback,
+            "branch_push_authorized": self.branch_push_authorized,
             "policy": self.stored,
         }
 
@@ -176,7 +258,9 @@ def _policy_dict(row: RepositoryPolicy) -> dict[str, Any]:
     return {"mode": row.mode, "operations": dict(row.operations or {}),
             "repair_categories": row.repair_categories, "max_risk": row.max_risk,
             "max_files": row.max_files, "max_lines": row.max_lines,
-            "max_prs_per_day": row.max_prs_per_day, "rollback": row.rollback, "note": row.note,
+            "max_prs_per_day": row.max_prs_per_day, "rollback": row.rollback,
+            "allow_unprotected_default_branch": row.allow_unprotected_default_branch,
+            "note": row.note,
             "updated_at": row.updated_at.isoformat() if row.updated_at else None,
             "updated_by": row.updated_by}
 
@@ -345,6 +429,10 @@ class AutonomyPolicy:
                 if value is not None and value not in ROLLBACKS:
                     raise AutonomyError(f"rollback must be one of {', '.join(ROLLBACKS)}")
                 out[name] = value
+            elif name == "allow_unprotected_default_branch":
+                if value is not None and not isinstance(value, bool):
+                    raise AutonomyError("allow_unprotected_default_branch must be a bool or null")
+                out[name] = value
             elif name == "note":
                 out[name] = (str(value)[:300] if value else None)
             else:
@@ -391,9 +479,10 @@ class AutonomyPolicy:
     def _evaluate(self, key: str, g: dict[str, Any], row: RepositoryPolicy | None,
                   repo: Repository | None) -> EffectivePolicy:
         fixture = key == self.settings.fixture_full_name.lower()
+        fixture_active = fixture and self.settings.fixture_mode_enabled
         if row is not None and row.mode is not None:
             wanted, source = row.mode, "repository"
-        elif fixture:
+        elif fixture_active:
             wanted, source = 5, "fixture"
         else:
             wanted, source = g["default_mode"], "default"
@@ -401,6 +490,8 @@ class AutonomyPolicy:
         scope = write_scope(self.settings)
         authorized = key in scope
         owner_ok = key.split("/", 1)[0] == self.settings.github_owner.lower()
+        branch_ok, branch_why = is_branch_push_allowed(self.settings, key, repo)
+        pr_authorized = owner_ok and (authorized or branch_ok)
         repo_ops = dict(row.operations or {}) if row is not None else {}
         ops: dict[str, OperationDecision] = {}
         for op in REPO_OPERATIONS:
@@ -418,17 +509,26 @@ class AutonomyPolicy:
             if op == "scan" and not is_scan_allowed(self.settings, key):
                 limits.append(("deny", "hard rule: not in the scan allowlist "
                                        "(NEXUS_SCAN_ALLOWLIST)"))
-            if op in ("propose_patch", "open_pr", "merge") and repo is not None and (
+            if op in ("propose_patch", "branch_push", "open_pr", "merge") and repo is not None and (
                     repo.is_archived or repo.is_disabled or repo.access_status != "accessible"):
                 limits.append(("deny", "repository is archived, disabled or inaccessible"))
+            if op == "branch_push" and not branch_ok:
+                limits.append(("deny", f"hard rule: {branch_why}"))
             if op in ("open_pr", "merge"):
                 if not owner_ok:
                     limits.append(("deny", f"not owned by {self.settings.github_owner}"))
-                if not authorized:
+                if not pr_authorized:
                     limits.append(("deny", "hard rule: not in the write allowlist "
                                            "(NEXUS_WRITE_ALLOWLIST)"))
+            if op == "open_pr":
+                if not fixture_active:
+                    limits.append(("approval", "hard rule: pull requests on a real repository "
+                                               "always need a person's approval"))
+                if not self.settings.auto_open_pr:
+                    limits.append(("approval", "NEXUS_AUTO_OPEN_PR=false: pull requests need "
+                                               "approval"))
             if op == "merge":
-                if not fixture:
+                if not fixture_active:
                     limits.append(("approval", "hard rule: a real repository is never merged "
                                                "without a person's approval"))
                 if not self.settings.auto_merge:
@@ -452,27 +552,123 @@ class AutonomyPolicy:
             repair_categories=tuple(cats), max_risk=str(pick("max_risk")),
             max_files=int(pick("max_files")), max_lines=int(pick("max_lines")),
             max_prs_per_day=int(pick("max_prs_per_day")), rollback=str(pick("rollback")),
+            branch_push_authorized=branch_ok and owner_ok,
             stored=_policy_dict(row) if row is not None else None)
 
     # ------------------------------------------------------------------ enforcement
-    def approved(self, kind: str, full_name: str, pin: str | None) -> Approval | None:
-        """An approved, unexpired, not yet executed approval for exactly this change."""
+    def approved(
+        self,
+        kind: str,
+        full_name: str,
+        pin: str | None,
+        *,
+        branch: str | None = None,
+        commit_sha: str | None = None,
+        parent_sha: str | None = None,
+        base_sha: str | None = None,
+        diff_hash: str | None = None,
+        claimed_approval_id: int | None = None,
+    ) -> Approval | None:
+        """An approved (or currently claimed-for-execution), unexpired approval for this change."""
         if not pin:
             return None
         now = datetime.now(UTC)
         with self.db.session() as s:
-            row = s.scalars(select(Approval).where(
-                Approval.kind == kind, Approval.repository == full_name.lower(),
-                Approval.pin == pin, Approval.status == "approved").order_by(
-                Approval.id.desc())).first()
-            if row is None or row.expires_at < now:
+            if claimed_approval_id is not None:
+                row = s.scalars(select(Approval).where(
+                    Approval.id == claimed_approval_id,
+                    Approval.kind == kind,
+                    Approval.repository == full_name.lower(),
+                    Approval.pin == pin,
+                    Approval.status == "executing",
+                    Approval.decided_by.is_not(None),
+                    func.length(func.trim(Approval.decided_by, UNICODE_WHITESPACE_STR)) > 0,
+                    Approval.decided_at.is_not(None),
+                )).first()
+                if row is None or not is_valid_actor_identifier(row.decided_by) \
+                        or not is_valid_canonical_timestamp(row.decided_at) \
+                        or not is_valid_canonical_timestamp(row.claimed_at):
+                    return None
+                intents = list(s.scalars(select(OperationIntent).where(
+                    OperationIntent.approval_id == row.id,
+                ).order_by(OperationIntent.id.desc())))
+                if any(
+                    it.status in ("pending", "succeeded", "uncertain", "reconciliation_required")
+                    for it in intents
+                ):
+                    return None
+                executing_intents = [it for it in intents if it.status == "executing"]
+                if len(executing_intents) != 1:
+                    return None
+                intent = executing_intents[0]
+                if intent.kind != kind or intent.repository.strip().lower() != full_name.lower():
+                    return None
+                if kind in ("open_pr", "merge"):
+                    if intent.job_id != row.subject_id:
+                        return None
+                    intent_checks = (
+                        (intent.branch, row.branch),
+                        (intent.commit_sha, row.commit_sha),
+                        (intent.parent_sha, row.parent_sha),
+                        (intent.base_sha, row.base_sha),
+                        (intent.diff_hash, row.diff_hash),
+                    )
+                    if any(exp != act for exp, act in intent_checks):
+                        return None
+                elif kind == "create_repo":
+                    payload = dict(intent.payload or {})
+                    if payload.get("idea_id") != row.subject_id or payload.get("name") != pin:
+                        return None
+            else:
+                row = s.scalars(select(Approval).where(
+                    Approval.kind == kind,
+                    Approval.repository == full_name.lower(),
+                    Approval.pin == pin,
+                    Approval.status == "approved",
+                    Approval.decided_by.is_not(None),
+                    func.length(func.trim(Approval.decided_by, UNICODE_WHITESPACE_STR)) > 0,
+                    Approval.decided_at.is_not(None),
+                ).order_by(Approval.id.desc())).first()
+                if row is not None and (
+                    not is_valid_actor_identifier(row.decided_by)
+                    or not is_valid_canonical_timestamp(row.decided_at)
+                ):
+                    return None
+            expires = parse_canonical_timestamp(row.expires_at) if row is not None else None
+            if row is None or expires is None or expires < now:
+                return None
+            checks = (
+                (row.branch, branch),
+                (row.commit_sha, commit_sha),
+                (row.parent_sha, parent_sha),
+                (row.base_sha, base_sha),
+                (row.diff_hash, diff_hash),
+            )
+            if any(
+                (expected is not None and actual != expected)
+                or (actual is not None and expected != actual)
+                for expected, actual in checks
+            ):
                 return None
             s.expunge(row)
             return row
 
-    def require(self, op: str, full_name: str, pin: str | None = None) -> OperationDecision:
+    def require(
+        self,
+        op: str,
+        full_name: str,
+        pin: str | None = None,
+        *,
+        branch: str | None = None,
+        commit_sha: str | None = None,
+        parent_sha: str | None = None,
+        base_sha: str | None = None,
+        diff_hash: str | None = None,
+        claimed_approval_id: int | None = None,
+        require_claimed_approval: bool = False,
+    ) -> OperationDecision:
         """Raise PolicyViolation unless `op` may run now on `full_name` (with an approval pinned
-        to `pin` where the policy asks for one)."""
+        to `pin` and bound metadata where the policy asks for one)."""
         from nexus.core.policy.write_policy import PolicyViolation
 
         decision = (self.global_operation(op) if op == "create_repo"
@@ -480,9 +676,25 @@ class AutonomyPolicy:
         if decision.permission == "deny":
             raise PolicyViolation(f"{op} on {full_name} is not permitted: "
                                   + "; ".join(decision.reasons[-2:]))
-        if decision.permission == "approval" and self.approved(op, full_name, pin) is None:
-            raise PolicyViolation(f"{op} on {full_name} needs a person's approval "
-                                  "(none approved for this exact change)")
+        if decision.permission == "approval":
+            if require_claimed_approval and claimed_approval_id is None:
+                raise PolicyViolation(
+                    f"{op} on {full_name} requires an atomically claimed approval "
+                    "and active OperationIntent"
+                )
+            if self.approved(
+                op, full_name, pin, branch=branch, commit_sha=commit_sha,
+                parent_sha=parent_sha, base_sha=base_sha, diff_hash=diff_hash,
+                claimed_approval_id=claimed_approval_id,
+            ) is None:
+                raise PolicyViolation(f"{op} on {full_name} needs a person's approval "
+                                      "(none approved for this exact change)")
+        elif claimed_approval_id is not None and self.approved(
+            op, full_name, pin, branch=branch, commit_sha=commit_sha,
+            parent_sha=parent_sha, base_sha=base_sha, diff_hash=diff_hash,
+            claimed_approval_id=claimed_approval_id,
+        ) is None:
+            raise PolicyViolation(f"{op} claim #{claimed_approval_id} on {full_name} is invalid")
         return decision
 
     def prs_today(self, full_name: str) -> int:

@@ -19,6 +19,30 @@ from nexus.github.client import GitHubClient
 OWNER = "sivakumarelango10-art"
 FAKE_TOKEN = "ghp_" + "A1b2C3d4E5f6G7h8I9j0" * 2  # 40 chars, fake
 
+_ISOLATED_HOST_ENV_VARS = (
+    "NEXUS_ROOT",
+    "NEXUS_DATA_DIR",
+    "NEXUS_DATABASE_URL",
+    "NEXUS_GITHUB_TOKEN",
+    "NEXUS_GITHUB_CLONE_TOKEN",
+    "NEXUS_GITHUB_READ_TOKEN",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "NEXUS_SCAN_ALLOWLIST",
+    "NEXUS_WRITE_ALLOWLIST",
+    "NEXUS_BRANCH_PUSH_ENABLED",
+    "NEXUS_BRANCH_PUSH_ALLOWLIST",
+    "NEXUS_DAILY_COMMIT",
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_host_nexus_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent host-level NEXUS/GitHub env vars (e.g. scratch NEXUS_DATABASE_URL) from leaking
+    into tests or test subprocesses that only override NEXUS_DATA_DIR."""
+    for name in _ISOLATED_HOST_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+
 
 @pytest.fixture(autouse=True)
 def _no_real_alerts(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, str]]:
@@ -70,8 +94,14 @@ def _no_real_alerts(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, str]]:
     monkeypatch.setattr("nexus.ops.services.ensure_services",
                         lambda _s, _db, **_k: {"action": "stubbed in tests"})
     monkeypatch.setattr("nexus.notify.channels.run", fake_toast)
-    # channel secrets come from the test's environment only, never the owner's Credential Manager
+    # channel & vault secrets come from test overrides only, never real Credential Manager
+    def _refuse_real_keyring_write(*_a: Any, **_k: Any) -> None:
+        raise RuntimeError("real Windows Credential Manager mutations are disabled in tests")
+
     monkeypatch.setattr("nexus.notify.channels._keyring_get", lambda _name: None)
+    monkeypatch.setattr("keyring.get_password", lambda _svc, _name: None)
+    monkeypatch.setattr("keyring.set_password", _refuse_real_keyring_write)
+    monkeypatch.setattr("keyring.delete_password", _refuse_real_keyring_write)
     monkeypatch.setattr("smtplib.SMTP", refuse_smtp)
     monkeypatch.setattr("smtplib.SMTP_SSL", refuse_smtp)
     return toasts
@@ -234,8 +264,11 @@ class FakeGitHub:
         return self._resp(404, {"message": "Not Found"})
 
     def client(self, authenticated: bool = True) -> GitHubClient:
-        cred = (GitHubCredential(AuthMode.ENV_TOKEN, FAKE_TOKEN) if authenticated
-                else GitHubCredential(AuthMode.ANONYMOUS))
+        cred = (
+            GitHubCredential(AuthMode.ENV_TOKEN, FAKE_TOKEN, purpose="read")
+            if authenticated
+            else GitHubCredential(AuthMode.ANONYMOUS)
+        )
 
         async def no_sleep(_s: float) -> None:
             return None

@@ -50,6 +50,7 @@ from tests.unit.test_repair import (
     FIXTURE,
     GOOD,
     FakeRouter,
+    fixture_settings_for,
     patch_env,
     reader_for,
     seed_db,
@@ -349,7 +350,7 @@ async def run_repair(tmp_path: Path, db: Database, monkeypatch: pytest.MonkeyPat
     head = remote.add_repo(FIXTURE, {"calc.py": BUGGY})
     patch_env(monkeypatch, tmp_path, head)
     seed_db(db, head)
-    settings = settings_for(tmp_path, **env)
+    settings = fixture_settings_for(tmp_path, **env)
     router = FakeRouter(answers)
     async with writer_for(remote, settings, db) as w, reader_for(remote) as r:
         goal, created = workflows.start_goal(settings, db, "repair", FIXTURE,
@@ -374,7 +375,12 @@ async def test_repair_goal_runs_every_agent_and_merges_on_the_fixture(
     goal, remote, router, settings = await run_repair(tmp_path, db, monkeypatch,
                                                       [GOOD, APPROVE])
     row = goal_row(db, goal)
-    assert row.status == "succeeded" and row.summary["result"] == "merged", row.summary
+    assert row.status == "succeeded" and row.summary["result"] == "pr_opened", row.summary
+    with db.session() as s:
+        rj = s.scalars(select(RepairJob)).one()
+    async with writer_for(remote, settings, db) as w, reader_for(remote) as r:
+        merged = await repair_service.merge_approved_pr(settings, db, rj.id, writer=w, reader=r)
+    assert merged.status == "merged"
     assert remote.files_at(FIXTURE, "main")["calc.py"] == FIXED
     roles = [t["role"] for t in workflows.task_rows(db, goal)]
     assert roles == ["manager", "research", "developer", "tester", "security", "reviewer",
@@ -397,7 +403,7 @@ async def test_repair_goal_runs_every_agent_and_merges_on_the_fixture(
 async def test_failed_verification_is_replanned_with_feedback(
         tmp_path: Path, db: Database, monkeypatch: pytest.MonkeyPatch) -> None:
     goal, remote, router, _ = await run_repair(tmp_path, db, monkeypatch, [BAD, GOOD, APPROVE])
-    assert goal_row(db, goal).summary["result"] == "merged"
+    assert goal_row(db, goal).summary["result"] == "pr_opened"
     steps = [(t["role"], t["status"]) for t in workflows.task_rows(db, goal)]
     assert steps.count(("developer", "succeeded")) == 2
     assert steps.count(("tester", "succeeded")) == 2
@@ -435,8 +441,8 @@ async def test_failed_fixes_are_remembered_and_briefed_to_the_next_developer(
     patch_prompts = [q.prompt for q in router.requests if q.task == "repair_patch"]
     assert patch_prompts and "Earlier fixes for this finding that failed" in patch_prompts[0]
     assert "could not be applied" in patch_prompts[0]
-    assert goal_row(db, second).summary["result"] == "merged"
-    assert memory.list_entries(db, repository=FIXTURE, kind="fix")
+    assert goal_row(db, second).summary["result"] == "pr_opened"
+    assert memory.list_entries(db, repository=FIXTURE)
 
 
 async def test_reviewer_blocks_a_fix_that_silences_a_warning(
@@ -458,7 +464,9 @@ async def test_assist_mode_through_agents_waits_for_approval(
     head = remote.add_repo(FIXTURE, {"calc.py": BUGGY})
     patch_env(monkeypatch, tmp_path, head)
     seed_db(db, head)
-    settings = settings_for(tmp_path)
+    settings = fixture_settings_for(
+        tmp_path, NEXUS_AUTO_OPEN_PR="false", NEXUS_AUTO_MERGE="false"
+    )
     AutonomyPolicy(settings, db).set_repository(FIXTURE, "test", "assist trial",
                                                 fields={"mode": 3})
     async with writer_for(remote, settings, db) as w, reader_for(remote) as r:
@@ -467,7 +475,7 @@ async def test_assist_mode_through_agents_waits_for_approval(
                                                                  w, r),
                                       retry_base_s=0, poll_s=0.02).run()
     assert goal_row(db, goal).summary["result"] == "awaiting_approval"
-    assert remote.writes() == []
+    assert remote.repos[FIXTURE].pulls == {}
 
 
 async def test_crash_mid_repair_resumes_without_asking_the_model_again(
@@ -476,7 +484,7 @@ async def test_crash_mid_repair_resumes_without_asking_the_model_again(
     head = remote.add_repo(FIXTURE, {"calc.py": BUGGY})
     patch_env(monkeypatch, tmp_path, head)
     seed_db(db, head)
-    settings = settings_for(tmp_path)
+    settings = fixture_settings_for(tmp_path)
     router = FakeRouter([GOOD, APPROVE])
     async with writer_for(remote, settings, db) as w, reader_for(remote) as r:
         services = FakeServices(router, w, r)
@@ -493,7 +501,7 @@ async def test_crash_mid_repair_resumes_without_asking_the_model_again(
                 lease_expires_at=datetime.now(UTC) - timedelta(seconds=1)))
         await workflows.build_runtime(settings, db, services, retry_base_s=0,
                                       poll_s=0.02).run()
-    assert goal_row(db, goal).summary["result"] == "merged"
+    assert goal_row(db, goal).summary["result"] == "pr_opened"
     assert [r.task for r in router.requests] == ["repair_patch", "review"]
 
 
@@ -539,7 +547,7 @@ async def test_repo_review_goal(tmp_path: Path, db: Database,
 
 
 def test_duplicate_repair_goal_is_not_started(tmp_path: Path, db: Database) -> None:
-    settings = settings_for(tmp_path)
+    settings = fixture_settings_for(tmp_path)
     first, created = workflows.start_goal(settings, db, "repair", FIXTURE, requested_by="a")
     again, created_again = workflows.start_goal(settings, db, "repair", FIXTURE.upper(),
                                                 requested_by="b")

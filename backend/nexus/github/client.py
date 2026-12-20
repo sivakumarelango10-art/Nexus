@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -23,6 +24,7 @@ log = logging.getLogger(__name__)
 API_VERSION = "2022-11-28"
 READ_METHODS = frozenset({"GET", "HEAD"})
 MAX_PAGES = 50
+RATE_LIMIT_BODY_TOKENS = ("rate limit", "abuse detection", "too many requests")
 
 
 class ReadOnlyViolation(RuntimeError):
@@ -60,6 +62,15 @@ class GitHubClient:
         sleep: Sleep = asyncio.sleep,
         max_attempts: int = 3,
     ) -> None:
+        if credential.purpose in ("clone", "write"):
+            raise ReadOnlyViolation(
+                f"GitHub {credential.purpose}-scoped credential cannot be used with read client"
+            )
+        if credential.authenticated and credential.purpose != "read":
+            raise ReadOnlyViolation(
+                "authenticated GitHub read client requires an explicit 'read'-scoped "
+                "credential (legacy untagged credentials are prohibited)"
+            )
         headers = {
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": API_VERSION,
@@ -112,16 +123,33 @@ class GitHubClient:
                 continue
 
             if response.status_code in (403, 429):
+                msg = _message(response)
+                msg_lower = msg.lower()
                 retry_after = response.headers.get("retry-after")
+                is_rate_msg = any(tok in msg_lower for tok in RATE_LIMIT_BODY_TOKENS)
                 if self.rate.remaining == 0:
                     raise RateLimitExhausted(response.status_code, "primary rate limit hit", path)
-                if retry_after and attempt < self._max_attempts:
-                    delay = float(retry_after)
-                    if delay <= 60:
+                if retry_after is not None:
+                    try:
+                        parsed_delay = float(retry_after)
+                        delay = (
+                            parsed_delay
+                            if math.isfinite(parsed_delay) and parsed_delay >= 0.0
+                            else 61.0
+                        )
+                    except ValueError:
+                        delay = 61.0
+                    if delay <= 60 and attempt < self._max_attempts:
                         await self._sleep(delay)
                         continue
                     raise RateLimitExhausted(
-                        response.status_code, f"secondary rate limit, retry after {delay}s", path
+                        response.status_code,
+                        f"secondary rate limit, retry after {delay}s",
+                        path,
+                    )
+                if response.status_code == 429 or is_rate_msg:
+                    raise RateLimitExhausted(
+                        response.status_code, f"GitHub rate limit: {msg}", path
                     )
             return response
 
@@ -199,6 +227,9 @@ class GitHubClient:
 
 def _message(response: httpx.Response) -> str:
     try:
-        return str(response.json().get("message", response.reason_phrase))
+        data = response.json()
     except ValueError:
-        return response.reason_phrase
+        data = None
+    if isinstance(data, dict) and data.get("message") is not None:
+        return str(data["message"])
+    return response.text[:300] or response.reason_phrase
