@@ -966,9 +966,10 @@ def build_improvement_patch_prompt(
         '"edits": [{"path": "<file>", '
         f"{search_hint}, "
         '"replace": "<replacement preserving copied context plus your change>"}]}\n'
-        "For existing files (exists=\"true\"), copy exact existing lines from inside <file> into "
-        "\"search\" (never leave \"search\" empty when the file already exists) and keep those "
-        "copied lines in \"replace\" when adding new code or tests. "
+        "For existing files (exists=\"true\"), copy a short 1-2 line consecutive anchor verbatim "
+        "from inside <file> into \"search\" (avoid spanning blank lines; never leave \"search\" "
+        "empty when the file already exists) and keep those copied lines in \"replace\" when "
+        "adding new code or tests. "
         "Keep edits minimal, stay strictly inside allowed scope paths, add assertions for new "
         "tests, define Python test_* functions only at module scope or as direct methods on a "
         "Test* class (never nested inside another test or helper function, and never rename or "
@@ -976,6 +977,11 @@ def build_improvement_patch_prompt(
     )
     if feedback:
         prompt += f"\n\nPrevious attempt rejected: {feedback}\nFix that concrete issue."
+        if "matched 0" in feedback or "empty search" in feedback:
+            prompt += (
+                " Shorten 'search' to 1-2 consecutive non-blank lines copied verbatim from "
+                "<file> above (for example the last function's def and assert lines)."
+            )
     return prompt
 
 

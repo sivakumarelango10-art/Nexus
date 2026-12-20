@@ -839,6 +839,11 @@ def test_patch_prompt_marks_existing_vs_new_files_explicitly(tmp_path: Path) -> 
     assert '<file path="tests/test_extra.py" exists="false">' in p_new
     assert "or empty ONLY when exists=false" in p_new
 
+    p_retry = imp_mod.build_improvement_patch_prompt(
+        root, _candidate(), "search text must match exactly once (matched 0)"
+    )
+    assert "1-2 consecutive non-blank lines" in p_retry
+
 
 def test_nested_test_inside_helper_function_and_reviewer_gate(tmp_path: Path) -> None:
     """Nested test_* in helper is caught and Reviewer blocks nested tests."""
