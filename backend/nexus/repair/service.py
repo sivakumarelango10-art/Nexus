@@ -1579,6 +1579,7 @@ async def verify_remote_push(
     ) else ""
     commit_tree_sha = str(((commit_data.get("tree") or {}).get("sha")) or "")
     extra_changed: list[str] = []
+    paths_verified_via = "tree"
     if base_tree_sha and commit_tree_sha:
         base_blobs = await _fetch_tree_blobs(reader, full_name, base_tree_sha)
         head_blobs = await _fetch_tree_blobs(reader, full_name, commit_tree_sha)
@@ -1589,11 +1590,35 @@ async def verify_remote_push(
                 if base_blobs.get(p) != head_blobs.get(p)
             }
             extra_changed = sorted(changed_remote - set(expected_patch))
-            if extra_changed:
+        else:
+            cmp_data = await reader.get_json(
+                f"/repos/{full_name}/compare/{quote(expected_base_sha)}..."
+                f"{quote(expected_commit_sha)}",
+                allow=(404,),
+            )
+            cmp_files = cmp_data.get("files") if isinstance(cmp_data, dict) else None
+            if not isinstance(cmp_files, list) or len(cmp_files) >= 300:
                 raise RepairError(
-                    "remote commit modified unexpected path(s): "
-                    + ", ".join(extra_changed[:5])
+                    "could not verify changed paths (tree truncated/unavailable and compare "
+                    "incomplete)"
                 )
+            paths_verified_via = "compare"
+            changed_remote = set()
+            for entry in cmp_files:
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("filename"):
+                    changed_remote.add(str(entry["filename"]))
+                if entry.get("previous_filename"):
+                    changed_remote.add(str(entry["previous_filename"]))
+            extra_changed = sorted(changed_remote - set(expected_patch))
+        if extra_changed:
+            raise RepairError(
+                "remote commit modified unexpected path(s): "
+                + ", ".join(extra_changed[:5])
+            )
+    else:
+        raise RepairError("remote commit or base tree SHA missing; cannot verify changed paths")
 
     originals: dict[str, str] = {}
     remote_contents: dict[str, str] = {}
@@ -1623,6 +1648,7 @@ async def verify_remote_push(
         "remote_sha": remote_sha,
         "parent_sha": expected_base_sha,
         "diff_matched": True,
+        "paths_verified_via": paths_verified_via,
         "files_verified": sorted(expected_patch),
         "verified_at": datetime.now(UTC).isoformat(),
     }
@@ -1721,7 +1747,8 @@ async def reconcile_operation_intent(
             if job_patch:
                 for rel_path, expected_text in job_patch.items():
                     file_resp = await reader.get_json(
-                        f"/repos/{quote(owner)}/{quote(name)}/contents/{quote(rel_path)}",
+                        f"/repos/{quote(owner)}/{quote(name)}/contents/"
+                        f"{quote(rel_path, safe='/')}",
                         params={"ref": live_sha},
                         allow=(404,),
                     )
@@ -2106,7 +2133,7 @@ async def _reconcile_create_repo(
     missing_files: list[str] = []
     for rel_path, expected_sha256 in sorted(file_hashes.items()):
         file_resp = await reader.get_json(
-            f"/repos/{quote(owner)}/{quote(name)}/contents/{quote(str(rel_path))}",
+            f"/repos/{quote(owner)}/{quote(name)}/contents/{quote(str(rel_path), safe='/')}",
             params={"ref": live_sha},
             allow=(404,),
         )

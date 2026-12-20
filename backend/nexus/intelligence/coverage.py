@@ -13,12 +13,13 @@ from typing import Any
 # step-name prefix -> category. Install steps prepare analysis; they are not analysis themselves.
 CATEGORY_OF = {
     "python-tools": "install", "python-deps": "install", "node-install": "install",
-    "prisma-generate": "install",
+    "prisma-generate": "install", "java-deps": "install",
     "ruff": "lint", "eslint": "lint",
     "tsc": "typecheck",
-    "pytest": "test", "node-test": "test",
-    "node-build": "build",
+    "pytest": "test", "node-test": "test", "java-test": "test",
+    "node-build": "build", "java-compile": "build",
     "bandit": "security", "pip-audit": "security", "npm-audit": "security",
+    "java-static": "security",
 }
 CATEGORIES = ("install", "lint", "typecheck", "test", "build", "security")
 # worst first: one failed step makes the whole category failed
