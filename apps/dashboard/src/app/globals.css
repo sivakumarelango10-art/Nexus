@@ -356,7 +356,7 @@ code { font-family: "Cascadia Code", "JetBrains Mono", ui-monospace, monospace; 
 .history-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 120px; }
 .reason { flex: 1 1 200px; min-width: 0; width: auto; }
 .scroll.mid { height: 380px; }
-.approval-cards { grid-template-columns: repeat(auto-fill, minmax(400px, 1fr)); }
+.approval-cards { grid-template-columns: repeat(auto-fill, minmax(min(100%, 400px), 1fr)); }
 .approval .triage-form .reason { flex-basis: 160px; }
 
 /* ---------------------------------------------------------------- responsive */
@@ -387,6 +387,11 @@ code { font-family: "Cascadia Code", "JetBrains Mono", ui-monospace, monospace; 
   .station-chip { width: auto; grid-template-rows: auto; }
   .station-chip::before { grid-row: 1; }
   .station-chip-detail { display: none; }
+}
+
+@media (max-width: 700px) {
+  .table { min-width: 520px; }
+  .matrix { min-width: 620px; }
 }
 
 @media (max-width: 480px) {

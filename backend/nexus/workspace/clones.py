@@ -8,10 +8,12 @@ copy inside a Docker volume). Writes happen in separate per-job worktrees (``wor
 from __future__ import annotations
 
 import base64
+import functools
 import os
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -47,6 +49,7 @@ _STRIPPED_GIT_ENV = (
 )
 _STRIPPED_GIT_ENV_UPPER = frozenset(k.upper() for k in _STRIPPED_GIT_ENV)
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_VALID_AUTOCRLF = frozenset({"true", "false", "input"})
 _AUTH_FAILURE_MARKERS = (
     "authentication failed",
     "could not read username",
@@ -193,6 +196,44 @@ def _validated_clone_base_url(base_url: str) -> tuple[str, str, str]:
     raise CloneError(f"unsupported clone URL scheme {scheme!r} for host {host!r}")
 
 
+@functools.lru_cache(maxsize=1)
+def _system_autocrlf() -> str | None:
+    """Read only the allowlisted ``core.autocrlf`` value from system gitconfig.
+
+    ``GIT_CONFIG_NOSYSTEM=1`` blocks unsafe system hooks, credential helpers, proxies, and
+    filters, but on Windows it also hides ``core.autocrlf=true``. Without it, Git re-hashes
+    racy-git CRLF checkouts against LF blobs and falsely flags clean clones as dirty.
+    """
+    git_exe = shutil.which("git")
+    if not git_exe:
+        return None
+    env = strip_github_credential_env(os.environ, extra_blocked=_GIT_CONFIG_STRIPPED_ENV)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GCM_INTERACTIVE"] = "never"
+    try:
+        proc = subprocess.run(  # noqa: S603 - resolved local git binary with static arguments
+            [git_exe, "config", "--system", "--get", "core.autocrlf"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    val = proc.stdout.strip().lower()
+    return val if val in _VALID_AUTOCRLF else None
+
+
+def _git_safe_args() -> tuple[str, ...]:
+    autocrlf = _system_autocrlf()
+    if autocrlf is not None:
+        return (*GIT_SAFE, "-c", f"core.autocrlf={autocrlf}")
+    return GIT_SAFE
+
+
 def _git_env() -> dict[str, str]:
     env = strip_github_credential_env(os.environ, extra_blocked=_GIT_CONFIG_STRIPPED_ENV)
     env["GIT_TERMINAL_PROMPT"] = "0"
@@ -275,7 +316,7 @@ def git(
             if key.upper() in _STRIPPED_GIT_ENV_UPPER:
                 env.pop(key, None)
 
-    result = run(["git", *GIT_SAFE, *args], cwd=cwd, timeout_s=timeout_s, env=env)
+    result = run(["git", *_git_safe_args(), *args], cwd=cwd, timeout_s=timeout_s, env=env)
     if not result.ok:
         raw_err = _scrub_secret((result.stderr or result.stdout).strip(), _secret)
         low_err = raw_err.lower()
@@ -293,8 +334,13 @@ def git(
     return _scrub_secret(result.stdout.strip(), _secret)
 
 
+def _dirty_lines(path: Path) -> list[str]:
+    raw = git("status", "--porcelain", cwd=path)
+    return [line.strip() for line in raw.splitlines() if line.strip()]
+
+
 def is_dirty(path: Path) -> bool:
-    return bool(git("status", "--porcelain", cwd=path))
+    return bool(_dirty_lines(path))
 
 
 def ensure_clone(
@@ -315,10 +361,6 @@ def ensure_clone(
     if size_kb / 1024 > max_size_mb:
         raise CloneError(f"{full_name} is {size_kb / 1024:.0f} MB > limit {max_size_mb} MB")
     target = clone_dir(workspace, full_name)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    free_gb = shutil.disk_usage(target.parent).free / 1024**3
-    if free_gb < min_free_gb:
-        raise CloneError(f"only {free_gb:.1f} GB free; need {min_free_gb} GB to clone")
 
     clean_base, _, _ = _validated_clone_base_url(clone_base_url)
     if credential is None:
@@ -338,6 +380,11 @@ def ensure_clone(
             )
         cred = credential
 
+    target.parent.mkdir(parents=True, exist_ok=True)
+    free_gb = shutil.disk_usage(target.parent).free / 1024**3
+    if free_gb < min_free_gb:
+        raise CloneError(f"only {free_gb:.1f} GB free; need {min_free_gb} GB to clone")
+
     url = f"{clean_base}/{full_name}.git"
     if not (target / ".git").exists():
         def _do_clone() -> str:
@@ -353,8 +400,13 @@ def ensure_clone(
         _run_git_transient_retry(_do_clone, retries=retries, sleep=sleep)
         return CloneResult(full_name, target, git("rev-parse", "HEAD", cwd=target), "cloned")
 
-    if is_dirty(target):
-        raise CloneError(f"{target} has local changes; NEXUS never overwrites them")
+    dirty_lines = _dirty_lines(target)
+    if dirty_lines:
+        preview = ", ".join(dirty_lines[:5])
+        more = f" (+{len(dirty_lines) - 5} more)" if len(dirty_lines) > 5 else ""
+        raise CloneError(
+            f"{target} has local changes; NEXUS never overwrites them ({preview}{more})"
+        )
     before = git("rev-parse", "HEAD", cwd=target)
 
     def _do_fetch() -> str:

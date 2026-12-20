@@ -15,10 +15,10 @@ import { useApi } from "@/lib/use-api";
 const MODE_LABEL: Record<number, string> = { 1: "1 · Observe", 2: "2 · Analyze", 3: "3 · Assist",
   4: "4 · Controlled", 5: "5 · Full workflow" };
 const OP_LABEL: Record<string, string> = { scan: "Scan", ai_analysis: "AI analysis",
-  propose_patch: "Prepare patches", open_pr: "Open pull requests", merge: "Merge",
-  create_repo: "Create repositories" };
+  propose_patch: "Prepare patches", branch_push: "Push feature branches",
+  open_pr: "Open pull requests", merge: "Merge", create_repo: "Create repositories" };
 const OP_SHORT: Record<string, string> = { scan: "Scan", ai_analysis: "AI", propose_patch: "Patch",
-  open_pr: "PR", merge: "Merge", create_repo: "New repo" };
+  branch_push: "Branch", open_pr: "PR", merge: "Merge", create_repo: "New repo" };
 const KIND_LABEL: Record<string, string> = { open_pr: "pull request", merge: "merge",
   create_repo: "new repository" };
 const MIN_REASON = 5;
@@ -94,7 +94,9 @@ function GlobalForm({ data, onDone }: { data: AutonomyOverview; onDone: (msg: st
           disabled={busy || !changed || reason.trim().length < MIN_REASON}>Save</button>
       </div>
       <p className="muted note">New repositories always need your approval; a real repository is
-        never merged without it; nothing outside <code>NEXUS_WRITE_ALLOWLIST</code> is written.</p>
+        never merged without it; feature-branch pushes require{" "}
+        <code>NEXUS_BRANCH_PUSH_ENABLED</code> and scope policy, and broader writes require{" "}
+        <code>NEXUS_WRITE_ALLOWLIST</code>.</p>
     </div>
   );
 }
@@ -272,7 +274,7 @@ function PolicyEditor({ policy, data, onDone }: {
             {data.modes.map((m) => <option key={m.mode} value={m.mode}>{MODE_LABEL[m.mode]}</option>)}
           </select>
         </label>
-        {["open_pr", "merge", "propose_patch"].map((op) => (
+        {["open_pr", "merge", "branch_push", "propose_patch"].map((op) => (
           <label key={op}>{OP_LABEL[op]}
             <select aria-label={OP_LABEL[op]} value={ops[op] ?? "inherit"} onChange={(e) => setOps({ ...ops, [op]: e.target.value })}>
               <option value="inherit">As the mode allows</option>

@@ -309,7 +309,20 @@ def test_java_stack_records_honest_skipped_checks_not_clean(tmp_path: Path) -> N
     tst = proj / "src" / "test" / "java"
     tst.mkdir(parents=True)
     (tst / "MainTest.java").write_text("class MainTest {}\n", encoding="utf-8")
-    analysis = analyze_tree(_settings(tmp_path), proj, deep=True, sandbox=None)
+
+    class _NoJavaImageSandbox:
+        def available(self) -> bool:
+            return True
+
+        def image_present(self, _image: str) -> bool:
+            return False
+
+    analysis = analyze_tree(
+        _settings(tmp_path),
+        proj,
+        deep=True,
+        sandbox=_NoJavaImageSandbox(),  # type: ignore[arg-type]
+    )
     names = {str(st.get("name")): st for st in analysis.steps}
     for check_name in ("java-compile:.", "java-test:.", "java-static:."):
         assert check_name in names

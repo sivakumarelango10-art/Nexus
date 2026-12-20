@@ -474,3 +474,407 @@ async def test_multi_agent_repair_workflow_executes_clean_repo_improvement(
         job = s.scalars(select(RepairJob)).one()
         assert job.job_kind == "improvement"
         assert job.branch and job.branch.startswith("nexus/improve/")
+
+
+def test_semantic_duplicate_detection_catches_reworded_titles_and_history(
+    db: Database,
+) -> None:
+    repo_id = _seed_clean_repo(db, "a" * 40)
+    old_base = "b" * 40
+    # Seed a completed historical improvement (modeled after E2E RepairJob #4)
+    prior_key = imp_mod.make_subject_key(
+        "tests", "tests/test_stats.py", "Add test for average with negative numbers"
+    )
+    with db.session() as s:
+        s.add(
+            RepairJob(
+                repository_id=repo_id,
+                finding_id=None,
+                base_sha=old_base,
+                status="merged",
+                job_kind="improvement",
+                subject_key=prior_key,
+                branch="nexus/improve/add-test-for-average-with-nega-30488e16-4",
+                benefit="Ensure robustness against negative inputs in statistical calculations",
+                explanation="Add a test case for negative numbers in average",
+                gate={
+                    "category": "tests",
+                    "title": "Add test for average with negative numbers",
+                    "target_path": "tests/test_stats.py",
+                    "scope_paths": ["tests/test_stats.py"],
+                    "expected_benefit": (
+                        "Ensure robustness against negative inputs in statistical calculations"
+                    ),
+                },
+                diff=(
+                    "--- a/tests/test_stats.py\n"
+                    "+++ b/tests/test_stats.py\n"
+                    "@@ -7,3 +7,7 @@\n"
+                    " def test_average_empty() -> None:\n"
+                    "     assert average([]) == 0.0\n"
+                    "+\n"
+                    "+def test_average_negative() -> None:\n"
+                    "+    assert average([-1, 0, 1]) == 0.0\n"
+                    "+    assert average([]) == 0.0\n"
+                ),
+            )
+        )
+
+    # 1. Reworded title with different word order on a newer base_sha (like RepairJob #5)
+    for reworded in (
+        "Add test for negative numbers in average",
+        "Cover negative values for average()",
+        "Add test for negative numbers",
+    ):
+        cand_key = imp_mod.make_subject_key("tests", "tests/test_stats.py", reworded)
+        assert cand_key != prior_key
+        dup, reason = imp_mod.has_prior_or_duplicate_work(
+            db,
+            repo_id,
+            APP,
+            "a" * 40,
+            cand_key,
+            category="tests",
+            target_path="tests/test_stats.py",
+            title=reworded,
+            scope_paths=("tests/test_stats.py",),
+        )
+        assert dup is True, f"expected duplicate for {reworded!r}"
+        assert reason and "semantic duplicate" in reason
+
+    # 2. Truncated remote branch slug blocks reworded title even without a local DB row
+    reword_key = imp_mod.make_subject_key(
+        "tests", "tests/test_stats.py", "Add test for negative numbers in average"
+    )
+    dup_br, why_br = imp_mod.has_prior_or_duplicate_work(
+        db,
+        999,
+        APP,
+        "a" * 40,
+        reword_key,
+        category="tests",
+        target_path="tests/test_stats.py",
+        title="Add test for negative numbers in average",
+        scope_paths=("tests/test_stats.py",),
+        remote_open_branches=["nexus/improve/add-test-for-average-with-nega-30488e16-4"],
+    )
+    assert dup_br is True and why_br and "remote branch" in why_br
+
+    # 3. Recently rejected open_pr approval blocks renamed title
+    with db.session() as s:
+        s.add(
+            Approval(
+                kind="open_pr",
+                repository=APP.lower(),
+                subject_id=9999,
+                subject_key="rej-key-1",
+                pin="pin-rej-1",
+                title="Document retry timeout behavior",
+                status="rejected",
+                requested_by="repair",
+                expires_at=datetime.now(UTC),
+                decided_by="owner",
+                decided_at=datetime.now(UTC),
+                reason="not needed now",
+            )
+        )
+    doc_key = imp_mod.make_subject_key(
+        "documentation", "docs/ops.md", "Add documentation notes for timeout retries"
+    )
+    dup_rej, why_rej = imp_mod.has_prior_or_duplicate_work(
+        db,
+        repo_id,
+        APP,
+        "a" * 40,
+        doc_key,
+        category="documentation",
+        target_path="docs/ops.md",
+        title="Add documentation notes for timeout retries",
+        scope_paths=("docs/ops.md",),
+    )
+    assert dup_rej is True and why_rej and "rejected" in why_rej
+
+
+def test_semantic_duplicate_detection_avoids_false_positives(db: Database) -> None:
+    repo_id = _seed_clean_repo(db, "a" * 40)
+    prior_key = imp_mod.make_subject_key(
+        "tests", "tests/test_stats.py", "Add test for average with negative numbers"
+    )
+    generic_key = imp_mod.make_subject_key(
+        "tests", "tests/test_math.py", "Add test for sum"
+    )
+    with db.session() as s:
+        s.add(
+            RepairJob(
+                repository_id=repo_id,
+                finding_id=None,
+                base_sha="a" * 40,
+                status="awaiting_approval",
+                job_kind="improvement",
+                subject_key=prior_key,
+                branch="nexus/improve/add-test-for-average-with-nega-30488e16-4",
+                gate={
+                    "category": "tests",
+                    "title": "Add test for average with negative numbers",
+                    "target_path": "tests/test_stats.py",
+                    "scope_paths": ["tests/test_stats.py"],
+                },
+            )
+        )
+        s.add(
+            RepairJob(
+                repository_id=repo_id,
+                finding_id=None,
+                base_sha="a" * 40,
+                status="merged",
+                job_kind="improvement",
+                subject_key=generic_key,
+                gate={
+                    "category": "tests",
+                    "title": "Add test for sum",
+                    "target_path": "tests/test_math.py",
+                    "scope_paths": ["tests/test_math.py"],
+                },
+            )
+        )
+
+    for cat, target, distinct_title in (
+        ("tests", "tests/test_stats.py", "Add test for average with empty list"),
+        ("tests", "tests/test_stats.py", "Add test for float values in average"),
+        ("tests", "tests/test_stats.py", "Add test for median with negative numbers"),
+        ("tests", "tests/test_stats.py", "Add test for negative rounding in average"),
+        ("tests", "tests/test_math.py", "Add test for sum with negative numbers"),
+        ("documentation", "docs/api.md", "Document average API usage and return values"),
+    ):
+        cand_key = imp_mod.make_subject_key(cat, target, distinct_title)
+        dup, reason = imp_mod.has_prior_or_duplicate_work(
+            db,
+            repo_id,
+            APP,
+            "a" * 40,
+            cand_key,
+            category=cat,
+            target_path=target,
+            title=distinct_title,
+            scope_paths=(target,),
+            remote_open_branches=["nexus/improve/add-test-for-average-with-nega-30488e16-4"],
+        )
+        assert dup is False, f"unexpected false positive for {distinct_title!r}: {reason}"
+
+
+def test_has_duplicate_patch_catches_symbols_renamed_tests_and_repeated_hunks(
+    tmp_path: Path, db: Database
+) -> None:
+    repo_id = _seed_clean_repo(db, "a" * 40)
+    with db.session() as s:
+        s.add(
+            RepairJob(
+                repository_id=repo_id,
+                finding_id=None,
+                base_sha="a" * 40,
+                status="awaiting_approval",
+                job_kind="improvement",
+                subject_key="prior-k",
+                diff=(
+                    "--- a/tests/test_stats.py\n"
+                    "+++ b/tests/test_stats.py\n"
+                    "@@ -1,3 +1,6 @@\n"
+                    " def test_average() -> None:\n"
+                    "     assert average([1, 2, 3]) == 2\n"
+                    "+\n"
+                    "+def test_average_negative() -> None:\n"
+                    "+    assert average([-1, -2, -3]) == -2.0\n"
+                    "+    assert average([-5, 5]) == 0.0\n"
+                ),
+            )
+        )
+
+    base_text = "def test_average() -> None:\n    assert average([1, 2, 3]) == 2\n"
+
+    # 1. Exact duplicate added symbol (even with different assertion values)
+    ws1 = tmp_path / "ws1"
+    (ws1 / "tests").mkdir(parents=True)
+    (ws1 / "tests" / "test_stats.py").write_text(base_text, encoding="utf-8")
+    p_exact = apply_edits(
+        ws1,
+        [
+            Edit(
+                "tests/test_stats.py",
+                "    assert average([1, 2, 3]) == 2",
+                "    assert average([1, 2, 3]) == 2\n\n\n"
+                "def test_average_negative() -> None:\n"
+                "    assert average([-2, -4]) == -3.0",
+            )
+        ],
+    )
+    dup1, why1 = imp_mod.has_duplicate_patch(db, repo_id, p_exact)
+    assert dup1 is True and why1 and "test_average_negative" in why1
+
+    # 2. Semantically equivalent renamed test function
+    ws2 = tmp_path / "ws2"
+    (ws2 / "tests").mkdir(parents=True)
+    (ws2 / "tests" / "test_stats.py").write_text(base_text, encoding="utf-8")
+    p_renamed = apply_edits(
+        ws2,
+        [
+            Edit(
+                "tests/test_stats.py",
+                "    assert average([1, 2, 3]) == 2",
+                "    assert average([1, 2, 3]) == 2\n\n\n"
+                "def test_negative_average() -> None:\n"
+                "    assert average([-2, -4]) == -3.0",
+            )
+        ],
+    )
+    dup2, why2 = imp_mod.has_duplicate_patch(db, repo_id, p_renamed)
+    assert dup2 is True and why2 and "semantically matching" in why2
+
+    # 3. Repeated substantive lines under an unrelated function name
+    ws3 = tmp_path / "ws3"
+    (ws3 / "tests").mkdir(parents=True)
+    (ws3 / "tests" / "test_stats.py").write_text(base_text, encoding="utf-8")
+    p_hunk = apply_edits(
+        ws3,
+        [
+            Edit(
+                "tests/test_stats.py",
+                "    assert average([1, 2, 3]) == 2",
+                "    assert average([1, 2, 3]) == 2\n\n\n"
+                "def test_misc_case() -> None:\n"
+                "    assert average([-1, -2, -3]) == -2.0\n"
+                "    assert average([-5, 5]) == 0.0",
+            )
+        ],
+    )
+    dup3, why3 = imp_mod.has_duplicate_patch(db, repo_id, p_hunk)
+    assert dup3 is True and why3 and "repeats substantive" in why3
+
+    # 4. Genuinely different test function in the same file is allowed
+    ws4 = tmp_path / "ws4"
+    (ws4 / "tests").mkdir(parents=True)
+    (ws4 / "tests" / "test_stats.py").write_text(base_text, encoding="utf-8")
+    p_new = apply_edits(
+        ws4,
+        [
+            Edit(
+                "tests/test_stats.py",
+                "    assert average([1, 2, 3]) == 2",
+                "    assert average([1, 2, 3]) == 2\n\n\n"
+                "def test_average_floats() -> None:\n"
+                "    assert average([0.5, 1.5]) == 1.0",
+            )
+        ],
+    )
+    dup4, why4 = imp_mod.has_duplicate_patch(db, repo_id, p_new)
+    assert dup4 is False and why4 is None
+
+
+async def test_develop_improvement_patch_rejects_disguised_duplicate_symbol(
+    tmp_path: Path, db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    remote = FakeRemote()
+    head, clone = _setup_clean_tree(tmp_path, db, monkeypatch, remote)
+    (clone / "tests").mkdir(exist_ok=True)
+    (clone / "tests" / "test_calc.py").write_text(
+        "from calc import price_with_tax\n\n\n"
+        "def test_basic() -> None:\n"
+        "    assert price_with_tax(10, 0.1) == 11.0\n",
+        encoding="utf-8",
+    )
+    settings = settings_for(
+        tmp_path,
+        NEXUS_SCAN_ALLOWLIST=APP,
+        NEXUS_BRANCH_PUSH_ENABLED="true",
+        NEXUS_BRANCH_PUSH_SCOPE="allowlist",
+        NEXUS_BRANCH_PUSH_ALLOWLIST=APP,
+    )
+    AutonomyPolicy(settings, db).set_repository(APP, "owner", "dup patch", fields={"mode": 3})
+    with db.session() as s:
+        s.add(
+            RepairJob(
+                repository_id=1,
+                finding_id=None,
+                base_sha=head,
+                status="awaiting_approval",
+                job_kind="improvement",
+                subject_key="old-dup",
+                gate={
+                    "category": "tests",
+                    "title": "Cover zero tax rate",
+                    "target_path": "tests/test_calc.py",
+                },
+                diff=(
+                    "--- a/tests/test_calc.py\n"
+                    "+++ b/tests/test_calc.py\n"
+                    "@@ -1,4 +1,7 @@\n"
+                    " def test_basic() -> None:\n"
+                    "     assert price_with_tax(10, 0.1) == 11.0\n"
+                    "+\n"
+                    "+def test_zero_tax() -> None:\n"
+                    "+    assert price_with_tax(50, 0.0) == 50.0\n"
+                ),
+            )
+        )
+    disguised_select = {
+        "actionable": True,
+        "category": "tests",
+        "title": "Exercise exempt invoice calculation",
+        "target_path": "tests/test_calc.py",
+        "expected_benefit": "Confirms exempt invoices keep subtotal unchanged.",
+        "scope_paths": ["tests/test_calc.py"],
+        "rationale": "Missing exempt invoice scenario.",
+    }
+    duplicate_patch = {
+        "explanation": "Add zero tax test.",
+        "edits": [{
+            "path": "tests/test_calc.py",
+            "search": "    assert price_with_tax(10, 0.1) == 11.0",
+            "replace": (
+                "    assert price_with_tax(10, 0.1) == 11.0\n\n\n"
+                "def test_zero_tax() -> None:\n"
+                "    assert price_with_tax(100, 0.0) == 100.0"
+            ),
+        }],
+    }
+    router = FakeRouter([disguised_select, duplicate_patch, duplicate_patch])
+    async with writer_for(remote, settings, db) as w, reader_for(remote) as r:
+        _fid, out = await repair_service.repair_or_improve_repository(
+            settings, db, APP, router=router, writer=w, reader=r,  # type: ignore[arg-type]
+        )
+    assert out.status == "skipped"
+    assert any("test_zero_tax" in msg for msg in out.reasons)
+    assert remote.writes() == []
+
+
+def test_signals_include_prior_symbols_and_remote_branches(tmp_path: Path, db: Database) -> None:
+    repo_id = _seed_clean_repo(db, "a" * 40)
+    (tmp_path / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    with db.session() as s:
+        s.add(
+            RepairJob(
+                repository_id=repo_id,
+                finding_id=None,
+                base_sha="a" * 40,
+                status="awaiting_approval",
+                job_kind="improvement",
+                subject_key="k1",
+                gate={"category": "tests", "title": "Add test", "target_path": "tests/test_c.py"},
+                diff=(
+                    "--- a/tests/test_c.py\n"
+                    "+++ b/tests/test_c.py\n"
+                    "@@ -1,1 +1,2 @@\n"
+                    "+def test_add_negative() -> None:\n"
+                    "+    assert add(-1, -2) == -3\n"
+                ),
+            )
+        )
+    signals = imp_mod.inspect_repository_signals(
+        db,
+        APP,
+        tmp_path,
+        head_sha="a" * 40,
+        remote_open_branches=["nexus/improve/add-test-for-neg-12345678-9"],
+    )
+    assert signals["prior_jobs"][0]["title"] == "Add test"
+    assert "tests/test_c.py:test_add_negative" in signals["prior_jobs"][0]["added_symbols"]
+    assert "nexus/improve/add-test-for-neg-12345678-9" in signals["remote_open_branches"]

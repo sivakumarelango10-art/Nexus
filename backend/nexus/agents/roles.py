@@ -793,6 +793,7 @@ class Reviewer:
             from nexus.repair.improvements import (
                 ImprovementCandidate,
                 changes_from_diff,
+                has_duplicate_patch,
                 validate_meaningful_improvement_diff,
             )
 
@@ -816,6 +817,15 @@ class Reviewer:
                 ok=meaningful_ok,
                 blocking=True,
                 detail="; ".join(why_not[:3]) or "scoped, non-trivial improvement",
+            ))
+            dup_patch, dup_why = has_duplicate_patch(
+                ctx.db, rctx.repo_id, imp_patch, ignore_job_ids=(job.id,)
+            )
+            checks.append(ReviewCheck(
+                name="not_duplicate",
+                ok=not dup_patch,
+                blocking=True,
+                detail=dup_why or "no duplicate symbols or hunks from prior jobs",
             ))
         concerns: list[str] = []
         model, independent = None, None

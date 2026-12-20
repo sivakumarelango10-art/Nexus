@@ -147,6 +147,36 @@ def test_interrupted_scans_are_marked_failed_unless_their_job_still_runs(
         assert "interrupted" in (scan.error or "")
 
 
+def test_failed_scan_reports_zero_coverage_consistently(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """ScanReport.coverage, DB summary, and audit entry must all report 0.0 on failed scans."""
+    from sqlalchemy import select
+
+    from nexus.db.models import AuditLog
+    from nexus.workspace.clones import CloneError
+
+    settings, db = _empty_repo_db(tmp_path, size_kb=512)
+
+    def boom(*_a: object, **_k: object) -> object:
+        raise CloneError("simulated clone failure")
+
+    monkeypatch.setattr(scan_service, "ensure_clone", boom)
+    report = scan_service.scan_repository(settings, db, "o/blank")
+    assert report.status == "failed"
+    assert report.result == "failed"
+    assert report.coverage == 0.0
+    assert report.confidence == "none"
+    with db.session() as s:
+        scan = s.get(RepositoryScan, report.scan_id)
+        assert scan is not None and scan.summary is not None
+        assert scan.summary["coverage"] == 0.0
+        finished = s.scalars(
+            select(AuditLog).where(AuditLog.action == "scan.finished").order_by(AuditLog.id.desc())
+        ).first()
+        assert finished is not None
+        assert finished.details["coverage"] == 0.0
+
+
 def _queue(tmp_path: Path, lease_s: int = 60) -> tuple[JobQueue, Database]:
     db = Database(f"sqlite:///{(tmp_path / 'q.db').as_posix()}")
     db.create_all()
