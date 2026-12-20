@@ -41,10 +41,16 @@ _ENV_SECRET_NAMES = (
 
 
 def sanitize_text(text: str, *, extra_secrets: tuple[str, ...] = ()) -> str:
-    """Apply standard credential redaction plus URL userinfo and active secret-env masking."""
+    """Apply standard credential redaction plus URL userinfo and active secret-env/keyring mask."""
+    from nexus.ai import keys as _keys_mod
+
     cleaned = redact(str(text))
     cleaned = _URL_SECRET_RE.sub(rf"\1{MASK}\2", cleaned)
     candidates = [os.environ.get(name, "").strip() for name in _ENV_SECRET_NAMES]
+    for name in _ENV_SECRET_NAMES:
+        kr = (_keys_mod._keyring_get(name) or "").strip()  # noqa: SLF001
+        if kr:
+            candidates.append(kr)
     candidates.extend(s.strip() for s in extra_secrets if s)
     for secret_val in candidates:
         if len(secret_val) >= 8 and secret_val in cleaned:

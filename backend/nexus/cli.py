@@ -98,11 +98,19 @@ def _inventory(db: Database, as_json: bool) -> int:
 def _keys(settings: Settings, action: str, name: str | None) -> int:
     import getpass
 
-    from nexus.ai.keys import SLOTS, keyring_delete, keyring_set, load_slots
+    from nexus.ai.keys import (
+        GITHUB_TOKEN_ROLES,
+        SLOTS,
+        keyring_delete,
+        keyring_set,
+        load_slots,
+        resolve_secret,
+    )
     from nexus.notify.channels import SECRET_NAMES
 
+    github_names = set(GITHUB_TOKEN_ROLES)
     valid = {f"{p.upper()}_API_KEY_{i:02d}" for p, n in SLOTS.items() for i in range(1, n + 1)}
-    valid |= set(SECRET_NAMES)
+    valid |= set(SECRET_NAMES) | github_names
     if action == "list":
         configured = {s.env_name: s for s in load_slots(settings.env)}
         from nexus.notify.channels import secret
@@ -110,9 +118,13 @@ def _keys(settings: Settings, action: str, name: str | None) -> int:
         for slot_name in sorted(valid):
             slot = configured.get(slot_name)
             state = f"set ({slot.source}, group={slot.quota_group})" if slot else "-"
-            if slot_name in SECRET_NAMES:
+            if slot_name in github_names:
+                val, src = resolve_secret(slot_name, os.environ)
+                role = GITHUB_TOKEN_ROLES[slot_name]
+                state = f"set ({src}, role={role})" if val else "-"
+            elif slot_name in SECRET_NAMES:
                 state = "set" if secret(slot_name) else "-"
-            print(f"{slot_name:<20} {state}")
+            print(f"{slot_name:<26} {state}")
         return 0
     if name not in valid:
         print(f"name must be one of: {', '.join(sorted(valid))}", file=sys.stderr)
@@ -125,6 +137,26 @@ def _keys(settings: Settings, action: str, name: str | None) -> int:
     if not value:
         print("empty value, nothing stored", file=sys.stderr)
         return 2
+    if name in github_names:
+        others = [k for k in GITHUB_TOKEN_ROLES if k != name]
+        for other in others:
+            other_val, _ = resolve_secret(other, os.environ)
+            if other_val and other_val == value:
+                print(
+                    f"conflicting GitHub credentials: {name} must not reuse the same token "
+                    f"as {other}",
+                    file=sys.stderr,
+                )
+                return 2
+        if name == "NEXUS_GITHUB_TOKEN":
+            for generic_var in ("GH_TOKEN", "GITHUB_TOKEN"):
+                if (os.environ.get(generic_var) or "").strip() == value:
+                    print(
+                        f"conflicting GitHub credentials: {name} must not reuse the same token "
+                        f"as {generic_var}",
+                        file=sys.stderr,
+                    )
+                    return 2
     keyring_set(name, value)
     print(f"{name} stored in Windows Credential Manager")
     return 0
@@ -957,9 +989,9 @@ def main(argv: list[str] | None = None) -> int:
     sc.add_argument("--deep", action="store_true", help="also run builds")
     sc.add_argument("--reassess", action="store_true",
                     help="apply the coverage cap to older partial scans (no rescan)")
-    keys = sub.add_parser("keys", help="manage API keys in Windows Credential Manager")
+    keys = sub.add_parser("keys", help="manage API and GitHub keys in Windows Credential Manager")
     keys.add_argument("action", choices=["list", "set", "delete"])
-    keys.add_argument("name", nargs="?", help="e.g. GEMINI_API_KEY_01")
+    keys.add_argument("name", nargs="?", help="e.g. GEMINI_API_KEY_01 or NEXUS_GITHUB_READ_TOKEN")
     ai = sub.add_parser("ai", help="AI provider status / ask / benchmark")
     ai.add_argument("action", choices=["status", "ask", "benchmark"])
     ai.add_argument("prompt", nargs="?")

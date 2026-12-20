@@ -248,7 +248,11 @@ def publish(settings: Settings, db: Database, *, force: bool = False,
         cmd = [*_wrangler(settings), "deploy", "--assets", str(out),
                "--name", settings.snapshot_project,
                "--compatibility-date", COMPATIBILITY_DATE]
-        env = {k: v for k, v in os.environ.items() if not k.startswith("NEXUS_")}
+        from nexus.github.auth import strip_github_credential_env
+
+        env = strip_github_credential_env(
+            {k: v for k, v in os.environ.items() if not k.startswith("NEXUS_")}
+        )
         env.update(WRANGLER_SEND_METRICS="false", WRANGLER_HIDE_BANNER="true",
                    NO_COLOR="1", FORCE_COLOR="0")
         run = runner or _run

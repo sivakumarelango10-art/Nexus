@@ -94,8 +94,14 @@ def _no_real_alerts(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, str]]:
     monkeypatch.setattr("nexus.ops.services.ensure_services",
                         lambda _s, _db, **_k: {"action": "stubbed in tests"})
     monkeypatch.setattr("nexus.notify.channels.run", fake_toast)
-    # channel secrets come from the test's environment only, never the owner's Credential Manager
+    # channel & vault secrets come from test overrides only, never real Credential Manager
+    def _refuse_real_keyring_write(*_a: Any, **_k: Any) -> None:
+        raise RuntimeError("real Windows Credential Manager mutations are disabled in tests")
+
     monkeypatch.setattr("nexus.notify.channels._keyring_get", lambda _name: None)
+    monkeypatch.setattr("keyring.get_password", lambda _svc, _name: None)
+    monkeypatch.setattr("keyring.set_password", _refuse_real_keyring_write)
+    monkeypatch.setattr("keyring.delete_password", _refuse_real_keyring_write)
     monkeypatch.setattr("smtplib.SMTP", refuse_smtp)
     monkeypatch.setattr("smtplib.SMTP_SSL", refuse_smtp)
     return toasts

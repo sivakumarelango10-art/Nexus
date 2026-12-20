@@ -27,8 +27,9 @@ PLATFORM_CHECKS = ("database", "backups", "scheduler", "queue", "docker", "disk"
 # How the owner configures each integration: commands only, never a value.
 CONFIGURE = {
     "ai": "uv run nexus keys set GEMINI_API_KEY_1 (hidden prompt; slots 1-10, Groq 1-5)",
-    "github": "NEXUS_GITHUB_READ_TOKEN for metadata reads; NEXUS_GITHUB_CLONE_TOKEN for private "
-              "clones; gh auth login / write token for approved writes",
+    "github": "uv run nexus keys set NEXUS_GITHUB_READ_TOKEN (discovery/reads), "
+              "NEXUS_GITHUB_CLONE_TOKEN (private clones), and NEXUS_GITHUB_TOKEN (branch pushes/"
+              "writes)",
     "notifications": "uv run nexus notify setup (guided, hidden prompts)",
     "platform": "uv run nexus doctor; scripts/windows/install_task.ps1 for the scheduler",
 }
