@@ -826,6 +826,20 @@ def test_ignore_job_ids_allows_clean_replacement_without_mutating_prior_job(
     assert dup_ignored is False and reason_ignored is None
 
 
+def test_patch_prompt_marks_existing_vs_new_files_explicitly(tmp_path: Path) -> None:
+    """Existing files are marked exists=\"true\" without misleading empty-search wording."""
+    root = _init_stats_repo(tmp_path)
+    p_existing = imp_mod.build_improvement_patch_prompt(root, _candidate(), None)
+    assert '<file path="tests/test_stats.py" exists="true">' in p_existing
+    assert "or empty ONLY when exists=false" not in p_existing
+
+    p_new = imp_mod.build_improvement_patch_prompt(
+        root, _candidate(target_path="tests/test_extra.py"), None
+    )
+    assert '<file path="tests/test_extra.py" exists="false">' in p_new
+    assert "or empty ONLY when exists=false" in p_new
+
+
 def test_nested_test_inside_helper_function_and_reviewer_gate(tmp_path: Path) -> None:
     """Nested test_* in helper is caught and Reviewer blocks nested tests."""
     import asyncio

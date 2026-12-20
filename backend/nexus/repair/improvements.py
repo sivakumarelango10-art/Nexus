@@ -937,10 +937,22 @@ def build_improvement_patch_prompt(
     from nexus.repair.generator import _excerpt
 
     files = list(dict.fromkeys([candidate.target_path, *candidate.scope_paths]))[:4]
-    parts = [
-        f'<file path="{p}">\n{_excerpt(root, p, None)}\n</file>'
-        for p in files
-    ]
+    root_res = root.resolve()
+    parts: list[str] = []
+    all_exist = True
+    for p in files:
+        target = (root / p).resolve()
+        exists = target.is_relative_to(root_res) and target.is_file()
+        all_exist = all_exist and exists
+        parts.append(
+            f'<file path="{p}" exists="{"true" if exists else "false"}">\n'
+            f"{_excerpt(root, p, None)}\n</file>"
+        )
+    search_hint = (
+        '"search": "<exact lines copied verbatim from the <file> block above>"'
+        if all_exist
+        else '"search": "<exact lines copied from <file>, or empty ONLY when exists=false>"'
+    )
     prompt = (
         f"Improvement category: {candidate.category}\n"
         f"Title: {candidate.title}\n"
@@ -951,8 +963,12 @@ def build_improvement_patch_prompt(
         + "\n".join(parts)
         + "\n\nReply with JSON only: "
         '{"explanation": "<one sentence explaining the change>", '
-        '"edits": [{"path": "<file>", "search": "<exact existing text or empty for new file>", '
-        '"replace": "<new text>"}]}\n'
+        '"edits": [{"path": "<file>", '
+        f"{search_hint}, "
+        '"replace": "<replacement preserving copied context plus your change>"}]}\n'
+        "For existing files (exists=\"true\"), copy exact existing lines from inside <file> into "
+        "\"search\" (never leave \"search\" empty when the file already exists) and keep those "
+        "copied lines in \"replace\" when adding new code or tests. "
         "Keep edits minimal, stay strictly inside allowed scope paths, add assertions for new "
         "tests, define Python test_* functions only at module scope or as direct methods on a "
         "Test* class (never nested inside another test or helper function, and never rename or "
