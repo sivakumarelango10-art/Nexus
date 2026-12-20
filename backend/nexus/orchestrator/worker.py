@@ -186,8 +186,18 @@ async def h_scan(sv: Services, job: ClaimedJob, *,
             dedupe_minutes=60 * 24))
     else:
         _alert_critical_findings(sv, job, report.scan_id)
-    return {"status": report.status, "result": report.result, "health": report.health_score,
-            "coverage": report.coverage, "confidence": report.confidence}
+    out: dict[str, Any] = {
+        "status": report.status,
+        "result": report.result,
+        "health": report.health_score,
+        "coverage": report.coverage,
+        "confidence": report.confidence,
+    }
+    if report.status == "failed" and report.error:
+        from nexus.redaction import redact
+
+        out["error"] = redact(report.error)[:300]
+    return out
 
 
 def _alert_critical_findings(sv: Services, job: ClaimedJob, scan_id: int) -> None:
@@ -640,7 +650,7 @@ def plan_daily_cycle(settings: Settings, db: Database) -> list[int]:
                                         requested_by="planner")
             new_goals += int(created)
     if active_goal_count(db):
-        ids.append(queue.enqueue("agents", priority=60, delay_s=1, max_attempts=2))
+        ids.append(queue.enqueue("agents", priority=60, delay_s=0, max_attempts=2))
     ids.append(queue.enqueue("merge_pending", priority=70))
     with db.session() as s:
         approved = list(s.scalars(select(Approval.id).where(Approval.status == "approved")))

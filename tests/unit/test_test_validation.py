@@ -768,6 +768,64 @@ def test_verification_evidence_and_path_classifier_edge_cases() -> None:
     assert ev["pytest_collection"]["passed"] is True
 
 
+def test_ignore_job_ids_allows_clean_replacement_without_mutating_prior_job(
+    tmp_path: Path,
+) -> None:
+    """Default blocks duplicates; ignore_job_ids allows generating a clean replacement."""
+    from nexus.db.models import RepairJob, Repository
+    from nexus.repair.improvements import has_prior_or_duplicate_work, make_subject_key
+
+    settings = _settings_for(tmp_path)
+    db = Database(settings.database_url)
+    db.create_all()
+    cand = _candidate()
+    with db.session() as s:
+        s.add(
+            Repository(
+                id=1,
+                full_name="owner/stats",
+                name="stats",
+                owner="owner",
+                html_url="https://github.com/owner/stats",
+                visibility="private",
+                is_private=True,
+                is_fork=False,
+                is_archived=False,
+                default_branch="main",
+            )
+        )
+        s.flush()
+        rj = RepairJob(
+            repository_id=1,
+            base_sha="sha1",
+            job_kind="improvement",
+            status="awaiting_approval",
+            subject_key=cand.subject_key,
+            gate=cand.to_dict(),
+        )
+        s.add(rj)
+        s.flush()
+        bad_id = rj.id
+
+    skey = make_subject_key(cand.category, cand.target_path, cand.title)
+    dup_default, _ = has_prior_or_duplicate_work(
+        db, 1, "owner/stats", "sha1", skey, target_path=cand.target_path, title=cand.title
+    )
+    assert dup_default is True
+
+    dup_ignored, reason_ignored = has_prior_or_duplicate_work(
+        db,
+        1,
+        "owner/stats",
+        "sha1",
+        skey,
+        target_path=cand.target_path,
+        title=cand.title,
+        ignore_job_ids=(bad_id,),
+    )
+    assert dup_ignored is False and reason_ignored is None
+
+
 def test_nested_test_inside_helper_function_and_reviewer_gate(tmp_path: Path) -> None:
     """Nested test_* in helper is caught and Reviewer blocks nested tests."""
     import asyncio

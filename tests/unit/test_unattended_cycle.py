@@ -189,6 +189,92 @@ async def test_max_jobs_counts_jobs_not_scan_outcomes(tmp_path: Path) -> None:
     assert stats["succeeded"] == 2
 
 
+@pytest.mark.anyio
+async def test_h_scan_returns_redacted_error_and_planner_runs_agents_without_delay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """h_scan exposes failure reason on Job result; plan_daily_cycle runs agents in the cycle."""
+    from types import SimpleNamespace
+
+    from nexus.core.policy import AutonomyPolicy
+    from nexus.db.models import Repository
+    from nexus.intelligence import scan_service
+    from nexus.orchestrator.worker import Services, plan_daily_cycle
+
+    settings = settings_for(
+        tmp_path,
+        NEXUS_SCAN_ALLOWLIST="restaurant",
+        NEXUS_AUTO_CREATE_PROJECTS="false",
+    )
+    db = Database(settings.database_url)
+    db.create_all()
+    with db.session() as s:
+        s.add(
+            Repository(
+                id=77,
+                full_name=f"{OWNER}/restaurant",
+                name="restaurant",
+                owner=OWNER,
+                html_url=f"https://github.com/{OWNER}/restaurant",
+                visibility="private",
+                is_private=True,
+                is_fork=False,
+                is_archived=False,
+                default_branch="main",
+                access_status="accessible",
+            )
+        )
+    pol_mgr = AutonomyPolicy(settings, db)
+    pol_mgr.set_global("owner", "enable repair cycle", mode=3)
+    pol_mgr.set_repository(f"{OWNER}/restaurant", "owner", "enable repair", fields={"mode": 3})
+
+    monkeypatch.setattr(
+        scan_service,
+        "scan_repository",
+        lambda *_a, **_k: SimpleNamespace(
+            scan_id=1,
+            status="failed",
+            result="failed",
+            health_score=None,
+            coverage=0.0,
+            confidence="none",
+            error="clone failed: missing token",
+        ),
+    )
+
+    class _DockerUp(Services):
+        def docker_ok(self, *, refresh: bool = False) -> bool:
+            return True
+
+    enqueued = plan_daily_cycle(settings, db)
+    assert len(enqueued) >= 3  # discover + scan + agents
+    seen_kinds: list[str] = []
+
+    async def fake_ok(_sv: Services, job: Any) -> dict[str, Any]:
+        seen_kinds.append(job.kind)
+        if job.kind == "scan":
+            return await h_scan(_sv, job)
+        return {"ok": True}
+
+    stats = await run_worker(
+        settings,
+        db,
+        handlers={
+            "discover": fake_ok,
+            "scan": fake_ok,
+            "agents": fake_ok,
+            "merge_pending": fake_ok,
+        },
+        services=_DockerUp(settings, db),
+    )
+    assert seen_kinds == ["discover", "scan", "agents", "merge_pending"]
+    assert stats["scans_failed"] == 1
+    with db.session() as s:
+        scan_job = s.scalars(select(Job).where(Job.kind == "scan")).one()
+        assert scan_job.result is not None
+        assert "missing token" in str(scan_job.result.get("error") or "")
+
+
 # ---------------------------------------------------------------- cycle reporting
 
 def _run(settings: Settings, db: Database, monkeypatch: pytest.MonkeyPatch,

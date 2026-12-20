@@ -135,6 +135,7 @@ def build_contribution_report(
         )
         repositories_analyzed: list[dict[str, Any]] = []
         seen_scan_repos: set[str] = set()
+        failed_scan_entries: list[dict[str, Any]] = []
         for sc in scans:
             sc_time = _utc(sc.finished_at or sc.started_at)
             if sc_time and sc_time > window_end:
@@ -142,6 +143,7 @@ def build_contribution_report(
             rname = repos.get(sc.repository_id, f"repo#{sc.repository_id}")
             seen_scan_repos.add(rname)
             summary = dict(sc.summary or {})
+            sc_error = sanitize_text(sc.error or "")[:240] if sc.error else None
             repositories_analyzed.append({
                 "repository": rname,
                 "scan_id": sc.id,
@@ -149,7 +151,16 @@ def build_contribution_report(
                 "health_score": sc.health_score,
                 "coverage": summary.get("coverage"),
                 "head_sha": sc.head_sha,
+                "error": sc_error,
             })
+            if sc.status == "failed":
+                failed_scan_entries.append({
+                    "source": "scan_failed",
+                    "scan_id": sc.id,
+                    "repository": rname,
+                    "status": sc.status,
+                    "reason": sc_error or "repository scan failed",
+                })
 
         # Findings detected in this window + improvements considered/selected
         findings = list(
@@ -187,7 +198,7 @@ def build_contribution_report(
         changes_made: list[dict[str, Any]] = []
         tests_executed: list[dict[str, Any]] = []
         pushed_branches: list[dict[str, Any]] = []
-        skipped_or_blocked: list[dict[str, Any]] = []
+        skipped_or_blocked: list[dict[str, Any]] = list(failed_scan_entries)
 
         for rj in repair_jobs:
             rj_time = _utc(rj.updated_at)

@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import os
 import re
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -260,7 +261,12 @@ def _inspect_python_signals(rel: str, text: str) -> dict[str, list[str]]:
 
 
 def inspect_repository_signals(
-    db: Database, full_name: str, root: Path, head_sha: str | None = None
+    db: Database,
+    full_name: str,
+    root: Path,
+    head_sha: str | None = None,
+    *,
+    ignore_job_ids: Collection[int] = (),
 ) -> dict[str, Any]:
     """Collect structured findings, TODOs, test/doc gaps, quality cues, and prior job history."""
     profile = build_profile(root)
@@ -383,12 +389,15 @@ def inspect_repository_signals(
                         "line": row.line,
                         "message": redact(row.message)[:160],
                     })
+            ignored = set(ignore_job_ids)
             for job in s.scalars(
                 select(RepairJob)
                 .where(RepairJob.repository_id == repo.id)
                 .order_by(RepairJob.id.desc())
                 .limit(20)
             ):
+                if job.id in ignored:
+                    continue
                 prior_jobs.append({
                     "id": job.id,
                     "kind": job.job_kind or "defect",
@@ -511,6 +520,7 @@ def has_prior_or_duplicate_work(
     *,
     target_path: str | None = None,
     title: str | None = None,
+    ignore_job_ids: Collection[int] = (),
 ) -> tuple[bool, str | None]:
     """Check active/completed/rejected RepairJobs and Approvals to avoid duplicate work."""
     if recently_rejected(db, "open_pr", full_name, subject_key):
@@ -537,8 +547,11 @@ def has_prior_or_duplicate_work(
                 .limit(50)
             )
         )
+    ignored = set(ignore_job_ids)
     same_target_failures = 0
     for job in jobs:
+        if job.id in ignored:
+            continue
         gate = dict(job.gate or {})
         same_key = bool(job.subject_key and job.subject_key == subject_key)
         same_target = bool(
@@ -611,6 +624,7 @@ async def select_improvement(
     head_sha: str,
     private: bool,
     router: AIRouter,
+    ignore_job_ids: Collection[int] = (),
 ) -> tuple[ImprovementCandidate | None, str | None]:
     """Inspect repo state and select at most one justified, non-duplicate improvement."""
     policy = WritePolicy(settings, db)
@@ -619,7 +633,13 @@ async def select_improvement(
         _audit_improvement(db, "improvement.skipped", full_name, {"reason": reason})
         return None, reason
 
-    signals = inspect_repository_signals(db, full_name, root, head_sha=head_sha)
+    signals = inspect_repository_signals(
+        db,
+        full_name,
+        root,
+        head_sha=head_sha,
+        ignore_job_ids=ignore_job_ids,
+    )
     if not signals["all_paths"]:
         reason = "repository has no analyzable source or documentation files"
         _audit_improvement(db, "improvement.none", full_name, {"reason": reason})
@@ -681,7 +701,14 @@ async def select_improvement(
 
     subject_key = make_subject_key(category, target_path, title)
     dup, dup_reason = has_prior_or_duplicate_work(
-        db, repo_id, full_name, head_sha, subject_key, target_path=target_path, title=title
+        db,
+        repo_id,
+        full_name,
+        head_sha,
+        subject_key,
+        target_path=target_path,
+        title=title,
+        ignore_job_ids=ignore_job_ids,
     )
     if dup:
         _audit_improvement(db, "improvement.skipped", full_name, {

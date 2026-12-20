@@ -427,6 +427,7 @@ async def start_improvement_job(
     full_name: str,
     *,
     router: AIRouter,
+    ignore_job_ids: Iterable[int] = (),
 ) -> tuple[_Context | None, int | None, str | None]:
     """Inspect a clean repository, justify at most one non-duplicate improvement, and open a job.
 
@@ -493,6 +494,7 @@ async def start_improvement_job(
         head_sha=clone.head_sha,
         private=is_private,
         router=router,
+        ignore_job_ids=tuple(ignore_job_ids),
     )
     if candidate is None:
         return None, None, decline_reason or "no worthwhile improvement identified"
@@ -1007,11 +1009,12 @@ async def improve_repository(
     reader: GitHubClient | None = None,
     sandbox: DockerSandbox | None = None,
     max_attempts: int = 2,
+    ignore_job_ids: Iterable[int] = (),
 ) -> RepairOutcome:
     """Controlled defect-free improvement flow: inspect -> justify -> patch -> verify -> route."""
     WritePolicy(settings, db).check_operation("propose_patch", full_name)
     ctx, job_id, decline_reason = await start_improvement_job(
-        settings, db, full_name, router=router
+        settings, db, full_name, router=router, ignore_job_ids=ignore_job_ids
     )
     if ctx is None or job_id is None:
         return RepairOutcome(
@@ -1091,6 +1094,7 @@ async def repair_or_improve_repository(
     writer: GitHubWriter | None = None,
     reader: GitHubClient | None = None,
     sandbox: DockerSandbox | None = None,
+    ignore_job_ids: Iterable[int] = (),
 ) -> tuple[int | None, RepairOutcome]:
     """Prioritize genuine defects first; otherwise run justified improvement selection."""
     from nexus.repair.fixture import next_fixable
@@ -1102,7 +1106,14 @@ async def repair_or_improve_repository(
             settings, db, int(fid), router=router, writer=writer, reader=reader, sandbox=sandbox
         )
     return None, await improve_repository(
-        settings, db, full_name, router=router, writer=writer, reader=reader, sandbox=sandbox
+        settings,
+        db,
+        full_name,
+        router=router,
+        writer=writer,
+        reader=reader,
+        sandbox=sandbox,
+        ignore_job_ids=ignore_job_ids,
     )
 
 

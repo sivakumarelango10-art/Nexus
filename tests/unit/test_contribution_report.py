@@ -451,3 +451,48 @@ def test_audit_log_window_respects_upper_bound_and_non_utc_offsets(
     assert reasons == ["inside_window_should_include"]
     assert datetime.fromisoformat(report.window_start).utcoffset() == timedelta(0)
     assert datetime.fromisoformat(report.window_end).utcoffset() == timedelta(0)
+
+
+def test_failed_scan_inside_succeeded_job_is_reported_in_skipped_or_blocked(
+    tmp_path: Path, db: Database
+) -> None:
+    """Failed scans must appear in skipped_or_blocked even when the queue Job succeeded."""
+    from nexus.db.models import Repository, RepositoryScan
+
+    settings = settings_for(tmp_path)
+    now = datetime.now(UTC)
+    with db.session() as s:
+        s.add(
+            Repository(
+                id=42,
+                full_name=REPO_ONE,
+                name="app",
+                owner=OWNER,
+                html_url=f"https://github.com/{REPO_ONE}",
+                visibility="private",
+                is_private=True,
+                is_fork=False,
+                is_archived=False,
+                default_branch="main",
+            )
+        )
+        s.flush()
+        s.add(
+            RepositoryScan(
+                repository_id=42,
+                status="failed",
+                started_at=now - timedelta(minutes=2),
+                finished_at=now - timedelta(minutes=1),
+                error="sandbox image pull failed",
+                summary={"coverage": 0.0, "result": "failed"},
+            )
+        )
+    report = build_contribution_report(db, settings, since=now - timedelta(minutes=10), until=now)
+    assert report.repositories_analyzed[0]["status"] == "failed"
+    assert "sandbox image pull failed" in (report.repositories_analyzed[0]["error"] or "")
+    assert any(
+        sb["source"] == "scan_failed" and "sandbox image pull failed" in sb["reason"]
+        for sb in report.skipped_or_blocked
+    )
+    summary = render_notification_summary(report)
+    assert "Skipped/blocked:" in summary and "sandbox image pull failed" in summary
