@@ -34,12 +34,14 @@ from nexus.execution.sandbox import (
 )
 from nexus.intelligence.coverage import capped_health, coverage_of, coverage_report
 from nexus.intelligence.findings import SEVERITIES, Finding, health_score
-from nexus.intelligence.profile import NodeProject, PythonProject, build_profile
+from nexus.intelligence.profile import JavaProject, NodeProject, PythonProject, build_profile
 from nexus.intelligence.scanners import (
     PYTEST_COLLECT_START,
     ScanStep,
+    java_steps,
     node_steps,
     python_steps,
+    static_java_findings,
     static_node_findings,
     validate_step_output,
 )
@@ -236,17 +238,66 @@ def analyze_tree(settings: Settings, root: Path, deep: bool,
         doc_step, doc_findings = _check_documentation_tree(root)
         step_log.append(doc_step)
         findings += doc_findings
-    if profile.java:
-        for java_check in ("java-compile:.", "java-test:.", "java-static:."):
-            step_log.append({
-                "name": java_check,
-                "tool": java_check.split(":", 1)[0],
-                "skipped": "Java/Spring Boot sandbox image is not configured on this host",
-                "analysis": True,
-            })
-    steps = plan_steps(profile.python, profile.node, deep)
+    java_plan: list[ScanStep] = []
+    java_image = getattr(settings, "java_image", "") or ""
+    java_box: DockerSandbox | None = None
+    if profile.java_projects or profile.java:
+        j_projects = list(profile.java_projects) or [JavaProject(path="", build_tool="maven")]
+        for jp in j_projects:
+            findings += static_java_findings(root, jp)
+        candidate_box = sandbox or DockerSandbox(SandboxLimits(
+            cpus=settings.sandbox_cpus, memory=settings.sandbox_memory,
+            timeout_s=settings.sandbox_timeout_s))
+        docker_ok = bool(java_image) and candidate_box.available()
+        java_img_ok = docker_ok and candidate_box.image_present(java_image)
+        if java_img_ok:
+            java_box = candidate_box
+        for jp in j_projects:
+            jlabel = jp.path or "."
+            built = java_steps(jp, image=java_image) if java_img_ok else []
+            if built:
+                java_plan.extend(built)
+                if not jp.has_static_plugin:
+                    now_j = datetime.now(UTC).isoformat()
+                    java_plan_static = {
+                        "name": f"java-static:{jlabel}",
+                        "tool": "java-static",
+                        "tool_version": "builtin-pattern-scan",
+                        "category": "security",
+                        "exit_code": 0,
+                        "timed_out": False,
+                        "output_valid": True,
+                        "started_at": now_j,
+                        "completed_at": now_j,
+                        "duration_s": 0.01,
+                        "image": "host-read-only",
+                        "output_summary": (
+                            "host pattern scan only (no SpotBugs/Checkstyle/PMD plugin declared)"
+                        ),
+                        "analysis": True,
+                    }
+                    step_log.append(java_plan_static)
+            else:
+                reason = (
+                    "Gradle sandbox image is not configured on this host"
+                    if jp.build_tool == "gradle"
+                    else f"Java/Spring Boot sandbox image {java_image or '(unset)'} "
+                         "is not available locally on this host"
+                )
+                skip_names = [f"java-compile:{jlabel}"]
+                if jp.has_tests or not profile.java_projects:
+                    skip_names.append(f"java-test:{jlabel}")
+                skip_names.append(f"java-static:{jlabel}")
+                for java_check in skip_names:
+                    step_log.append({
+                        "name": java_check,
+                        "tool": java_check.split(":", 1)[0],
+                        "skipped": reason,
+                        "analysis": True,
+                    })
+    steps = plan_steps(profile.python, profile.node, deep) + java_plan
     if steps:
-        box = sandbox or DockerSandbox(SandboxLimits(
+        box = java_box or sandbox or DockerSandbox(SandboxLimits(
             cpus=settings.sandbox_cpus, memory=settings.sandbox_memory,
             timeout_s=settings.sandbox_timeout_s))
         if not box.available():

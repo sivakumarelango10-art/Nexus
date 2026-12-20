@@ -34,6 +34,7 @@ log = logging.getLogger(__name__)
 SANDBOX_UID = "10001:10001"
 PYTHON_IMAGE = "python:3.12-slim-bookworm"
 NODE_IMAGE = "node:22-bookworm-slim"
+JAVA_IMAGE = "maven:3.9-eclipse-temurin-21"
 _BLOCKED_SANDBOX_ENV = SUBPROCESS_BLOCKED_GITHUB_ENV_VARS
 
 

@@ -102,11 +102,23 @@ class PythonProject:
 
 
 @dataclass
+class JavaProject:
+    path: str  # relative directory containing pom.xml / build.gradle(.kts)
+    build_tool: str  # maven | gradle
+    has_wrapper: bool = False
+    has_tests: bool = False
+    has_static_plugin: bool = False  # spotbugs | checkstyle | pmd
+    static_tool: str | None = None  # spotbugs | checkstyle | pmd
+    spring_boot: bool = False
+
+
+@dataclass
 class TechProfile:
     languages: dict[str, int] = field(default_factory=dict)  # file counts
     signals: list[str] = field(default_factory=list)
     node: list[NodeProject] = field(default_factory=list)
     python: list[PythonProject] = field(default_factory=list)
+    java_projects: list[JavaProject] = field(default_factory=list)
     java: bool = False
     dockerfile: bool = False
     file_count: int = 0
@@ -169,8 +181,48 @@ def build_profile(root: Path) -> TechProfile:
     )
     if profile.dockerfile or _has_hidden_infra_files(root):
         profile.has_non_doc_files = True
-    profile.java = any(Path(p).name in ("pom.xml", "build.gradle", "build.gradle.kts")
-                       for p in paths)
+    java_dirs: dict[str, JavaProject] = {}
+    for p in sorted(
+        (q for q in paths if Path(q).name in ("pom.xml", "build.gradle", "build.gradle.kts")
+         and len(Path(q).parts) <= 4),
+        key=lambda x: (len(Path(x).parts), x),
+    ):
+        directory = Path(p).parent.as_posix()
+        directory = "" if directory == "." else directory
+        if directory in java_dirs:
+            continue
+        prefix = f"{directory}/" if directory else ""
+        manifest_low = _read(root / p).lower()
+        is_maven = Path(p).name == "pom.xml"
+        static_tool = (
+            "spotbugs" if "spotbugs" in manifest_low
+            else "checkstyle" if "checkstyle" in manifest_low
+            else "pmd" if "pmd" in manifest_low
+            else None
+        )
+        has_tests = any(
+            q.startswith(f"{prefix}src/test/")
+            and Path(q).suffix.lower() in (".java", ".kt")
+            for q in paths
+        )
+        has_wrapper = (
+            f"{prefix}mvnw" in names or f"{prefix}mvnw.cmd" in names
+            if is_maven
+            else f"{prefix}gradlew" in names or f"{prefix}gradlew.bat" in names
+        )
+        java_dirs[directory] = JavaProject(
+            path=directory,
+            build_tool="maven" if is_maven else "gradle",
+            has_wrapper=has_wrapper,
+            has_tests=has_tests,
+            has_static_plugin=static_tool is not None,
+            static_tool=static_tool,
+            spring_boot="spring-boot" in manifest_low,
+        )
+    profile.java_projects = list(java_dirs.values())
+    profile.java = bool(profile.java_projects) or any(
+        Path(p).name in ("pom.xml", "build.gradle", "build.gradle.kts") for p in paths
+    )
 
     root_pkg: dict[str, object] = {}
     if "package.json" in names:

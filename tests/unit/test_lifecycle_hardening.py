@@ -306,6 +306,9 @@ def test_java_stack_records_honest_skipped_checks_not_clean(tmp_path: Path) -> N
     proj.mkdir()
     (proj / "pom.xml").write_text("<project></project>\n", encoding="utf-8")
     (proj / "Main.java").write_text("class Main {}\n", encoding="utf-8")
+    tst = proj / "src" / "test" / "java"
+    tst.mkdir(parents=True)
+    (tst / "MainTest.java").write_text("class MainTest {}\n", encoding="utf-8")
     analysis = analyze_tree(_settings(tmp_path), proj, deep=True, sandbox=None)
     names = {str(st.get("name")): st for st in analysis.steps}
     for check_name in ("java-compile:.", "java-test:.", "java-static:."):

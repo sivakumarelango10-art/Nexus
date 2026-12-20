@@ -132,7 +132,20 @@ def build_check_profile(
         if "build" in scripts:
             specs.append(CheckSpec(f"node-build:{label}", "build", required=True))
 
-    if has_java and not (py_list or node_list):
+    java_list = [j for j in (profile.get("java_projects") or []) if isinstance(j, dict)]
+    if java_list:
+        for jp in java_list:
+            jlabel = str(jp.get("path") or ".")
+            specs.append(CheckSpec(f"java-compile:{jlabel}", "build", required=True))
+            if jp.get("has_tests"):
+                specs.append(CheckSpec(f"java-test:{jlabel}", "test", required=True))
+            else:
+                specs.append(CheckSpec(
+                    f"java-test:{jlabel}", "test", required=False,
+                    not_applicable_reason="no Java/Kotlin test files under src/test",
+                ))
+            specs.append(CheckSpec(f"java-static:{jlabel}", "security", required=True))
+    elif has_java:
         specs.extend((
             CheckSpec("java-compile:.", "build", required=True),
             CheckSpec("java-test:.", "test", required=True),

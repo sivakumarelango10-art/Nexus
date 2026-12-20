@@ -589,9 +589,13 @@ def has_prior_or_duplicate_work(
     if same_target_failures >= 2:
         return True, "similar improvement already failed or was rejected on this commit"
     short_key = subject_key[:8].lower()
+    slug_prefix = f"nexus/improve/{norm_title}-" if len(norm_title) >= 12 else ""
     for br in (*remote_open_branches, *remote_open_pr_heads):
         br_low = br.strip().lower()
-        if br_low.startswith("nexus/") and f"-{short_key}-" in br_low:
+        if br_low.startswith("nexus/") and (
+            f"-{short_key}-" in br_low
+            or (slug_prefix and br_low.startswith(slug_prefix))
+        ):
             return True, f"duplicate remote branch or open PR already exists ({br})"
     return False, None
 

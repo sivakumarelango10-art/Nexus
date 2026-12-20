@@ -219,6 +219,8 @@ class AIRouter:
                             "system": redact(request.system) if request.system else None})
         failure = RoutingFailure(request.task)
         tried: set[tuple[str, str]] = set()
+        outage_counts: dict[tuple[str, str], int] = {}
+        unavailable_models: set[tuple[str, str]] = set()
         for cand in self.candidates(safe, repo):
             provider = cand.provider
             if not self.usable(provider):
@@ -230,6 +232,9 @@ class AIRouter:
                     failure.attempts.append(RouteAttempt(
                         provider.name, "?", provider.quota_group, False,
                         self._discovery_errors.get(provider.quota_group, "no suitable model")))
+                continue
+            model_key = (provider.name, model)
+            if model_key in unavailable_models or outage_counts.get(model_key, 0) >= 2:
                 continue
             if (provider.quota_group, model) in tried:
                 continue
@@ -245,12 +250,18 @@ class AIRouter:
                     self.rate_limited(provider, exc.retry_after_s)
                 elif exc.status in (401, 403):
                     self.quota.cooldown(provider.quota_group, 3600)
+                elif exc.status == 404:
+                    unavailable_models.add(model_key)
                 elif exc.retryable:  # timeout, network error, 5xx: the provider is unwell
+                    outage_counts[model_key] = outage_counts.get(model_key, 0) + 1
                     self._outage(provider)
                 continue
             if not response.text.strip():
+                empty_err = ProviderError(provider.name, "empty text", retryable=False)
                 failure.attempts.append(RouteAttempt(provider.name, model, provider.quota_group,
                                                      False, "empty text"))
+                self.quota.record(provider.name, model, provider.quota_group, request.task,
+                                  False, response=response, error=empty_err)
                 continue
             self.quota.record(provider.name, model, provider.quota_group, request.task, True,
                               response=response)
