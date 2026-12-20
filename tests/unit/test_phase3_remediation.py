@@ -1003,9 +1003,17 @@ async def test_l02_end_to_end_offline_improvement_report_notifications_and_recov
     def clean_analyze(
         _settings: Any, root: Path, deep: bool = True, *_a: Any, **_k: Any
     ) -> Analysis:
+        from nexus.repair.test_validation import inspect_python_test_ast, is_python_test_path
+
         del deep
         assert (root / "calc.py").exists()
         now_iso = datetime.now(UTC).isoformat()
+        collected: list[str] = []
+        for p in sorted(root.rglob("*.py")):
+            rel = p.relative_to(root).as_posix()
+            if is_python_test_path(rel):
+                rep = inspect_python_test_ast(rel, p.read_text(encoding="utf-8"))
+                collected.extend(f"{rel}::{q}" for q in rep.discoverable)
         return Analysis(
             findings=[],
             steps=[
@@ -1047,6 +1055,8 @@ async def test_l02_end_to_end_offline_improvement_report_notifications_and_recov
                     "duration_s": 0.1,
                     "image": "python:3.12-slim-bookworm",
                     "analysis": True,
+                    "collected_tests": collected,
+                    "collected_count": len(collected),
                 },
             ],
             profile=build_profile(root).to_dict(),

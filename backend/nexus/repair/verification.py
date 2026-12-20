@@ -318,6 +318,7 @@ def build_verification_evidence(
     waivers: dict[str, dict[str, Any]] | None = None,
     secret_scan_meta: dict[str, Any] | None = None,
     changed_paths: Iterable[str] | None = None,
+    pytest_collection: dict[str, Any] | None = None,
 ) -> tuple[bool, dict[str, Any], list[str]]:
     """Build strict schema v2 VerificationEvidence and evaluate pass/fail."""
     waivers = waivers or {}
@@ -447,6 +448,8 @@ def build_verification_evidence(
     }
     if changed_paths is not None:
         evidence["changed_paths"] = [str(p) for p in changed_paths]
+    if pytest_collection is not None:
+        evidence["pytest_collection"] = dict(pytest_collection)
     valid, reasons = validate_verification_evidence(
         evidence,
         expected_base_sha=base_sha,
@@ -493,6 +496,27 @@ def validate_verification_evidence(
     profile_kind = str(evidence.get("profile_kind") or "")
     if profile_kind == "empty":
         reasons.append("zero-check / empty verification profile cannot pass")
+    cpaths = evidence.get("changed_paths")
+    if isinstance(cpaths, list):
+        from nexus.repair.test_validation import is_python_test_path
+
+        if any(is_python_test_path(str(p)) for p in cpaths):
+            pc = evidence.get("pytest_collection")
+            if not isinstance(pc, dict):
+                reasons.append(
+                    "pytest test collection verification did not run for Python test changes"
+                )
+            elif not pc.get("passed"):
+                pc_reasons = [str(x) for x in (pc.get("reasons") or []) if x]
+                reasons.append(
+                    "pytest test collection verification failed: "
+                    + ("; ".join(pc_reasons[:3]) or "collection check failed")
+                )
+    elif "pytest_collection" in evidence:
+        pc = evidence.get("pytest_collection")
+        if not isinstance(pc, dict) or not pc.get("passed"):
+            reasons.append("pytest test collection verification failed")
+
     if profile_kind == "documentation":
         cpaths = evidence.get("changed_paths")
         if isinstance(cpaths, list):

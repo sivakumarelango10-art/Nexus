@@ -7,6 +7,7 @@ autonomy policy and the policy-checked GitHub writer.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
 import shutil
@@ -692,6 +693,7 @@ class Tester:
                     verify_patch, ctx.settings, rctx, job_dir, None,
                     diff_hash=digest,
                     changed_paths=sorted(job.patch or {}),
+                    baseline_root=clone,
                     cancel_event=ctx.thread_cancel,
                     should_cancel=lambda: ctx.cancelled() or ctx.settings.stop_file.exists(),
                 )
@@ -741,6 +743,30 @@ class Reviewer:
         touched = [line[6:] for line in diff.splitlines() if line.startswith("+++ b/")]
         allowed = {p for p in (rctx.finding.path, *rctx.related, *rctx.allowed_paths) if p}
         outside = [p for p in touched if p not in allowed and not _TEST_PATH.search(p)]
+        review_patch = None
+        py_ok = True
+        py_reasons: list[str] = []
+        if job.patch:
+            from nexus.repair.edits import PatchResult
+            from nexus.repair.improvements import changes_from_diff
+            from nexus.repair.service import checked_clone
+            from nexus.repair.test_validation import validate_python_test_patch
+
+            originals: dict[str, str] = {}
+            with contextlib.suppress(Exception):
+                clone = await checked_clone(ctx.settings, rctx)
+                clone_root = clone.resolve()
+                for fp in job.patch:
+                    orig_file = (clone / str(fp)).resolve()
+                    if orig_file.is_relative_to(clone_root) and orig_file.is_file():
+                        originals[str(fp)] = orig_file.read_text(encoding="utf-8", errors="replace")
+            review_patch = PatchResult(
+                changes_from_diff(diff), dict(job.patch or {}), diff, originals
+            )
+            py_ok, py_reasons = validate_python_test_patch(
+                review_patch,
+                require_new_tests=(rctx.job_kind == "improvement" and rctx.category == "tests"),
+            )
         checks = [
             ReviewCheck(name="pinned", ok=verification.diff_hash == job.diff_hash
                         == security.diff_hash, detail="the verified, security-checked and "
@@ -751,9 +777,9 @@ class Reviewer:
                         detail="; ".join(security.issues[:3]) or "no security concerns"),
             ReviewCheck(name="no_suppression", ok=not suppressed,
                         detail="; ".join(suppressed[:3]) or "no warnings silenced"),
-            ReviewCheck(name="tests_intact", ok=not (weakened or skipped),
-                        detail="; ".join((weakened + skipped)[:3]) or "no tests removed or "
-                        "skipped"),
+            ReviewCheck(name="tests_intact", ok=not (weakened or skipped) and py_ok,
+                        detail="; ".join((weakened + skipped + py_reasons)[:3])
+                        or "no tests removed, nested, or skipped"),
             ReviewCheck(name="size", ok=int(stats.get("files", 0)) <= HARD_MAX_FILES
                         and int(stats.get("lines", 0)) <= HARD_MAX_LINES,
                         detail=f"{stats.get('files', '?')} files, {stats.get('lines', '?')} "
@@ -781,10 +807,10 @@ class Reviewer:
                 rationale=str(imp.get("rationale") or ""),
                 subject_key=str(imp.get("subject_key") or rctx.fingerprint),
             )
-            meaningful_ok, why_not = validate_meaningful_improvement_diff(
-                PatchResult(changes_from_diff(diff), dict(job.patch or {}), diff),
-                cand,
+            imp_patch = review_patch or PatchResult(
+                changes_from_diff(diff), dict(job.patch or {}), diff
             )
+            meaningful_ok, why_not = validate_meaningful_improvement_diff(imp_patch, cand)
             checks.append(ReviewCheck(
                 name="meaningful",
                 ok=meaningful_ok,

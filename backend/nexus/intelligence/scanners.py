@@ -73,6 +73,7 @@ def _tail(step: StepResult, lines: int = 12) -> str:
 
 # =============================================================================== Python
 VENV = "/work/.nexus/venv"
+PYTEST_COLLECT_START = "__NEXUS_PYTEST_COLLECT_START__"
 
 
 def python_steps(project: PythonProject, run_tests: bool) -> list[ScanStep]:
@@ -127,7 +128,9 @@ def python_steps(project: PythonProject, run_tests: bool) -> list[ScanStep]:
         steps.append(ScanStep(
             f"pytest:{label}", PYTHON_IMAGE,
             f"cd {d} && {VENV}/bin/python -m pytest -q -p no:cacheprovider --no-header "
-            "--maxfail=20 2>&1", network=False, parser=parse_pytest, group=tests_group,
+            f"--maxfail=20 2>&1 && printf '\\n{PYTEST_COLLECT_START}\\n' "
+            f"&& {VENV}/bin/python -m pytest --collect-only -q -p no:cacheprovider "
+            "--no-header 2>&1", network=False, parser=parse_pytest, group=tests_group,
             needs=(tools_group,), unavailable=r"No module named ['\"]?pytest['\"]?\s*$"))
     return steps
 
@@ -213,6 +216,15 @@ def validate_step_output(
         if tool == "npm-audit" and "error" in parsed:
             return False, f"npm-audit error: {parsed.get('error')}", False
         return True, None, False
+    if tool == "pytest" and step.exit_code == 0 and PYTEST_COLLECT_START in script:
+        if PYTEST_COLLECT_START not in (step.stdout or ""):
+            return False, "pytest collection output missing from step output", False
+        from nexus.repair.test_validation import parse_pytest_collected_ids
+
+        collect_part = (step.stdout or "").split(PYTEST_COLLECT_START, 1)[1]
+        _, collect_err = parse_pytest_collected_ids(collect_part)
+        if collect_err:
+            return False, collect_err, False
     return True, None, False
 
 

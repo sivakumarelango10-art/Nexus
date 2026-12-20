@@ -109,6 +109,47 @@ class _Context:
     job_kind: str = "defect"
     improvement: dict[str, Any] | None = None
     allowed_paths: tuple[str, ...] = ()
+    baseline_collected_tests: tuple[str, ...] | None = None
+
+
+def _extract_collected_from_steps(
+    steps: Iterable[dict[str, Any]],
+    profile: dict[str, Any] | None = None,
+    *,
+    allow_empty_no_tests: bool = True,
+) -> list[str] | None:
+    """Return collected pytest node IDs from step logs, or ``None`` if unavailable."""
+    step_list = list(steps)
+    pytest_steps = [st for st in step_list if str(st.get("name") or "").startswith("pytest:")]
+    if not pytest_steps:
+        if allow_empty_no_tests:
+            py_list = (profile or {}).get("python") or []
+            if (
+                isinstance(py_list, list)
+                and py_list
+                and all(isinstance(p, dict) and not p.get("has_tests") for p in py_list)
+            ):
+                return []
+        return None
+    collected: list[str] = []
+    for st in pytest_steps:
+        if (
+            st.get("skipped")
+            or st.get("timed_out")
+            or st.get("cancelled")
+            or st.get("output_valid", True) is False
+        ):
+            return None
+        code = st.get("exit_code")
+        if code == 5:
+            continue
+        if code != 0:
+            return None
+        col = st.get("collected_tests")
+        if not isinstance(col, list):
+            return None
+        collected.extend(str(x) for x in col)
+    return list(dict.fromkeys(collected))
 
 
 def _slug(text: str) -> str:
@@ -201,12 +242,18 @@ def _load(db: Database, finding_id: int) -> tuple[_Context, int]:
         baseline = {x.fingerprint for x in siblings if x.confidence in FIXABLE}
         related = [x.path for x in siblings if x.path and x.confidence in FIXABLE
                    and x.path != f.path][:2]
+        base_col = _extract_collected_from_steps(
+            list(scan.steps or []),
+            scan.profile if isinstance(scan.profile, dict) else None,
+            allow_empty_no_tests=True,
+        )
         ctx = _Context(
             repo.full_name, repo.id, repo.default_branch, repo.is_private, repo.size_kb,
             FindingContext(f.tool, f.rule, f.severity, f.message, f.path, f.line),
             f.fingerprint, scan.head_sha, baseline,
             float((scan.summary or {}).get("coverage", 1.0)), list(dict.fromkeys(related)),
-            f.category)
+            f.category,
+            baseline_collected_tests=tuple(base_col) if base_col is not None else None)
         job = RepairJob(repository_id=repo.id, finding_id=f.id, base_sha=scan.head_sha)
         s.add(job)
         s.flush()
@@ -239,8 +286,14 @@ def _verify(settings: Settings, ctx: _Context, root: Path,
             sandbox: DockerSandbox | None, *,
             diff_hash: str = "",
             changed_paths: Iterable[str] | None = None,
+            baseline_root: Path | None = None,
             cancel_event: Any = None,
             should_cancel: Any = None) -> tuple[bool, dict[str, Any], str]:
+    from nexus.repair.test_validation import (
+        compare_collected_test_ids,
+        is_python_test_path,
+    )
+
     kw: dict[str, Any] = {}
     if cancel_event is not None and _accepts_kw(analyze_tree, "cancel_event"):
         kw["cancel_event"] = cancel_event
@@ -251,6 +304,34 @@ def _verify(settings: Settings, ctx: _Context, root: Path,
     introduced = sorted(after - ctx.baseline)
     also_fixed = sorted(ctx.baseline - after - {ctx.fingerprint})
     target_gone = ctx.fingerprint not in after
+
+    changed_list = [str(p) for p in changed_paths] if changed_paths is not None else None
+    py_test_changed = bool(changed_list and any(is_python_test_path(p) for p in changed_list))
+    pytest_collection: dict[str, Any] | None = None
+    col_reasons: list[str] = []
+    if py_test_changed:
+        candidate_ids = _extract_collected_from_steps(
+            analysis.steps, analysis.profile, allow_empty_no_tests=False
+        )
+        baseline_ids: list[str] | None = (
+            list(ctx.baseline_collected_tests)
+            if ctx.baseline_collected_tests is not None
+            else None
+        )
+        if baseline_ids is None and baseline_root is not None and baseline_root.is_dir():
+            base_analysis = analyze_tree(settings, baseline_root, deep=True, sandbox=sandbox, **kw)
+            baseline_ids = _extract_collected_from_steps(
+                base_analysis.steps, base_analysis.profile, allow_empty_no_tests=True
+            )
+        col_ok, col_reasons, pytest_collection = compare_collected_test_ids(
+            baseline_ids,
+            candidate_ids,
+            require_new_tests=(ctx.job_kind == "improvement" and ctx.category == "tests"),
+        )
+        if not col_ok:
+            log.info("pytest collection comparison failed for %s: %s",
+                     ctx.full_name, "; ".join(col_reasons[:3]))
+
     passed, evidence, problems = build_verification_evidence(
         profile=analysis.profile,
         steps=analysis.steps,
@@ -262,8 +343,12 @@ def _verify(settings: Settings, ctx: _Context, root: Path,
         coverage=analysis.coverage,
         baseline_coverage=ctx.baseline_coverage,
         secret_scan_meta=getattr(analysis, "secret_scan_meta", None),
-        changed_paths=changed_paths,
+        changed_paths=changed_list,
+        pytest_collection=pytest_collection,
     )
+    if col_reasons:
+        passed = False
+        problems = [*problems, *[r for r in col_reasons if r not in problems]]
     if introduced:
         msgs = [f"{f.tool} {f.rule} {f.path}:{f.line} {f.message[:120]}"
                 for f in analysis.findings if f.fingerprint in introduced][:5]
@@ -309,11 +394,14 @@ def context_to_dict(ctx: _Context) -> dict[str, Any]:
     }
     if ctx.improvement is not None:
         out["improvement"] = dict(ctx.improvement)
+    if ctx.baseline_collected_tests is not None:
+        out["baseline_collected_tests"] = list(ctx.baseline_collected_tests)
     return out
 
 
 def context_from_dict(data: dict[str, Any]) -> _Context:
     f = data["finding"]
+    raw_col = data.get("baseline_collected_tests")
     return _Context(str(data["full_name"]), int(data["repo_id"]), str(data["default_branch"]),
                     bool(data["private"]), int(data["size_kb"]),
                     FindingContext(f["tool"], f["rule"], f["severity"], f["message"],
@@ -323,7 +411,8 @@ def context_from_dict(data: dict[str, Any]) -> _Context:
                     str(data.get("category") or "lint"),
                     str(data.get("job_kind") or "defect"),
                     dict(data["improvement"]) if data.get("improvement") else None,
-                    tuple(str(p) for p in (data.get("allowed_paths") or ())))
+                    tuple(str(p) for p in (data.get("allowed_paths") or ())),
+                    tuple(str(x) for x in raw_col) if isinstance(raw_col, list) else None)
 
 
 def start_repair(db: Database, finding_id: int) -> tuple[_Context, int]:
@@ -369,6 +458,11 @@ async def start_improvement_job(
         siblings = list(s.scalars(select(ScanFinding).where(ScanFinding.scan_id == latest.id)))
         baseline = {x.fingerprint for x in siblings if x.confidence in FIXABLE}
         baseline_cov = float((latest.summary or {}).get("coverage", 1.0))
+        base_col = _extract_collected_from_steps(
+            list(latest.steps or []),
+            latest.profile if isinstance(latest.profile, dict) else None,
+            allow_empty_no_tests=True,
+        )
         repo_id = repo.id
         default_branch = repo.default_branch
         is_private = repo.is_private
@@ -450,6 +544,7 @@ async def start_improvement_job(
         job_kind="improvement",
         improvement=cand_dict,
         allowed_paths=candidate.scope_paths,
+        baseline_collected_tests=tuple(base_col) if base_col is not None else None,
     )
     return ctx, job_id, None
 
@@ -476,6 +571,11 @@ async def develop_patch(settings: Settings, db: Database, ctx: _Context, job_id:
     proposal = await propose_fix(router, job_dir, ctx.finding, ctx.full_name, ctx.private,
                                  ctx.related, feedback)
     patch = apply_edits(job_dir, proposal.edits)
+    from nexus.repair.test_validation import validate_python_test_patch
+
+    py_ok, py_reasons = validate_python_test_patch(patch, require_new_tests=False)
+    if not py_ok:
+        raise EditError("; ".join(py_reasons[:4]))
     risk = classify_changes(patch.changes)
     _update(db, job_id, status="verifying", diff=patch.diff, diff_hash=patch.diff_hash,
             patch=dict(patch.contents), provider=proposal.provider, model=proposal.model,
@@ -589,11 +689,12 @@ def verify_patch(settings: Settings, ctx: _Context, root: Path,
                  sandbox: DockerSandbox | None, *,
                  diff_hash: str = "",
                  changed_paths: Iterable[str] | None = None,
+                 baseline_root: Path | None = None,
                  cancel_event: Any = None,
                  should_cancel: Any = None) -> tuple[bool, dict[str, Any], str]:
     """Tester step: rescan the patched tree in the sandbox (see `_verify`)."""
     return _verify(settings, ctx, root, sandbox, diff_hash=diff_hash,
-                   changed_paths=changed_paths,
+                   changed_paths=changed_paths, baseline_root=baseline_root,
                    cancel_event=cancel_event, should_cancel=should_cancel)
 
 
@@ -876,7 +977,8 @@ async def repair_finding(settings: Settings, db: Database, finding_id: int, *,
                 return outcome
             passed, evidence, problems = await asyncio.to_thread(
                 verify_patch, settings, ctx, job_dir, sandbox, diff_hash=patch.diff_hash,
-                changed_paths=[c.path for c in patch.changes])
+                changed_paths=[c.path for c in patch.changes],
+                baseline_root=clone_path)
             if passed:
                 break
             feedback, patch = problems, None
@@ -947,6 +1049,7 @@ async def improve_repository(
                 sandbox,
                 diff_hash=patch.diff_hash,
                 changed_paths=[c.path for c in patch.changes],
+                baseline_root=clone_path,
             )
             if passed:
                 break

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import difflib
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +54,7 @@ class PatchResult:
     changes: list[FileChange]
     contents: dict[str, str]
     diff: str
+    originals: dict[str, str] = field(default_factory=dict)
 
     @property
     def diff_hash(self) -> str:
@@ -152,4 +153,5 @@ def apply_edits(root: Path, edits: list[Edit]) -> PatchResult:
         target.write_text(new, encoding="utf-8", newline="\n")
     if not changes:
         raise EditError("edits produced no change")
-    return PatchResult(changes, contents, render_diff(originals, contents))
+    changed_originals = {c.path: originals[c.path] for c in changes if c.path in originals}
+    return PatchResult(changes, contents, render_diff(originals, contents), changed_originals)

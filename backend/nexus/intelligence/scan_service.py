@@ -36,6 +36,7 @@ from nexus.intelligence.coverage import capped_health, coverage_of, coverage_rep
 from nexus.intelligence.findings import SEVERITIES, Finding, health_score
 from nexus.intelligence.profile import NodeProject, PythonProject, build_profile
 from nexus.intelligence.scanners import (
+    PYTEST_COLLECT_START,
     ScanStep,
     node_steps,
     python_steps,
@@ -294,11 +295,26 @@ def analyze_tree(settings: Settings, root: Path, deep: bool,
                     entry["parse_error"] = parse_err
                 if masked:
                     entry["command_flags_masked"] = True
+                project = st.name.split(":", 1)[-1]
+                project = "" if project == "." else project
+                if st.name.startswith("pytest:") and valid_out:
+                    if result.exit_code == 5:
+                        entry["collected_tests"] = []
+                        entry["collected_count"] = 0
+                    elif result.exit_code == 0 and PYTEST_COLLECT_START in (result.stdout or ""):
+                        from nexus.repair.test_validation import parse_pytest_collected_ids
+
+                        collect_part = (result.stdout or "").split(PYTEST_COLLECT_START, 1)[1]
+                        collected, collect_err = parse_pytest_collected_ids(collect_part, project)
+                        if collect_err:
+                            entry["output_valid"] = False
+                            entry["parse_error"] = collect_err
+                        else:
+                            entry["collected_tests"] = collected
+                            entry["collected_count"] = len(collected)
                 if cache_note:
                     entry["cache"] = cache_note
                 step_log.append(entry)
-                project = st.name.split(":", 1)[-1]
-                project = "" if project == "." else project
                 if st.parser:
                     findings += st.parser(result, project)
                 if st.required and not result.ok:

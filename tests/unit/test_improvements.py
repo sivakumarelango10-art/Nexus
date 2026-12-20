@@ -72,8 +72,16 @@ def _seed_clean_repo(db: Database, head: str, full_name: str = APP, repo_id: int
 
 def _clean_analyze_factory(tree_path: Path):
     def fake_analyze(_settings: object, root: Path, deep: bool, sandbox: object) -> Analysis:
+        from nexus.repair.test_validation import inspect_python_test_ast, is_python_test_path
+
         _ = (tree_path, deep, sandbox)
         now_iso = datetime.now(UTC).isoformat()
+        collected: list[str] = []
+        for p in sorted(root.rglob("*.py")):
+            rel = p.relative_to(root).as_posix()
+            if is_python_test_path(rel):
+                rep = inspect_python_test_ast(rel, p.read_text(encoding="utf-8"))
+                collected.extend(f"{rel}::{q}" for q in rep.discoverable)
         has_tests = any((root / "tests").glob("test_*.py")) if (root / "tests").is_dir() else False
         profile: dict[str, object] = {
             "python": [{
@@ -124,6 +132,8 @@ def _clean_analyze_factory(tree_path: Path):
                 "duration_s": 0.1,
                 "image": "python:3.12-slim-bookworm",
                 "analysis": True,
+                "collected_tests": collected,
+                "collected_count": len(collected),
             },
         ]
         if not has_tests:
