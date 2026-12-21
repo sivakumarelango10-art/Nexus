@@ -338,9 +338,11 @@ def test_email_channel_sends_through_smtp(tmp_path: Path, monkeypatch: pytest.Mo
                        dedupe_key="k", created_at=NOW, last_seen_at=NOW)
     receipt = channel.send(row)
     assert sent[0]["Subject"] == "NEXUS ERROR: Backup failed"
+    assert sent[0]["Message-ID"] and sent[0]["Message-ID"].startswith("<")
     assert "app-password" not in sent[0].as_string() and "o/r" in sent[0].get_content()
     # an SMTP 250 proves the hand-over to the server, not that the mail reached the inbox
     assert receipt is not None and "accepted" in receipt and "not confirmed" in receipt
+    assert sent[0]["Message-ID"] in receipt
 
 
 def test_telegram_network_timeout_is_temporary(tmp_path: Path,
@@ -636,6 +638,25 @@ def test_recovery_respects_catchup_window_stop_and_prevents_duplicates(tmp_path:
     assert stopped["action"] == "none"
     assert stopped["plan"]["missed_slots"][0]["blocked_reason"] == "emergency_stop"
     settings.stop_file.unlink()
+
+    # Fresh DB with STOP already active before the missed cycle is first reported:
+    stop_cfg, stop_db = make(
+        tmp_path / "stopped_first", NEXUS_CYCLE_TIME="02:00", NEXUS_CYCLE_GRACE_HOURS="6",
+        NEXUS_CYCLE_CATCHUP_HOURS="12", NEXUS_CYCLE_AUTO_RECOVER="true",
+    )
+    with stop_db.session() as s:
+        s.add(SystemState(key=cycle_mod.MONITOR_KEY, value=(slot - timedelta(hours=1)).isoformat()))
+    stop_cfg.stop_file.parent.mkdir(parents=True, exist_ok=True)
+    stop_cfg.stop_file.write_text("stop", encoding="utf-8")
+    stopped_first = asyncio.run(cycle_mod.recover_missed_cycles(
+        stop_db, stop_cfg, now=slot + timedelta(hours=8), runner=spy))
+    assert stopped_first["action"] == "none"
+    with stop_db.session() as s:
+        missed_note = s.scalars(select(Notification).where(
+            Notification.category == "cycle_missed")).one()
+        assert missed_note.severity == "WARNING"
+        assert "Emergency STOP is active" in (missed_note.message or "")
+        assert "runs a catch-up automatically" not in (missed_note.message or "")
 
     ran = asyncio.run(cycle_mod.recover_missed_cycles(
         db, settings, now=slot + timedelta(hours=8), runner=spy))

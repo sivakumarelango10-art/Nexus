@@ -259,13 +259,21 @@ def _check_missed(db: Database, settings: Settings, now: datetime,
         if covered or reported is not None:
             continue  # ran, interrupted, or this day was already reported (once per day)
         found["missed"] += 1
+        if settings.stop_file.exists():
+            tail = ("battery. Emergency STOP is active, so no automatic catch-up will run "
+                    "until STOP is cleared.")
+            sev = Severity.WARNING
+        elif settings.cycle_auto_recover:
+            tail = ("battery. NEXUS runs a catch-up automatically as soon as the PC is on, "
+                    "on mains power or charged, and online.")
+            sev = Severity.ERROR
+        else:
+            tail = "battery. Automatic catch-up is off: run `uv run nexus cycle` to catch up."
+            sev = Severity.ERROR
         notify(db, settings, Event(
-            Category.CYCLE_MISSED, Severity.ERROR, "Scheduled cycle did not run",
+            Category.CYCLE_MISSED, sev, "Scheduled cycle did not run",
             f"No cycle started between {fmt_ist(local)} and {fmt_ist(local + grace, date=False)}"
-            ". Usual causes: the PC was off or asleep, you were signed out, or it was on "
-            + ("battery. NEXUS runs a catch-up automatically as soon as the PC is on, on mains "
-               "power or charged, and online." if settings.cycle_auto_recover else
-               "battery. Automatic catch-up is off: run `uv run nexus cycle` to catch up."),
+            f". Usual causes: the PC was off or asleep, you were signed out, or it was on {tail}",
             source="scheduler", dedupe_key=key,
             dedupe_minutes=60 * 24 * 30, quiet_if_acknowledged=True))
 
