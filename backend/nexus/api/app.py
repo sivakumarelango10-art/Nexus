@@ -663,7 +663,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
     def list_approvals(status: str | None = Query(default=None, max_length=10),
                        limit: int = Query(default=50, ge=1, le=200)) -> list[dict[str, Any]]:
         rows = approval_store.list_approvals(database, status, limit)
-        jobs = [r["subject_id"] for r in rows if r["kind"] in ("open_pr", "merge")
+        jobs = [r["subject_id"] for r in rows if r["kind"] in ("branch_push", "open_pr", "merge")
                 and r["subject_id"]]
         with database.session() as s:
             diffs = {j.id: (j.diff or "")[:20_000] for j in s.scalars(

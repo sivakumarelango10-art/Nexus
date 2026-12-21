@@ -243,6 +243,10 @@ def claim_atomic(
     """
     if not pin:
         return None
+    if kind == "branch_push" and subject_id is not None and (
+        not branch or commit_sha is not None or not parent_sha or not base_sha or not diff_hash
+    ):
+        return None
     if kind in ("open_pr", "merge") and subject_id is not None and (
         not branch or not commit_sha or not parent_sha or not base_sha or not diff_hash
     ):
@@ -349,7 +353,7 @@ def claim_atomic(
                 policy_snapshot=intent_policy_snapshot or {},
                 payload=intent_payload or {},
             ))
-            if job_id is not None and kind in ("open_pr", "merge"):
+            if job_id is not None and kind in ("branch_push", "open_pr", "merge"):
                 jr = s.get(RepairJob, job_id)
                 if jr is not None:
                     jr.last_operation_id = intent_operation_id

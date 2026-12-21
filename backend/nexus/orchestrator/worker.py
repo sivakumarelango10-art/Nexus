@@ -311,7 +311,17 @@ async def h_approval(sv: Services, job: ClaimedJob) -> dict[str, Any]:
     if row["status"] != "approved":
         return {"status": "skipped", "reason": f"approval is {row['status']}"}
     try:
-        if row["kind"] == "open_pr":
+        if row["kind"] == "branch_push":
+            out = await push_feature_branch(
+                sv.settings,
+                sv.db,
+                int(row["subject_id"]),
+                writer=await sv.writer(),
+                reader=await sv.reader(),
+                approval_id=approval_id,
+            )
+            result, ok = out.to_dict(), out.status == "branch_pushed"
+        elif row["kind"] == "open_pr":
             subj_id = int(row["subject_id"])
             writer, reader = await sv.writer(), await sv.reader()
             # Ensure a verified feature branch exists before opening PR if approved directly
@@ -359,7 +369,6 @@ async def h_approval(sv: Services, job: ClaimedJob) -> dict[str, Any]:
             with contextlib.suppress(approvals.ApprovalError):
                 approvals.mark_executed(sv.db, approval_id, error=f"refused by policy: {exc}")
         raise
-    _ = push_feature_branch
     return {"approval_id": approval_id, "kind": row["kind"], "ok": ok, **result}
 
 
