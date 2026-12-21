@@ -20,6 +20,7 @@ class AIRequest:
     temperature: float = 0.2
     json_mode: bool = False
     timeout_s: float = 120.0
+    exclude_models: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

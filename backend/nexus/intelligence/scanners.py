@@ -70,11 +70,40 @@ _NETWORK = re.compile(r"ETIMEDOUT|ECONNRESET|EAI_AGAIN|ENOTFOUND|socket hang up|
                       r"Read timed out|Temporary failure in name resolution", re.IGNORECASE)
 
 
+_FAIL_SIGNAL = re.compile(
+    r"^\s*(?:not ok\b|FAIL\b|✖|×|AssertionError\b|TypeError\b|ReferenceError\b|SyntaxError\b|"
+    r"Error:|error:|expected\b|actual\b|code:\s*['\"]ERR_|failureType:|# fail\b)",
+    re.IGNORECASE,
+)
+
+
 def _tail(step: StepResult, lines: int = 12) -> str:
     """The end of a step's output without progress/warning chatter, newest last."""
     text = [ln for ln in (step.stdout + "\n" + step.stderr).strip().splitlines()
             if ln.strip() and not _NOISE.match(ln)]
     return " | ".join(text[-lines:])
+
+
+def _test_failure_excerpt(step: StepResult, max_lines: int = 16) -> str:
+    """Prefer failing test names and assertion details over TAP summary noise."""
+    lines = [ln.strip() for ln in (step.stdout + "\n" + step.stderr).splitlines()
+             if ln.strip() and not _NOISE.match(ln)]
+    picked: list[str] = []
+    seen: set[int] = set()
+    for idx, ln in enumerate(lines):
+        if _FAIL_SIGNAL.search(ln):
+            for pos in range(idx, min(len(lines), idx + 3)):
+                if pos not in seen:
+                    seen.add(pos)
+                    picked.append(lines[pos])
+        if len(picked) >= max_lines:
+            break
+    if not picked:
+        return " | ".join(lines[-max_lines:])
+    for ln in lines[-4:]:
+        if ln not in picked and len(picked) < max_lines + 4:
+            picked.append(ln)
+    return " | ".join(picked[:max_lines])
 
 
 # =============================================================================== Python
@@ -323,7 +352,8 @@ def parse_pytest(step: StepResult, project: str) -> list[Finding]:
             Finding("pytest", "test-failure", "high", "probable", "test", _msg(summary),
                     project or None)]
     return [Finding("pytest", f"exit-{step.exit_code}", "medium", "probable", "test",
-                    _msg(f"pytest could not run the suite: {summary}"), project or None)]
+                    _msg(f"pytest could not run the suite: {summary}", limit=500),
+                    project or None)]
 
 
 # ================================================================================= Node
@@ -537,13 +567,14 @@ _NEEDS_SERVICE = re.compile(
 def parse_node_test(step: StepResult, project: str) -> list[Finding]:
     if step.ok:
         return []
+    excerpt = _test_failure_excerpt(step)
     if not step.timed_out and _NEEDS_SERVICE.search(step.stdout + step.stderr):
         return [Finding("node-test", "needs-external-service", "info", "info", "environment",
                         _msg("tests need a database or network service the offline sandbox "
-                             f"does not provide: {_tail(step)}"), project or None)]
+                             f"does not provide: {excerpt}", limit=600), project or None)]
     rule = "timeout" if step.timed_out else "test-failure"
     return [Finding("node-test", rule, "high", "probable", "test",
-                    _msg(f"test script failed (offline sandbox): {_tail(step)}"),
+                    _msg(f"test script failed (offline sandbox): {excerpt}", limit=600),
                     project or None)]
 
 
@@ -551,7 +582,8 @@ def parse_node_build(step: StepResult, project: str) -> list[Finding]:
     if step.ok:
         return []
     return [Finding("node-build", "build-failure", "high", "probable", "build",
-                    _msg(f"build failed in offline sandbox: {_tail(step)}"), project or None)]
+                    _msg(f"build failed in offline sandbox: {_tail(step)}", limit=500),
+                    project or None)]
 
 
 # ================================================================================= Java

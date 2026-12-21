@@ -449,7 +449,7 @@ async def test_reviewer_blocks_a_fix_that_silences_a_warning(
         tmp_path: Path, db: Database, monkeypatch: pytest.MonkeyPatch) -> None:
     silenced = {"explanation": "fixed", "edits": [{
         "path": "calc.py", "search": "/ len(values) + 1", "replace": "/ len(values)  # noqa"}]}
-    goal, remote, _, _ = await run_repair(tmp_path, db, monkeypatch, [silenced, APPROVE])
+    goal, remote, _, _ = await run_repair(tmp_path, db, monkeypatch, [silenced])
     assert goal_row(db, goal).summary["result"] == "blocked"
     assert remote.writes() == []
     with db.session() as s:

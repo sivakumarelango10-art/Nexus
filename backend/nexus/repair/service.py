@@ -332,6 +332,15 @@ def _verify(settings: Settings, ctx: _Context, root: Path,
             log.info("pytest collection comparison failed for %s: %s",
                      ctx.full_name, "; ".join(col_reasons[:3]))
 
+    # Track test failures separately from pre-existing baseline failures.
+    test_after = {
+        f.fingerprint: f for f in analysis.findings
+        if f.confidence in FIXABLE and f.category == "test"
+    }
+    test_after_fps = set(test_after)
+    new_test_fps = sorted(test_after_fps - ctx.baseline)
+    preexisting_test_fps = sorted(test_after_fps & ctx.baseline)
+
     passed, evidence, problems = build_verification_evidence(
         profile=analysis.profile,
         steps=analysis.steps,
@@ -346,13 +355,31 @@ def _verify(settings: Settings, ctx: _Context, root: Path,
         changed_paths=changed_list,
         pytest_collection=pytest_collection,
     )
+    if test_after_fps or preexisting_test_fps:
+        evidence["test_comparison"] = {
+            "new_failures": [
+                f"{test_after[fp].tool} {test_after[fp].path or '-'}: "
+                f"{test_after[fp].message[:450]}"
+                for fp in new_test_fps[:8]
+            ],
+            "preexisting_failures": [
+                f"{test_after[fp].tool} {test_after[fp].path or '-'}: "
+                f"{test_after[fp].message[:200]}"
+                for fp in preexisting_test_fps[:8]
+            ],
+        }
     if col_reasons:
         passed = False
         problems = [*problems, *[r for r in col_reasons if r not in problems]]
     if introduced:
-        msgs = [f"{f.tool} {f.rule} {f.path}:{f.line} {f.message[:120]}"
-                for f in analysis.findings if f.fingerprint in introduced][:5]
+        msgs = [f"{f.tool} {f.rule} {f.path}:{f.line} {f.message[:450]}"
+                for f in analysis.findings if f.fingerprint in introduced][:8]
         problems = [*problems, "new problems introduced: " + "; ".join(msgs)]
+    if preexisting_test_fps:
+        problems = [
+            *problems,
+            f"pre-existing test failure(s) unchanged from baseline: {len(preexisting_test_fps)}",
+        ]
     return passed, evidence, "; ".join(dict.fromkeys(problems))
 
 
@@ -972,6 +999,8 @@ async def route_proposal(settings: Settings, db: Database, ctx: _Context, findin
                      "category": ctx.category,
                      "benefit": (ctx.improvement or {}).get("expected_benefit"),
                      "branch": pushed.branch, "commit_sha": pushed.head_sha,
+                     "branch_url": f"https://github.com/{ctx.full_name}/tree/{pushed.branch}",
+                     "commit_url": f"https://github.com/{ctx.full_name}/commit/{pushed.head_sha}",
                      "diff_hash": job.diff_hash,
                      "files": files, "lines": lines,
                      "why": decision.reasons, "explanation": explanation[:1000]}))
@@ -980,7 +1009,12 @@ async def route_proposal(settings: Settings, db: Database, ctx: _Context, findin
         outcome.branch = pushed.branch
         outcome.head_sha = pushed.head_sha
         why = decision.reasons[1:][-3:] or decision.reasons[:1]
-        outcome.reasons = [f"approval #{approval_id} requested: " + "; ".join(why)]
+        outcome.reasons = [
+            f"approval #{approval_id} requested for branch {pushed.branch} at "
+            f"{pushed.head_sha[:12]} "
+            f"(https://github.com/{ctx.full_name}/commit/{pushed.head_sha}): "
+            + "; ".join(why)
+        ]
         return outcome
     return await open_approved_pr(settings, db, job_id, writer=writer, reader=reader)
 
@@ -1519,8 +1553,11 @@ async def push_feature_branch(
             job_row.last_operation_id = operation_id
     outcome.status = "branch_pushed"
     outcome.head_sha = commit.sha
+    commit_url = f"https://github.com/{full}/commit/{commit.sha}"
+    branch_url = f"https://github.com/{full}/tree/{branch}"
     outcome.reasons = [
-        f"pushed and remotely verified branch {branch} at {commit.sha[:12]}"
+        f"pushed and remotely verified branch {branch} at {commit.sha[:12]} "
+        f"({commit_url}, {branch_url})"
     ]
     return outcome
 

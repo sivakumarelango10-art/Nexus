@@ -221,7 +221,10 @@ class AIRouter:
         tried: set[tuple[str, str]] = set()
         outage_counts: dict[tuple[str, str], int] = {}
         unavailable_models: set[tuple[str, str]] = set()
-        for cand in self.candidates(safe, repo):
+        excluded = frozenset(m for m in safe.exclude_models if m)
+        deferred: list[tuple[Candidate, str]] = []
+        all_candidates = self.candidates(safe, repo)
+        for cand in all_candidates:
             provider = cand.provider
             if not self.usable(provider):
                 continue
@@ -233,42 +236,70 @@ class AIRouter:
                         provider.name, "?", provider.quota_group, False,
                         self._discovery_errors.get(provider.quota_group, "no suitable model")))
                 continue
-            model_key = (provider.name, model)
-            if model_key in unavailable_models or outage_counts.get(model_key, 0) >= 2:
+            if model in excluded:
+                deferred.append((cand, model))
                 continue
-            if (provider.quota_group, model) in tried:
+            response = await self._try_candidate(
+                safe, provider, model, tried, outage_counts, unavailable_models, failure
+            )
+            if response is not None:
+                return response
+        for cand, model in deferred:
+            provider = cand.provider
+            if not self.usable(provider):
                 continue
-            tried.add((provider.quota_group, model))
-            try:
-                response = await provider.generate(safe, model)
-            except ProviderError as exc:
-                failure.attempts.append(RouteAttempt(provider.name, model, provider.quota_group,
-                                                     False, str(exc)))
-                self.quota.record(provider.name, model, provider.quota_group, request.task,
-                                  False, error=exc)
-                if exc.status == 429:
-                    self.rate_limited(provider, exc.retry_after_s)
-                elif exc.status in (401, 403):
-                    self.quota.cooldown(provider.quota_group, 3600)
-                elif exc.status == 404:
-                    unavailable_models.add(model_key)
-                elif exc.retryable:  # timeout, network error, 5xx: the provider is unwell
-                    outage_counts[model_key] = outage_counts.get(model_key, 0) + 1
-                    self._outage(provider)
-                continue
-            if not response.text.strip():
-                empty_err = ProviderError(provider.name, "empty text", retryable=False)
-                failure.attempts.append(RouteAttempt(provider.name, model, provider.quota_group,
-                                                     False, "empty text"))
-                self.quota.record(provider.name, model, provider.quota_group, request.task,
-                                  False, response=response, error=empty_err)
-                continue
-            self.quota.record(provider.name, model, provider.quota_group, request.task, True,
-                              response=response)
-            self.quota.success(provider.quota_group)
-            self.quota.success(f"provider:{provider.name}")
-            return response
+            response = await self._try_candidate(
+                safe, provider, model, tried, outage_counts, unavailable_models, failure
+            )
+            if response is not None:
+                return response
         raise failure
+
+    async def _try_candidate(
+        self,
+        safe: AIRequest,
+        provider: Provider,
+        model: str,
+        tried: set[tuple[str, str]],
+        outage_counts: dict[tuple[str, str], int],
+        unavailable_models: set[tuple[str, str]],
+        failure: RoutingFailure,
+    ) -> AIResponse | None:
+        model_key = (provider.name, model)
+        if model_key in unavailable_models or outage_counts.get(model_key, 0) >= 2:
+            return None
+        if (provider.quota_group, model) in tried:
+            return None
+        tried.add((provider.quota_group, model))
+        try:
+            response = await provider.generate(safe, model)
+        except ProviderError as exc:
+            failure.attempts.append(RouteAttempt(provider.name, model, provider.quota_group,
+                                                 False, str(exc)))
+            self.quota.record(provider.name, model, provider.quota_group, safe.task,
+                              False, error=exc)
+            if exc.status == 429:
+                self.rate_limited(provider, exc.retry_after_s)
+            elif exc.status in (401, 403):
+                self.quota.cooldown(provider.quota_group, 3600)
+            elif exc.status == 404:
+                unavailable_models.add(model_key)
+            elif exc.retryable:  # timeout, network error, 5xx: the provider is unwell
+                outage_counts[model_key] = outage_counts.get(model_key, 0) + 1
+                self._outage(provider)
+            return None
+        if not response.text.strip():
+            empty_err = ProviderError(provider.name, "empty text", retryable=False)
+            failure.attempts.append(RouteAttempt(provider.name, model, provider.quota_group,
+                                                 False, "empty text"))
+            self.quota.record(provider.name, model, provider.quota_group, safe.task,
+                              False, response=response, error=empty_err)
+            return None
+        self.quota.record(provider.name, model, provider.quota_group, safe.task, True,
+                          response=response)
+        self.quota.success(provider.quota_group)
+        self.quota.success(f"provider:{provider.name}")
+        return response
 
     def _outage(self, provider: Provider) -> None:
         if self.quota.failure(provider.quota_group):
