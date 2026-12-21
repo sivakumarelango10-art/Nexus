@@ -660,3 +660,96 @@ def test_write_policy_still_rejects_unapproved_medium_push_directly(
         REPO, category="lint", risk_tier="medium", files=1, lines=2
     )
     assert dec.permission == "approval"
+
+
+@pytest.mark.anyio
+async def test_oversized_low_risk_patch_cannot_bypass_max_lines_via_writer(
+    tmp_path: Path, db: Database
+) -> None:
+    old_py = "def base() -> int:\n    return 0\n"
+    extra_lines = "".join(f"def f_{i}() -> int:\n    return {i}\n" for i in range(31))
+    new_py = old_py + extra_lines  # 62 added lines on a plain .py file (> max_lines=60)
+    remote = FakeRemote()
+    base = remote.add_repo(REPO, {"src/helper.py": old_py})
+    _seed_eslint_job(db, base)
+    settings = _enable_mode3(tmp_path, db, max_risk="low")
+    branch = "nexus/fix/oversized-low-risk"
+    remote.repos[REPO].refs[branch] = base
+    writes_before = len(remote.writes())
+
+    async with writer_for(remote, settings, db) as w:
+        with pytest.raises(PolicyViolation, match="max_lines=60"):
+            await w.commit_files(
+                REPO,
+                branch,
+                "main",
+                base,
+                {"src/helper.py": new_py},
+                "oversized low-risk bypass attempt",
+            )
+    assert len(remote.writes()) == writes_before
+    assert remote.repos[REPO].refs[branch] == base
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "mismatch_field",
+    ["repository", "subject_id", "branch", "base_sha", "parent_sha", "diff_hash"],
+)
+async def test_branch_push_approval_rejects_every_pinned_field_mismatch(
+    tmp_path: Path, db: Database, mismatch_field: str
+) -> None:
+    remote = FakeRemote()
+    base = remote.add_repo(REPO, {"apps/api/eslint.config.mjs": ESLINT_OLD})
+    job_id, _, diff_hash = _seed_eslint_job(db, base)
+    _enable_mode3(tmp_path, db, max_risk="low")
+    branch = "nexus/fix/outside-tsconfig-pin"
+    other_repo = f"{OWNER}/other-repo"
+    other_sha = "a" * 40
+    other_hash = "b" * 64
+
+    req_kwargs: dict[str, Any] = {
+        "kind": "branch_push",
+        "repository": REPO,
+        "pin": diff_hash,
+        "subject_id": job_id,
+        "branch": branch,
+        "commit_sha": None,
+        "parent_sha": base,
+        "base_sha": base,
+        "diff_hash": diff_hash,
+        "risk_tier": "medium",
+        "title": f"Pin test {mismatch_field}",
+    }
+    ap_id, _ = approvals.request(db, ApprovalRequest(**req_kwargs), "repair")
+    approvals.decide(db, ap_id, "approve", "owner", f"Pin mismatch test {mismatch_field}")
+
+    claim_kwargs: dict[str, Any] = {
+        "kind": "branch_push",
+        "repository": REPO,
+        "pin": diff_hash,
+        "subject_id": job_id,
+        "branch": branch,
+        "commit_sha": None,
+        "parent_sha": base,
+        "base_sha": base,
+        "diff_hash": diff_hash,
+    }
+    if mismatch_field == "repository":
+        claim_kwargs["repository"] = other_repo
+    elif mismatch_field == "subject_id":
+        claim_kwargs["subject_id"] = job_id + 999
+    elif mismatch_field == "branch":
+        claim_kwargs["branch"] = "nexus/fix/different-branch"
+    elif mismatch_field == "base_sha":
+        claim_kwargs["base_sha"] = other_sha
+    elif mismatch_field == "parent_sha":
+        claim_kwargs["parent_sha"] = other_sha
+    elif mismatch_field == "diff_hash":
+        claim_kwargs["diff_hash"] = other_hash
+        claim_kwargs["pin"] = other_hash
+
+    assert approvals.claim_atomic(db, ap_id, **claim_kwargs) is None
+    ap_after = approvals.get(db, ap_id)
+    assert ap_after is not None and ap_after["status"] == "approved"
+

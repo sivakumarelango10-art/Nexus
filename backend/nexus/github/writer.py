@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import difflib
 import logging
 import re
 from dataclasses import dataclass
@@ -295,45 +296,6 @@ class GitHubWriter:
             and full_name.lower() == self.policy.settings.fixture_full_name.lower()
         )
         daily = branch == default_branch and self._is_daily_log(full_name)
-        if not fresh and not daily and not fixture_default:
-            path_risk = classify_changes([
-                FileChange(path=p, deleted=(c is None)) for p, c in files.items()
-            ])
-            if path_risk.tier == "critical":
-                raise PolicyViolation(
-                    f"critical-risk commit on {full_name} is prohibited: "
-                    + "; ".join(path_risk.reasons)
-                )
-            pol = self.policy.autonomy.effective(full_name)
-            exceeds_limit = (
-                TIERS.index(path_risk.tier) > TIERS.index(pol.max_risk)
-                or len(files) > pol.max_files
-            )
-            if (
-                claimed_approval_id is not None
-                or exceeds_limit
-                or pol.operations["branch_push"].permission == "approval"
-            ):
-                eff_pin = pin or diff_hash
-                if not eff_pin or claimed_approval_id is None:
-                    raise PolicyViolation(
-                        f"branch_push commit on {full_name} exceeds automatic limits "
-                        f"(risk={path_risk.tier}, max_risk={pol.max_risk}, "
-                        f"files={len(files)}, max_files={pol.max_files}); "
-                        "an atomically claimed branch_push approval is required"
-                    )
-                self.policy.check_operation(
-                    "branch_push",
-                    full_name,
-                    eff_pin,
-                    branch=branch,
-                    commit_sha=None,
-                    parent_sha=parent_sha or expected_head,
-                    base_sha=base_sha or expected_head,
-                    diff_hash=diff_hash or eff_pin,
-                    claimed_approval_id=claimed_approval_id,
-                    require_claimed_approval=True,
-                )
         if daily:
             for path, content in files.items():
                 if content is None or not DAILY_LOG_PATH.match(path):
@@ -352,6 +314,87 @@ class GitHubWriter:
         current = await self.ref_sha(full_name, branch)
         if current != expected_head:
             raise PolicyViolation(f"{branch} moved ({current} != {expected_head}); not committing")
+        if not fresh and not daily and not fixture_default:
+            changes: list[FileChange] = []
+            for path, content in sorted(files.items()):
+                old_text: str | None = None
+                try:
+                    old_data = await self._call(
+                        "GET", f"{repo}/contents/{quote(path, safe='/')}?ref={quote(expected_head)}"
+                    )
+                    if isinstance(old_data, dict) and old_data.get("encoding") == "base64":
+                        old_text = base64.b64decode(str(old_data.get("content", ""))).decode(
+                            "utf-8"
+                        )
+                except GitHubError as exc:
+                    if exc.status != 404:
+                        raise
+                except (ValueError, UnicodeDecodeError):
+                    old_text = None
+                if content is None:
+                    removed = (
+                        len(old_text.replace("\r\n", "\n").splitlines())
+                        if old_text is not None
+                        else 1
+                    )
+                    changes.append(FileChange(path=path, added=0, removed=removed, deleted=True))
+                elif old_text is None:
+                    added = len(content.replace("\r\n", "\n").splitlines())
+                    changes.append(FileChange(path=path, added=added, removed=0, created=True))
+                else:
+                    diff_lines = list(
+                        difflib.unified_diff(
+                            old_text.replace("\r\n", "\n").splitlines(keepends=True),
+                            content.replace("\r\n", "\n").splitlines(keepends=True),
+                            n=0,
+                        )
+                    )
+                    added = sum(
+                        1 for ln in diff_lines if ln.startswith("+") and not ln.startswith("+++")
+                    )
+                    removed = sum(
+                        1 for ln in diff_lines if ln.startswith("-") and not ln.startswith("---")
+                    )
+                    changes.append(FileChange(path=path, added=added, removed=removed))
+            change_risk = classify_changes(changes)
+            if change_risk.tier == "critical":
+                raise PolicyViolation(
+                    f"critical-risk commit on {full_name} is prohibited: "
+                    + "; ".join(change_risk.reasons)
+                )
+            total_lines = sum(c.added + c.removed for c in changes)
+            pol = self.policy.autonomy.effective(full_name)
+            exceeds_limit = (
+                TIERS.index(change_risk.tier) > TIERS.index(pol.max_risk)
+                or len(files) > pol.max_files
+                or total_lines > pol.max_lines
+            )
+            if (
+                claimed_approval_id is not None
+                or exceeds_limit
+                or pol.operations["branch_push"].permission == "approval"
+            ):
+                eff_pin = pin or diff_hash
+                if not eff_pin or claimed_approval_id is None:
+                    raise PolicyViolation(
+                        f"branch_push commit on {full_name} exceeds automatic limits "
+                        f"(risk={change_risk.tier}, max_risk={pol.max_risk}, "
+                        f"files={len(files)}, max_files={pol.max_files}, "
+                        f"lines={total_lines}, max_lines={pol.max_lines}); "
+                        "an atomically claimed branch_push approval is required"
+                    )
+                self.policy.check_operation(
+                    "branch_push",
+                    full_name,
+                    eff_pin,
+                    branch=branch,
+                    commit_sha=None,
+                    parent_sha=parent_sha or expected_head,
+                    base_sha=base_sha or expected_head,
+                    diff_hash=diff_hash or eff_pin,
+                    claimed_approval_id=claimed_approval_id,
+                    require_claimed_approval=True,
+                )
         base_commit = await self._call("GET", f"{repo}/git/commits/{expected_head}", retries=3)
         entries: list[dict[str, Any]] = []
         for path, content in sorted(files.items()):
