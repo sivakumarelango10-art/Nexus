@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
@@ -753,3 +755,137 @@ async def test_branch_push_approval_rejects_every_pinned_field_mismatch(
     ap_after = approvals.get(db, ap_id)
     assert ap_after is not None and ap_after["status"] == "approved"
 
+
+@pytest.mark.anyio
+async def test_writer_fails_closed_on_unsupported_existing_file_encoding(
+    tmp_path: Path, db: Database
+) -> None:
+    remote = FakeRemote()
+    base = remote.add_repo(REPO, {"src/large.py": "x = 1\n"})
+    _seed_eslint_job(db, base)
+    settings = _enable_mode3(tmp_path, db, max_risk="low")
+    branch = "nexus/fix/unsupported-encoding"
+    remote.repos[REPO].refs[branch] = base
+    remote.inject.append(
+        (
+            "GET",
+            rf"/repos/{REPO}/contents/src/large\.py$",
+            httpx.Response(200, json={"type": "file", "encoding": "none", "content": ""}),
+        )
+    )
+    writes_before = len(remote.writes())
+
+    async with writer_for(remote, settings, db) as w:
+        with pytest.raises(PolicyViolation, match="unsupported contents response or encoding"):
+            await w.commit_files(
+                REPO,
+                branch,
+                "main",
+                base,
+                {"src/large.py": "x = 2\n"},
+                "update large file",
+            )
+    assert len(remote.writes()) == writes_before
+    assert remote.repos[REPO].refs[branch] == base
+
+
+@pytest.mark.anyio
+async def test_writer_fails_closed_on_existing_file_unicode_decode_error(
+    tmp_path: Path, db: Database
+) -> None:
+    remote = FakeRemote()
+    base = remote.add_repo(REPO, {"src/raw.py": "x = 1\n"})
+    _seed_eslint_job(db, base)
+    settings = _enable_mode3(tmp_path, db, max_risk="low")
+    branch = "nexus/fix/bad-utf8"
+    remote.repos[REPO].refs[branch] = base
+    bad_b64 = base64.b64encode(b"\xff\xfe\x80\x81").decode("ascii")
+    remote.inject.append(
+        (
+            "GET",
+            rf"/repos/{REPO}/contents/src/raw\.py$",
+            httpx.Response(200, json={"type": "file", "encoding": "base64", "content": bad_b64}),
+        )
+    )
+    writes_before = len(remote.writes())
+
+    async with writer_for(remote, settings, db) as w:
+        with pytest.raises(PolicyViolation, match="unreadable or non-UTF-8 content"):
+            await w.commit_files(
+                REPO,
+                branch,
+                "main",
+                base,
+                {"src/raw.py": "x = 2\n"},
+                "update non-utf8 file",
+            )
+    assert len(remote.writes()) == writes_before
+    assert remote.repos[REPO].refs[branch] == base
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("payload", "err_match"),
+    [
+        ({"type": "file", "encoding": "none", "content": ""}, "unsupported contents response"),
+        (
+            {
+                "type": "file",
+                "encoding": "base64",
+                "content": base64.b64encode(b"\xff\xfe").decode("ascii"),
+            },
+            "unreadable or non-UTF-8 content",
+        ),
+    ],
+)
+async def test_writer_fails_closed_on_deleting_unreadable_existing_file(
+    tmp_path: Path, db: Database, payload: dict[str, str], err_match: str
+) -> None:
+    remote = FakeRemote()
+    base = remote.add_repo(REPO, {"src/blob.py": "x = 1\n"})
+    _seed_eslint_job(db, base)
+    settings = _enable_mode3(tmp_path, db, max_risk="low")
+    branch = "nexus/fix/delete-unreadable"
+    remote.repos[REPO].refs[branch] = base
+    remote.inject.append(
+        ("GET", rf"/repos/{REPO}/contents/src/blob\.py$", httpx.Response(200, json=payload))
+    )
+    writes_before = len(remote.writes())
+
+    async with writer_for(remote, settings, db) as w:
+        with pytest.raises(PolicyViolation, match=err_match):
+            await w.commit_files(
+                REPO,
+                branch,
+                "main",
+                base,
+                {"src/blob.py": None},
+                "delete unreadable file",
+            )
+    assert len(remote.writes()) == writes_before
+    assert remote.repos[REPO].refs[branch] == base
+
+
+@pytest.mark.anyio
+async def test_writer_allows_genuine_404_new_file_when_within_policy(
+    tmp_path: Path, db: Database
+) -> None:
+    remote = FakeRemote()
+    base = remote.add_repo(REPO, {"src/existing.py": "def ok() -> int:\n    return 1\n"})
+    _seed_eslint_job(db, base)
+    settings = _enable_mode3(tmp_path, db, max_risk="low")
+    branch = "nexus/fix/new-file-404"
+    remote.repos[REPO].refs[branch] = base
+
+    new_content = "def helper() -> int:\n    return 42\n"
+    async with writer_for(remote, settings, db) as w:
+        commit = await w.commit_files(
+            REPO,
+            branch,
+            "main",
+            base,
+            {"src/new_helper.py": new_content},
+            "add small low-risk helper",
+        )
+    assert remote.repos[REPO].refs[branch] == commit.sha
+    assert remote.files_at(REPO, branch)["src/new_helper.py"] == new_content

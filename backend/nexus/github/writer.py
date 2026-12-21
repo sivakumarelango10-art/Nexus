@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import difflib
 import logging
 import re
@@ -317,31 +318,53 @@ class GitHubWriter:
         if not fresh and not daily and not fixture_default:
             changes: list[FileChange] = []
             for path, content in sorted(files.items()):
+                exists = True
                 old_text: str | None = None
                 try:
                     old_data = await self._call(
                         "GET", f"{repo}/contents/{quote(path, safe='/')}?ref={quote(expected_head)}"
                     )
-                    if isinstance(old_data, dict) and old_data.get("encoding") == "base64":
-                        old_text = base64.b64decode(str(old_data.get("content", ""))).decode(
-                            "utf-8"
-                        )
                 except GitHubError as exc:
-                    if exc.status != 404:
+                    if exc.status == 404:
+                        exists = False
+                    else:
                         raise
-                except (ValueError, UnicodeDecodeError):
-                    old_text = None
+                else:
+                    if (
+                        not isinstance(old_data, dict)
+                        or old_data.get("encoding") != "base64"
+                        or not isinstance(old_data.get("content"), str)
+                    ):
+                        raise PolicyViolation(
+                            f"cannot safely measure change size for existing file {path!r}: "
+                            "unsupported contents response or encoding"
+                        )
+                    raw_b64 = "".join(old_data["content"].split())
+                    try:
+                        old_text = base64.b64decode(raw_b64, validate=True).decode(
+                            "utf-8", errors="strict"
+                        )
+                    except (ValueError, binascii.Error, UnicodeDecodeError) as exc:
+                        raise PolicyViolation(
+                            f"cannot safely measure change size for existing file {path!r}: "
+                            "unreadable or non-UTF-8 content"
+                        ) from exc
                 if content is None:
                     removed = (
                         len(old_text.replace("\r\n", "\n").splitlines())
-                        if old_text is not None
-                        else 1
+                        if exists and old_text is not None
+                        else 0
                     )
                     changes.append(FileChange(path=path, added=0, removed=removed, deleted=True))
-                elif old_text is None:
+                elif not exists:
                     added = len(content.replace("\r\n", "\n").splitlines())
                     changes.append(FileChange(path=path, added=added, removed=0, created=True))
                 else:
+                    if old_text is None:
+                        raise PolicyViolation(
+                            f"cannot safely measure change size for existing file {path!r}: "
+                            "missing decoded content"
+                        )
                     diff_lines = list(
                         difflib.unified_diff(
                             old_text.replace("\r\n", "\n").splitlines(keepends=True),
