@@ -4,7 +4,9 @@ import { apiToken, backendUrl } from "@/lib/server-config";
 export const dynamic = "force-dynamic";
 
 const REPO = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
-const OPS = new Set(["scan", "ai_analysis", "propose_patch", "open_pr", "merge", "create_repo"]);
+const OPS = new Set([
+  "scan", "ai_analysis", "propose_patch", "branch_push", "open_pr", "merge", "create_repo",
+]);
 const PERMS = new Set(["deny", "approval", "inherit", "allow"]);
 const CATEGORIES = new Set(["build", "type", "lint", "security", "test", "dependency", "secret",
   "environment"]);
