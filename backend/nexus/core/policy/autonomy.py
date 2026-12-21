@@ -76,7 +76,7 @@ MODE_DEFAULTS: dict[int, dict[str, str]] = {
     5: {"scan": _A, "ai_analysis": _A, "propose_patch": _A, "branch_push": _A,
         "open_pr": _A, "merge": _A, "create_repo": _P},
 }
-APPROVAL_KINDS = ("open_pr", "merge", "create_repo")
+APPROVAL_KINDS = ("branch_push", "open_pr", "merge", "create_repo")
 IMPROVEMENT_CATEGORIES = (
     "tests",
     "maintainability",
@@ -603,16 +603,20 @@ class AutonomyPolicy:
                 intent = executing_intents[0]
                 if intent.kind != kind or intent.repository.strip().lower() != full_name.lower():
                     return None
-                if kind in ("open_pr", "merge"):
+                if kind in ("branch_push", "open_pr", "merge"):
                     if intent.job_id != row.subject_id:
                         return None
-                    intent_checks = (
+                    intent_checks = [
                         (intent.branch, row.branch),
-                        (intent.commit_sha, row.commit_sha),
                         (intent.parent_sha, row.parent_sha),
                         (intent.base_sha, row.base_sha),
                         (intent.diff_hash, row.diff_hash),
-                    )
+                    ]
+                    if kind == "branch_push":
+                        if row.commit_sha is not None:
+                            return None
+                    else:
+                        intent_checks.append((intent.commit_sha, row.commit_sha))
                     if any(exp != act for exp, act in intent_checks):
                         return None
                 elif kind == "create_repo":
@@ -703,6 +707,49 @@ class AutonomyPolicy:
             return int(s.scalar(select(func.count(AuditLog.id)).where(
                 AuditLog.action == "github.pr_opened", AuditLog.created_at >= since,
                 func.lower(AuditLog.target) == full_name.lower())) or 0)
+
+    def decide_branch_push(
+        self, full_name: str, *, category: str, risk_tier: str, files: int, lines: int
+    ) -> OperationDecision:
+        """May a verified patch push to a remote feature branch without a person?
+
+        Returns allow | approval | deny. Enforces configured max_risk, max_files, and max_lines
+        limits so a medium/high-risk or oversized patch never bypasses a low-risk automatic limit.
+        (Category gating for automatic PRs remains in `decide_publish()` so low-risk improvement
+        branches can still be staged for human PR approval.)
+        """
+        _ = category
+        pol = self.effective(full_name)
+        base = pol.operations["branch_push"]
+        if base.permission == "deny":
+            return OperationDecision("branch_push", "deny", list(base.reasons))
+        reasons = list(base.reasons)
+        perm = base.permission
+        if risk_tier not in TIERS or risk_tier == "critical":
+            return OperationDecision("branch_push", "deny", [*reasons, f"risk {risk_tier}"])
+        if perm == "allow":
+            checks = [
+                (
+                    TIERS.index(risk_tier) > TIERS.index(pol.max_risk),
+                    f"risk {risk_tier} is above the automatic limit ({pol.max_risk}); "
+                    "one-time approval required for remote branch push",
+                ),
+                (
+                    files > pol.max_files,
+                    f"{files} files changed (limit {pol.max_files}); "
+                    "one-time approval required for remote branch push",
+                ),
+                (
+                    lines > pol.max_lines,
+                    f"{lines} lines changed (limit {pol.max_lines}); "
+                    "one-time approval required for remote branch push",
+                ),
+            ]
+            failed = [why for bad, why in checks if bad]
+            if failed:
+                perm = "approval"
+                reasons += failed
+        return OperationDecision("branch_push", perm, reasons)
 
     def decide_publish(self, full_name: str, *, category: str, risk_tier: str, files: int,
                        lines: int) -> OperationDecision:
