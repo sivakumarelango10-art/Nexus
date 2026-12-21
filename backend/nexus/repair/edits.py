@@ -100,6 +100,42 @@ def digest(diff: str) -> str:
     return hashlib.sha256(diff.encode("utf-8")).hexdigest()
 
 
+def _match_lines(text: str, search: str) -> list[int]:
+    """Return 1-indexed line numbers where `search` begins in `text` (up to 10 hits)."""
+    hits: list[int] = []
+    start = 0
+    while len(hits) < 10:
+        idx = text.find(search, start)
+        if idx < 0:
+            break
+        hits.append(text.count("\n", 0, idx) + 1)
+        start = idx + max(1, len(search))
+    return hits
+
+
+def _nearest_line_hint(text: str, search: str) -> str:
+    """Read-only diagnostic hint showing the closest existing line when an anchor fails.
+
+    Never used to apply an edit.
+    """
+    needle = next((ln.strip() for ln in search.splitlines() if ln.strip()), "")
+    if not needle:
+        return ""
+    best_ratio = 0.0
+    best_line = 0
+    best_text = ""
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        cand = raw.strip()
+        if not cand:
+            continue
+        ratio = difflib.SequenceMatcher(None, needle, cand).ratio()
+        if ratio > best_ratio:
+            best_ratio, best_line, best_text = ratio, lineno, raw
+    if best_ratio < 0.35 or not best_line:
+        return ""
+    return f"; nearest line {best_line}: {best_text[:160]!r}"
+
+
 def apply_edits(root: Path, edits: list[Edit]) -> PatchResult:
     originals: dict[str, str] = {}
     current: dict[str, str] = {}
@@ -134,7 +170,15 @@ def apply_edits(root: Path, edits: list[Edit]) -> PatchResult:
             if text_stripped.count(stripped) == 1 and text_stripped != text:
                 text, search, count = text_stripped, stripped, 1
         if count != 1:
-            raise EditError(f"search text must match exactly once in {rel} (matched {count})")
+            if count == 0:
+                hint = _nearest_line_hint(text, search)
+                raise EditError(
+                    f"search text must match exactly once in {rel} (matched 0){hint}"
+                )
+            lines = ", ".join(str(n) for n in _match_lines(text, search))
+            raise EditError(
+                f"search text must match exactly once in {rel} (matched {count} at lines {lines})"
+            )
         current[rel] = text.replace(search, _normalise(edit.replace), 1)
 
     changes: list[FileChange] = []

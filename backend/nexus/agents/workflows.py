@@ -14,7 +14,12 @@ from typing import Any
 
 from sqlalchemy import select
 
-from nexus.agents.messages import PatchProposal, RepairStarted, VerificationReport
+from nexus.agents.messages import (
+    PatchProposal,
+    RepairStarted,
+    ReviewVerdict,
+    VerificationReport,
+)
 from nexus.agents.roles import AGENTS, REPAIR_FOLLOW_UP
 from nexus.agents.runtime import AgentRuntime
 from nexus.agents.store import AgentStore, ClaimedTask, GoalExists, TaskSpec
@@ -24,7 +29,16 @@ from nexus.db.models import AgentGoal, AgentTask
 from nexus.db.session import Database
 
 GOAL_KINDS = ("repo_review", "repair")
-REPAIR_ATTEMPTS = 2
+REPAIR_ATTEMPTS = 3
+_RETRYABLE_REVIEW_CHECKS = frozenset({
+    "no_suppression",
+    "tests_intact",
+    "meaningful",
+    "not_duplicate",
+    "size",
+    "verified",
+    "security",
+})
 
 
 def start_goal(settings: Settings, db: Database, kind: str, target: str, *,
@@ -53,7 +67,49 @@ def start_goal(settings: Settings, db: Database, kind: str, target: str, *,
 def after_task(store: AgentStore, task: ClaimedTask, output: dict[str, Any], *,
                settings: Settings | None = None) -> None:
     """Manager replanning, run when a task succeeds."""
-    if task.goal_kind != "repair" or task.role != "tester":
+    if task.goal_kind != "repair":
+        return
+    if task.role == "reviewer" and task.step == "review_patch":
+        if output.get("verdict") != "request_changes":
+            return
+        attempt = int(task.input.get("attempt", 1))
+        if attempt >= REPAIR_ATTEMPTS:
+            return
+        failed = [str(x) for x in (output.get("failed") or [])]
+        if not failed or any(name not in _RETRYABLE_REVIEW_CHECKS for name in failed):
+            return
+        proposals = [m for m in store.inbox(task.goal_id, "manager", "PatchProposal")
+                     if isinstance(m, PatchProposal) and m.attempt == attempt]
+        if proposals and (proposals[-1].blocked or proposals[-1].risk_tier == "critical"):
+            return
+        verdicts = [m for m in store.inbox(task.goal_id, "manager", "ReviewVerdict")
+                    if isinstance(m, ReviewVerdict) and m.subject == "patch"]
+        details = [
+            f"{c.name}: {c.detail}"
+            for c in (verdicts[-1].checks if verdicts else ())
+            if c.blocking and not c.ok
+        ]
+        feedback = (
+            "Independent reviewer rejected the previous patch — fix every item below "
+            "without suppressing warnings or weakening tests: "
+            + ("; ".join(details) if details else ", ".join(failed))
+        )
+        next_attempt = attempt + 1
+        res = task.resources
+        if not res:
+            res = (f"clone:{task.goal_target.lower()}",) if task.goal_target else ()
+        dev, test, sec, rev = store.add_chain(task.goal_id, [
+            TaskSpec("developer", "patch", (task.id,),
+                     {"attempt": next_attempt, "feedback": feedback},
+                     resources=res, timeout_s=900),
+            TaskSpec("tester", "verify", (-1,), {"attempt": next_attempt},
+                     resources=res, timeout_s=3600),
+            TaskSpec("security", "check_patch", (-1,), {"attempt": next_attempt}),
+            TaskSpec("reviewer", "review_patch", (-1,), {"attempt": next_attempt}),
+        ])
+        store.repoint(task.goal_id, task.id, rev, keep=(dev, test, sec, rev))
+        return
+    if task.role != "tester":
         return
     if output.get("passed"):
         return
