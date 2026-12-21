@@ -12,8 +12,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import event, select, text
+from sqlalchemy import event, select
 from sqlalchemy.orm import Session
+from sqlalchemy.pool import StaticPool
 
 from nexus.db.models import AuditLog
 from nexus.redaction import redact, redact_obj
@@ -32,6 +33,20 @@ def _db_lock_key(session: Session) -> str:
         if ":memory:" not in raw:
             return raw
     return f"engine:{id(getattr(bind, 'engine', bind))}"
+
+
+def _is_sqlite_file_db(session: Session) -> bool:
+    """True for pooled file-backed SQLite DBs where BEGIN IMMEDIATE serializes all writers."""
+    bind = session.get_bind()
+    if bind.dialect.name != "sqlite":
+        return False
+    engine = getattr(bind, "engine", bind)
+    if isinstance(getattr(engine, "pool", None), StaticPool):
+        return False
+    url = getattr(engine, "url", None)
+    if url is None:
+        return False
+    return ":memory:" not in url.render_as_string(hide_password=True)
 
 
 def _acquire_session_lock(session: Session) -> None:
@@ -62,10 +77,25 @@ def _acquire_session_lock(session: Session) -> None:
     event.listen(session, "after_transaction_end", _release)
 
 
-def _begin_immediate_if_needed(session: Session) -> None:
-    bind = session.get_bind()
-    if bind.dialect.name == "sqlite" and not session.in_transaction():
-        session.execute(text("BEGIN IMMEDIATE"))
+def _acquire_sqlite_immediate_lock(session: Session) -> bool:
+    """Acquire SQLite's RESERVED write lock before reading the chain tip.
+
+    Checks the DBAPI connection's `in_transaction` flag rather than SQLAlchemy's
+    `session.in_transaction()`, because legacy pysqlite does not start a SQLite
+    transaction on SELECT (so ORM `in_transaction()` is already True while no
+    DBAPI transaction or write lock exists). Uses `no_autoflush` so pending dirty
+    ORM mutations do not flush first and trigger `cannot start a transaction
+    within a transaction`.
+    """
+    with session.no_autoflush:
+        conn = session.connection()
+        raw_conn = getattr(conn.connection, "driver_connection", None)
+        in_tx = getattr(raw_conn, "in_transaction", None)
+        if not isinstance(in_tx, bool):
+            return False
+        if not in_tx:
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+    return True
 
 
 def _digest(prev_hash: str, created_at: str, actor: str, action: str, target: str | None,
@@ -84,16 +114,21 @@ def append(session: Session, actor: str, action: str, target: str | None = None,
            details: dict[str, Any] | None = None) -> AuditLog:
     """Append one entry. Details are redacted *before* hashing and storage.
 
-    Holds a per-database lock until the enclosing transaction ends and starts SQLite
-    write transactions with `BEGIN IMMEDIATE` when possible so concurrent callers
-    cannot read the same `prev_hash`.
+    For file-backed SQLite databases, acquires the SQLite RESERVED write lock via
+    `BEGIN IMMEDIATE` (checking DBAPI `in_transaction`, not ORM autobegin state)
+    before reading `prev_hash`, keeping the audit row atomic with the caller's
+    enclosing transaction and avoiding in-process lock-ordering deadlocks. For
+    `:memory:` / `StaticPool` SQLite and other backends, holds a per-database
+    `RLock` until the enclosing root transaction ends.
     """
     clean: dict[str, Any] = redact_obj(details or {})
     # Round-trip through JSON so what we hash is exactly what the JSON column stores.
     clean = json.loads(json.dumps(clean, default=str))
     target = redact(target) if target else target
-    _acquire_session_lock(session)
-    _begin_immediate_if_needed(session)
+    if not (_is_sqlite_file_db(session) and _acquire_sqlite_immediate_lock(session)):
+        _acquire_session_lock(session)
+        if session.get_bind().dialect.name == "sqlite":
+            _acquire_sqlite_immediate_lock(session)
     last = session.scalars(select(AuditLog).order_by(AuditLog.id.desc()).limit(1)).first()
     prev_hash = last.hash if last else GENESIS
     created_at = datetime.now(UTC).isoformat()
