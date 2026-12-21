@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
+import difflib
 import logging
 import re
 from dataclasses import dataclass
@@ -29,6 +31,7 @@ import httpx
 
 from nexus import __version__, audit
 from nexus.core.policy import PolicyViolation, WritePolicy
+from nexus.core.policy.risk import TIERS, FileChange, classify_changes
 from nexus.db.session import Database
 from nexus.github.auth import AuthMode, GitHubCredential
 from nexus.github.client import (
@@ -207,14 +210,38 @@ class GitHubWriter:
         if not fresh:
             self.policy.check_branch_push_repo(full_name)
 
-    async def create_feature_branch(self, full_name: str, branch: str, from_sha: str,
-                                    default_branch: str, *, pin: str | None = None,
-                                    operation_id: str | None = None) -> None:
+    async def create_feature_branch(
+        self,
+        full_name: str,
+        branch: str,
+        from_sha: str,
+        default_branch: str,
+        *,
+        pin: str | None = None,
+        operation_id: str | None = None,
+        base_sha: str | None = None,
+        parent_sha: str | None = None,
+        diff_hash: str | None = None,
+        claimed_approval_id: int | None = None,
+    ) -> None:
         """Create an isolated `nexus/{fix,chore,improve}/*` branch if it does not already exist."""
         self.policy.check_stop()
         self.policy.require_audit_intact()
         self.policy.check_branch_push_repo(full_name)
         self.policy.check_branch(branch, default_branch)
+        if claimed_approval_id is not None:
+            self.policy.check_operation(
+                "branch_push",
+                full_name,
+                pin or diff_hash,
+                branch=branch,
+                commit_sha=None,
+                parent_sha=parent_sha or from_sha,
+                base_sha=base_sha or from_sha,
+                diff_hash=diff_hash or pin,
+                claimed_approval_id=claimed_approval_id,
+                require_claimed_approval=True,
+            )
         existing = await self.ref_sha(full_name, branch)
         if existing is not None:
             raise PolicyViolation(
@@ -222,7 +249,8 @@ class GitHubWriter:
         await self._call("POST", f"{self._repo(full_name)}/git/refs",
                          {"ref": f"refs/heads/{branch}", "sha": from_sha})
         self._audit("github.branch_created", full_name, {
-            "branch": branch, "from": from_sha, "operation_id": operation_id, "pin": pin})
+            "branch": branch, "from": from_sha, "operation_id": operation_id, "pin": pin,
+            "approval_id": claimed_approval_id})
 
     async def create_branch(self, full_name: str, branch: str, from_sha: str,
                             default_branch: str, pin: str | None = None) -> None:
@@ -239,9 +267,21 @@ class GitHubWriter:
                          {"ref": f"refs/heads/{branch}", "sha": from_sha})
         self._audit("github.branch_created", full_name, {"branch": branch, "from": from_sha})
 
-    async def commit_files(self, full_name: str, branch: str, default_branch: str,
-                           expected_head: str, files: dict[str, str | None],
-                           message: str) -> CommitResult:
+    async def commit_files(
+        self,
+        full_name: str,
+        branch: str,
+        default_branch: str,
+        expected_head: str,
+        files: dict[str, str | None],
+        message: str,
+        *,
+        pin: str | None = None,
+        base_sha: str | None = None,
+        parent_sha: str | None = None,
+        diff_hash: str | None = None,
+        claimed_approval_id: int | None = None,
+    ) -> CommitResult:
         """Commit text files (None = delete) on top of `expected_head`; refuses if it moved."""
         self.policy.require_audit_intact()
         self._check_write(full_name, branch, default_branch)
@@ -250,6 +290,12 @@ class GitHubWriter:
         for path in files:
             if path.startswith("/") or ".." in path.split("/") or path.startswith(".git/"):
                 raise PolicyViolation(f"refused path {path!r}")
+        fresh = full_name.lower() in self._created
+        fixture_default = (
+            self.policy.settings.fixture_mode_enabled
+            and branch == default_branch
+            and full_name.lower() == self.policy.settings.fixture_full_name.lower()
+        )
         daily = branch == default_branch and self._is_daily_log(full_name)
         if daily:
             for path, content in files.items():
@@ -269,6 +315,109 @@ class GitHubWriter:
         current = await self.ref_sha(full_name, branch)
         if current != expected_head:
             raise PolicyViolation(f"{branch} moved ({current} != {expected_head}); not committing")
+        if not fresh and not daily and not fixture_default:
+            changes: list[FileChange] = []
+            for path, content in sorted(files.items()):
+                exists = True
+                old_text: str | None = None
+                try:
+                    old_data = await self._call(
+                        "GET", f"{repo}/contents/{quote(path, safe='/')}?ref={quote(expected_head)}"
+                    )
+                except GitHubError as exc:
+                    if exc.status == 404:
+                        exists = False
+                    else:
+                        raise
+                else:
+                    if (
+                        not isinstance(old_data, dict)
+                        or old_data.get("encoding") != "base64"
+                        or not isinstance(old_data.get("content"), str)
+                    ):
+                        raise PolicyViolation(
+                            f"cannot safely measure change size for existing file {path!r}: "
+                            "unsupported contents response or encoding"
+                        )
+                    raw_b64 = "".join(old_data["content"].split())
+                    try:
+                        old_text = base64.b64decode(raw_b64, validate=True).decode(
+                            "utf-8", errors="strict"
+                        )
+                    except (ValueError, binascii.Error, UnicodeDecodeError) as exc:
+                        raise PolicyViolation(
+                            f"cannot safely measure change size for existing file {path!r}: "
+                            "unreadable or non-UTF-8 content"
+                        ) from exc
+                if content is None:
+                    removed = (
+                        len(old_text.replace("\r\n", "\n").splitlines())
+                        if exists and old_text is not None
+                        else 0
+                    )
+                    changes.append(FileChange(path=path, added=0, removed=removed, deleted=True))
+                elif not exists:
+                    added = len(content.replace("\r\n", "\n").splitlines())
+                    changes.append(FileChange(path=path, added=added, removed=0, created=True))
+                else:
+                    if old_text is None:
+                        raise PolicyViolation(
+                            f"cannot safely measure change size for existing file {path!r}: "
+                            "missing decoded content"
+                        )
+                    diff_lines = list(
+                        difflib.unified_diff(
+                            old_text.replace("\r\n", "\n").splitlines(keepends=True),
+                            content.replace("\r\n", "\n").splitlines(keepends=True),
+                            n=0,
+                        )
+                    )
+                    added = sum(
+                        1 for ln in diff_lines if ln.startswith("+") and not ln.startswith("+++")
+                    )
+                    removed = sum(
+                        1 for ln in diff_lines if ln.startswith("-") and not ln.startswith("---")
+                    )
+                    changes.append(FileChange(path=path, added=added, removed=removed))
+            change_risk = classify_changes(changes)
+            if change_risk.tier == "critical":
+                raise PolicyViolation(
+                    f"critical-risk commit on {full_name} is prohibited: "
+                    + "; ".join(change_risk.reasons)
+                )
+            total_lines = sum(c.added + c.removed for c in changes)
+            pol = self.policy.autonomy.effective(full_name)
+            exceeds_limit = (
+                TIERS.index(change_risk.tier) > TIERS.index(pol.max_risk)
+                or len(files) > pol.max_files
+                or total_lines > pol.max_lines
+            )
+            if (
+                claimed_approval_id is not None
+                or exceeds_limit
+                or pol.operations["branch_push"].permission == "approval"
+            ):
+                eff_pin = pin or diff_hash
+                if not eff_pin or claimed_approval_id is None:
+                    raise PolicyViolation(
+                        f"branch_push commit on {full_name} exceeds automatic limits "
+                        f"(risk={change_risk.tier}, max_risk={pol.max_risk}, "
+                        f"files={len(files)}, max_files={pol.max_files}, "
+                        f"lines={total_lines}, max_lines={pol.max_lines}); "
+                        "an atomically claimed branch_push approval is required"
+                    )
+                self.policy.check_operation(
+                    "branch_push",
+                    full_name,
+                    eff_pin,
+                    branch=branch,
+                    commit_sha=None,
+                    parent_sha=parent_sha or expected_head,
+                    base_sha=base_sha or expected_head,
+                    diff_hash=diff_hash or eff_pin,
+                    claimed_approval_id=claimed_approval_id,
+                    require_claimed_approval=True,
+                )
         base_commit = await self._call("GET", f"{repo}/git/commits/{expected_head}", retries=3)
         entries: list[dict[str, Any]] = []
         for path, content in sorted(files.items()):

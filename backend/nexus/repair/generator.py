@@ -32,6 +32,7 @@ _FEEDBACK_PATH_RE = re.compile(
 _CONFIG_CANDIDATES = (
     "tsconfig.json",
     "tsconfig.eslint.json",
+    "tsconfig.vitest.json",
     "eslint.config.mjs",
     "eslint.config.js",
     "eslint.config.cjs",

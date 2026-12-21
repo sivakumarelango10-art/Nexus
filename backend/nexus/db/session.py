@@ -93,7 +93,7 @@ class Database:
                 "CREATE TRIGGER trg_approvals_insert_guard "
                 "BEFORE INSERT ON approvals "
                 "WHEN ("
-                "NEW.kind NOT IN ('open_pr', 'merge', 'create_repo') OR "
+                "NEW.kind NOT IN ('branch_push', 'open_pr', 'merge', 'create_repo') OR "
                 "NEW.status NOT IN ('pending', 'approved', 'executing', 'executed', "
                 "'rejected', 'expired', 'failed', 'uncertain') OR "
                 f"NOT {val_expires_at_new} OR "
