@@ -312,6 +312,17 @@ class Database:
                 "SELECT RAISE(ABORT, 'operation intent bindings are immutable'); "
                 "END",
             ),
+            (
+                "trg_audit_logs_chain_guard",
+                "CREATE TRIGGER trg_audit_logs_chain_guard "
+                "BEFORE INSERT ON audit_logs "
+                "WHEN NEW.prev_hash != COALESCE("
+                "(SELECT hash FROM audit_logs ORDER BY id DESC LIMIT 1), "
+                "'0000000000000000000000000000000000000000000000000000000000000000'"
+                ") BEGIN "
+                "SELECT RAISE(ABORT, 'audit chain prev_hash mismatch'); "
+                "END",
+            ),
         )
         with self.engine.begin() as conn:
             for stmt in index_statements:
