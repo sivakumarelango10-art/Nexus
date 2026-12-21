@@ -17,6 +17,7 @@ import smtplib
 import sys
 from collections.abc import Callable
 from email.message import EmailMessage
+from email.utils import make_msgid
 
 import httpx
 
@@ -159,6 +160,8 @@ class EmailChannel:
         if s.smtp_user and not password:
             raise DeliveryError(f"{SMTP_PASSWORD} is not set", permanent=True)
         msg = EmailMessage()
+        msg_id = make_msgid(domain="nexus.local")
+        msg["Message-ID"] = msg_id
         msg["Subject"] = _headline(notification)
         msg["From"] = s.notify_email_from or s.smtp_user or s.notify_email_to
         msg["To"] = s.notify_email_to
@@ -191,7 +194,8 @@ class EmailChannel:
             raise DeliveryError(f"SMTP error: {exc.__class__.__name__}") from None
         if refused:
             raise DeliveryError("SMTP refused the recipient", permanent=True)
-        return "SMTP server accepted the message (delivery to the inbox is not confirmed)"
+        return (f"SMTP server accepted the message (message_id {msg_id}; "
+                "delivery to the inbox is not confirmed)")
 
 
 class TelegramChannel:
