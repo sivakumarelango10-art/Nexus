@@ -195,8 +195,8 @@ class Manager:
             TaskSpec("developer", "patch", (-1,), {"attempt": 1}, resources=res,
                      timeout_s=900),
             TaskSpec("tester", "verify", (-1,), {"attempt": 1}, resources=res, timeout_s=3600),
-            TaskSpec("security", "check_patch", (-1,)),
-            TaskSpec("reviewer", "review_patch", (-1,)),
+            TaskSpec("security", "check_patch", (-1,), {"attempt": 1}),
+            TaskSpec("reviewer", "review_patch", (-1,), {"attempt": 1}),
             TaskSpec("devops", "route", (-1,), max_attempts=1),
             TaskSpec("documentation", "record", (-1,), run_when="always"),
         ])
@@ -544,9 +544,11 @@ class Security:
                              or verification.diff_hash != job.diff_hash
                              or job.risk_tier == "critical") else \
             "attention" if high else "pass"
+        attempt = int(ctx.task.input.get("attempt", 1))
         ctx.send(SecurityReport(repository=rctx.full_name, subject="patch", verdict=verdict,
                                 high=high, secrets=secrets, issues=issues,
-                                repair_job_id=job.id, diff_hash=job.diff_hash))
+                                repair_job_id=job.id, diff_hash=job.diff_hash),
+                 key=f"a{attempt}")
         return {"verdict": verdict, "issues": len(issues)}
 
 
@@ -827,17 +829,22 @@ class Reviewer:
                 blocking=True,
                 detail=dup_why or "no duplicate symbols or hunks from prior jobs",
             ))
+        attempt = int(ctx.task.input.get("attempt", 1))
         concerns: list[str] = []
         model, independent = None, None
-        if _ai_allowed(ctx) and all(c.ok for c in checks if c.blocking):
+        blocking_failed = [c for c in checks if c.blocking and not c.ok]
+        if blocking_failed:
+            concerns = [f"[{c.name}] {c.detail}" for c in blocking_failed][:8]
+        elif _ai_allowed(ctx):
             concerns, model = await self._ai_review(ctx, rctx, job)
             independent = model is not None and model != job.model
-        blocking_failed = [c for c in checks if c.blocking and not c.ok]
         verdict = "request_changes" if blocking_failed else "comment" if concerns else "approve"
         ctx.send(ReviewVerdict(subject="patch", verdict=verdict, checks=checks,
                                repair_job_id=job.id, diff_hash=job.diff_hash, ai_model=model,
-                               independent_model=independent, concerns=concerns))
-        return {"verdict": verdict, "failed": [c.name for c in blocking_failed]}
+                               independent_model=independent, concerns=concerns),
+                 key=f"a{attempt}")
+        return {"verdict": verdict, "failed": [c.name for c in blocking_failed],
+                "concerns": concerns[:5]}
 
     @staticmethod
     async def _ai_review(ctx: AgentContext, rctx: Any, job: RepairJob) -> tuple[list[str],
@@ -873,7 +880,8 @@ class Reviewer:
                       f"{(job.diff or '')[:6000]}")
         request = AIRequest("review", prompt, complexity="medium",
                             privacy="private" if rctx.private else "public",
-                            max_output_tokens=400, temperature=0.0, timeout_s=240)
+                            max_output_tokens=400, temperature=0.0, timeout_s=240,
+                            exclude_models=(job.model,) if job.model else ())
         try:
             data, response = await generate_json(ctx.router(), request,
                                                  ("verdict", "concerns"), repo=rctx.full_name)
@@ -979,8 +987,10 @@ class DevOps:
             return {"status": job.status, "resumed": True}
         if review.verdict == "request_changes" or security.verdict == "fail" or \
                 review.diff_hash != job.diff_hash:
-            why = [c.name for c in review.checks if c.blocking and not c.ok]
-            reason = ("held for a person: " + ", ".join(why or ["security"]))[:500]
+            why = [f"{c.name}: {c.detail}" for c in review.checks if c.blocking and not c.ok]
+            if not why and security.issues:
+                why = [f"security: {'; '.join(security.issues[:3])}"]
+            reason = ("held for a person: " + "; ".join(why or ["security"]))[:500]
             _update(ctx.db, job.id, status="blocked", error=reason)
             _set_finding(ctx.db, started.finding_id, "open")
             ctx.send(DevOpsReport(repository=rctx.full_name, subject="patch", status="blocked",
