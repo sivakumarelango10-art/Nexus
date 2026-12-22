@@ -23,6 +23,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -84,6 +85,7 @@ class Updater:
         self._launcher = launcher or self._spawn
         self._clone_base_url = clone_base_url
         self.marker = settings.data_dir / "UPDATING"
+        self._starting = threading.Lock()
 
     # ------------------------------------------------------------------ what is installed
 
@@ -216,6 +218,10 @@ class Updater:
 
     def start(self, sha: str, *, requested_by: str) -> int:
         """Begin installing exactly the version the last check found ready."""
+        with self._starting:  # two clicks must not start two updates
+            return self._start(sha, requested_by)
+
+    def _start(self, sha: str, requested_by: str) -> int:
         self.settle()
         seen = self.last_check()
         if seen is None or seen["state"] != "ready" or seen["latest"]["sha"] != sha:

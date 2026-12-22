@@ -126,6 +126,14 @@ of them explicitly to the same values. Check the effective result with `uv run n
 | `NEXUS_NOTIFY_RETENTION_DAYS` | `90` |
 | `NEXUS_SMTP_PASSWORD`, `NEXUS_TELEGRAM_BOT_TOKEN` | Credential Manager only |
 
+## Updates and self-repair ([SELF_CARE](SELF_CARE.md))
+
+| Setting | Default | Notes |
+|---|---|---|
+| `NEXUS_SELF_UPDATE` | `notify` | `off`, `notify` or `install` (nightly, tested first, rolled back on failure) |
+| `NEXUS_SELF_REPAIR` | `notify` | `off`, `notify` or `prepare` (one fix a night; you approve every push) |
+| `NEXUS_SELF_REPO` | `Nexus` | The repository NEXUS comes from |
+
 ## API, dashboard and storage
 
 | Setting | Default | Notes |

@@ -15,6 +15,7 @@ import sys
 import textwrap
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -502,9 +503,16 @@ async def test_start_refuses_when_this_pc_is_not_ready(nexus: Installation, upda
     with nexus.db.session() as s:
         s.query(CycleRun).delete()
 
-    first = updater.start(nexus.new, requested_by="test")
-    with pytest.raises(UpdateError, match=f"#{first} is still in progress"):
-        updater.start(nexus.new, requested_by="test")
+    def click(_i: int) -> int | str:
+        try:
+            return updater.start(nexus.new, requested_by="test")
+        except UpdateError as exc:
+            return str(exc)
+
+    with ThreadPoolExecutor(3) as pool:  # an impatient triple click
+        got = list(pool.map(click, range(3)))
+    [first] = [x for x in got if isinstance(x, int)]
+    assert [f"#{first} is still in progress" in x for x in got if isinstance(x, str)] == [True] * 2
 
 
 async def test_the_switch_waits_for_work_that_started_meanwhile(

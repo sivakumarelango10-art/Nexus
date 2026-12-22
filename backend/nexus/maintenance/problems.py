@@ -26,9 +26,8 @@ _OWN = re.compile(r"(?:^|/)(backend/nexus/.+\.py)$")
 _CONDITIONS = frozenset({
     "KeyboardInterrupt", "SystemExit", "CancelledError", "ConnectError", "ConnectTimeout",
     "ReadTimeout", "ReadError", "RemoteProtocolError", "PoolTimeout", "TimeoutError",
-    "ConnectionError", "ConnectionResetError", "ConnectionRefusedError", "GitHubError",
-    "RateLimitExhausted", "CredentialError", "SandboxError", "SandboxUnavailable", "CloneError",
-    "PolicyViolation", "ProviderError", "StructuredOutputError", "MemoryError",
+    "ConnectionError", "ConnectionResetError", "ConnectionRefusedError", "TimeoutExpired",
+    "MemoryError",
 })
 _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # The words Python's own error messages are made of.
@@ -69,7 +68,8 @@ def parse_traceback(text: str, at: datetime) -> Crash | None:
     if last is None:
         return None
     exception = last["type"].rsplit(".", 1)[-1]
-    if exception in _CONDITIONS:
+    # An exception class of NEXUS itself is raised on purpose, with an explanation.
+    if exception in _CONDITIONS or last["type"].startswith("nexus."):
         return None
     frames = []
     for m in found:

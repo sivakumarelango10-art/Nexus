@@ -118,6 +118,8 @@ def test_rotated_logs_are_read_too(own: Maintenance, settings: Settings) -> None
     "KeyError: 1",
     'Traceback (most recent call last):\n  File "F:\\Nexus\\backend\\nexus\\github\\client.py", '
     "line 1, in get\n    y\nhttpx.ConnectError: no network",
+    'Traceback (most recent call last):\n  File "F:\\Nexus\\backend\\nexus\\repair\\service.py", '
+    "line 1, in f\n    y\nnexus.repair.service.RepairError: repository moved since the scan",
 ])
 def test_other_code_and_conditions_of_the_pc_are_not_problems(text: str) -> None:
     assert parse_traceback(text, datetime.now(UTC)) is None
