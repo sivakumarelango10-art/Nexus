@@ -132,6 +132,10 @@ try {
         }
         $npm = (Get-Command npm.cmd -ErrorAction Stop).Source
         $dashLog = Join-Path $logDir "dashboard.log"
+        # The dashboard asks port 8765 unless told otherwise: that could be another NEXUS.
+        if ($apiPort -ne 8765 -and -not $env:NEXUS_API_URL) {
+            $env:NEXUS_API_URL = "http://${apiHost}:${apiPort}"
+        }
         $dashCmd = "Set-Location -LiteralPath '$dashDir'; & '$npm' run start -- --port $DashboardPort *>> '$dashLog'"
         Start-Process -WorkingDirectory $dashDir -WindowStyle Hidden powershell.exe `
             -ArgumentList "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", $dashCmd | Out-Null

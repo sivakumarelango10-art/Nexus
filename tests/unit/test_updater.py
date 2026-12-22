@@ -661,3 +661,25 @@ def test_start_script_leaves_a_running_update_alone_and_recovers_a_cut_off_one(
     out = powershell("start_nexus.ps1", "-Root", str(nexus.root), "-NoBrowser")
     assert out.returncode == 0, out.stderr
     assert "update_recovered" in out.stdout and seen.read_text() == "--recover"
+
+
+@windows
+@pytest.mark.parametrize(("own", "expected"), [
+    ("", "http://127.0.0.1:{port}"), ("http://127.0.0.1:9", "http://127.0.0.1:9")])
+def test_start_script_tells_the_dashboard_which_api_is_its_own(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, own: str, expected: str) -> None:
+    """Without it, a second NEXUS on other ports would show the first one's data."""
+    root, bin_dir, seen = tmp_path / "root", tmp_path / "bin", tmp_path / "seen.txt"
+    build = root / "apps" / "dashboard" / ".next" / "BUILD_ID"
+    build.parent.mkdir(parents=True)
+    build.write_text("x")
+    bin_dir.mkdir()
+    (bin_dir / "uv.cmd").write_text("@exit /b 0\n")
+    (bin_dir / "npm.cmd").write_text(f'@echo %NEXUS_API_URL%>"{seen}"\n')
+    port = service._free_port()
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("NEXUS_API_PORT", str(port))
+    monkeypatch.setenv("NEXUS_API_URL", own)
+    powershell("start_nexus.ps1", "-Root", str(root), "-NoBrowser", "-DashboardPort",
+               str(service._free_port()), "-TimeoutSeconds", "5")
+    assert seen.read_text().strip() == expected.format(port=port)

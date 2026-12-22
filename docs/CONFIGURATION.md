@@ -139,7 +139,7 @@ of them explicitly to the same values. Check the effective result with `uv run n
 | Setting | Default | Notes |
 |---|---|---|
 | `NEXUS_API_HOST` / `NEXUS_API_PORT` | `127.0.0.1` / `8765` | Keep the API on loopback ([DEPLOYMENT](DEPLOYMENT.md)) |
-| `NEXUS_API_URL` | `http://127.0.0.1:8765` | Read by the dashboard server |
+| `NEXUS_API_URL` | `http://127.0.0.1:8765` | Read by the dashboard server. `start_nexus.ps1` sets it when `NEXUS_API_PORT` is not 8765 |
 | `NEXUS_DASHBOARD_HOSTS` | empty | Extra host names the dashboard accepts (DNS-rebinding guard) |
 | `NEXUS_DATA_DIR` | `./data` | Database, backups, logs, reports |
 | `NEXUS_DATABASE_URL` | `sqlite:///<data>/database/nexus.db` | SQLite only for backups |
