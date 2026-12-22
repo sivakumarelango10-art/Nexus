@@ -246,6 +246,22 @@ async def prepared(it: Installation, up: Updater, broken: str = "") -> int:
     return update_id
 
 
+def staged(it: Installation, up: Updater, broken: str = "") -> int:
+    """The state right after a successful prepare(), without testing the version again: these
+    tests are about the switch (prepare() has its own above)."""
+    if it.new == it.old:
+        it.release(broken)
+    with it.db.session() as s:
+        s.add(update := SelfUpdate(from_sha=it.old, to_sha=it.new, requested_by="test"))
+        s.flush()
+        update_id = update.id
+    work = up.work_dir(update_id)
+    work.mkdir(parents=True)
+    service.clone_release("me/Nexus", "main", it.new, work / "source")
+    up._hand_over(update_id, it.old, it.new, work, work / "source", it.recipe(work))
+    return update_id
+
+
 def switcher(it: Installation, up: Updater, update_id: int, **changes: Any) -> switch.Switch:
     path = up.work_dir(update_id) / "plan.json"
     plan = {**json.loads(path.read_text(encoding="utf-8")), "wait_pid": 0, "busy_wait_s": 0,
@@ -316,7 +332,7 @@ async def test_a_version_that_fails_its_tests_never_touches_the_installation(
 @pytest.mark.parametrize("broken", ["install-live", "start", "health"])
 async def test_a_failed_switch_goes_back(nexus: Installation, updater: Updater,
                                          broken: str) -> None:
-    update_id = await prepared(nexus, updater, broken)
+    update_id = staged(nexus, updater, broken)
     assert switcher(nexus, updater, update_id).run() == 1
     nexus.assert_old()
     updater.settle()
@@ -333,14 +349,15 @@ SWITCH_STEPS = ["stop NEXUS", "copy the database", "set the old version aside",
                 "check the new version"]
 
 
-@pytest.mark.parametrize("when", ["before", "after"])
-@pytest.mark.parametrize("cut", SWITCH_STEPS)
+# "before step 2" is the same moment as "after step 1", so only the first step needs both.
+@pytest.mark.parametrize(("cut", "when"), [(SWITCH_STEPS[0], "before"),
+                                           *((step, "after") for step in SWITCH_STEPS)])
 async def test_a_power_cut_during_the_switch_is_recovered(
         nexus: Installation, updater: Updater, cut: str, when: str) -> None:
     class PowerCut(BaseException):
         pass
 
-    update_id = await prepared(nexus, updater)
+    update_id = staged(nexus, updater)
     first = switcher(nexus, updater, update_id)
     real = first.step
 
@@ -364,7 +381,7 @@ async def test_a_power_cut_during_the_switch_is_recovered(
 
 async def test_a_cut_while_files_were_written_keeps_a_copy_and_resets(
         nexus: Installation, updater: Updater) -> None:
-    update_id = await prepared(nexus, updater)
+    update_id = staged(nexus, updater)
     first = switcher(nexus, updater, update_id)
     first.previous.mkdir(parents=True)
     first.marker.write_text('{"pid": 0}')
@@ -377,7 +394,7 @@ async def test_a_cut_while_files_were_written_keeps_a_copy_and_resets(
 
 
 async def test_a_damaged_database_is_replaced(nexus: Installation, updater: Updater) -> None:
-    update_id = await prepared(nexus, updater)
+    update_id = staged(nexus, updater)
     sw = switcher(nexus, updater, update_id)
     nexus.db.dispose()
 
@@ -396,7 +413,7 @@ async def test_a_damaged_database_is_replaced(nexus: Installation, updater: Upda
 
 async def test_going_back_that_fails_is_reported_as_such(nexus: Installation, updater: Updater
                                                          ) -> None:
-    update_id = await prepared(nexus, updater, "health")
+    update_id = staged(nexus, updater, "health")
     sw = switcher(nexus, updater, update_id)
 
     def broken() -> None:
@@ -452,7 +469,7 @@ async def test_stop_refuses_and_ends_an_update(nexus: Installation, updater: Upd
 
 
 async def test_stop_during_the_switch_goes_back(nexus: Installation, updater: Updater) -> None:
-    update_id = await prepared(nexus, updater)
+    update_id = staged(nexus, updater)
     sw = switcher(nexus, updater, update_id)
     real = sw.move_code
 
@@ -532,7 +549,7 @@ async def test_start_refuses_when_this_pc_is_not_ready(nexus: Installation, upda
 
 async def test_the_switch_waits_for_work_that_started_meanwhile(
         nexus: Installation, updater: Updater) -> None:
-    update_id = await prepared(nexus, updater)
+    update_id = staged(nexus, updater)
     with nexus.db.session() as s:
         s.add(CycleRun(trigger="scheduled", status="running", pid=os.getpid()))
     assert switcher(nexus, updater, update_id).run() == 1
@@ -543,7 +560,7 @@ async def test_the_switch_waits_for_work_that_started_meanwhile(
 
 async def test_a_changed_copy_or_moved_installation_is_not_installed(
         nexus: Installation, updater: Updater) -> None:
-    update_id = await prepared(nexus, updater)
+    update_id = staged(nexus, updater)
     sw = switcher(nexus, updater, update_id, digest="0" * 64)
     assert sw.run() == 1
     assert "SHA-256" in json.loads(sw.journal_path.read_text())["error"]

@@ -64,6 +64,7 @@ def _run_main(monkeypatch: pytest.MonkeyPatch, *argv: str) -> list[str]:
 
     monkeypatch.setattr(e2e_server, "Database", FakeDatabase)
     monkeypatch.setattr(e2e_server, "seed", lambda *_: calls.append("seed"))
+    monkeypatch.setattr(e2e_server, "fake_updater", lambda *_: None)
     monkeypatch.setattr(e2e_server, "create_app", lambda *_, **__: calls.append("app"))
     monkeypatch.setattr(e2e_server.uvicorn, "run", lambda *_, **__: calls.append("serve"))
     # main() replaces this function for its own process; restore it after the test.
