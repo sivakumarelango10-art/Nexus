@@ -1,9 +1,7 @@
-# Hybrid hosting (docs/DEPLOYMENT.md): a weekly, read-only, anonymous snapshot of PUBLIC
-# repository metadata. No secrets are used; private repositories are never visible here.
+# Hybrid hosting (docs/DEPLOYMENT.md): a read-only, anonymous snapshot of PUBLIC
+# repository metadata, started by hand. No secrets are used; private repositories are never visible here.
 name: public-snapshot
 on:
-  schedule:
-    - cron: "30 20 * * 0"   # Sunday 20:30 UTC = Monday 02:00 IST
   workflow_dispatch:
 permissions:
   contents: read
