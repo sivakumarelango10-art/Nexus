@@ -3,6 +3,19 @@
 All notable changes to NEXUS AI. Dates are commit dates (UTC). A readable summary for each
 release is in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## Unreleased: daily check, monitoring and offline work (2026-12-23)
+
+- One time-based schedule: the daily cycle at **12:10 AM IST**. The hourly health check is gone;
+  sign-in, wake and the running API cover restarts and catch-ups.
+- New **daily contribution check** with a record per day (`nexus contribution`,
+  `GET /api/contributions`). The evening guard that committed a log file only to have a commit was
+  removed, with its exception in the GitHub writer.
+- New **monitoring** between the checks: allowed repositories are scanned again after 6 hours,
+  changed ones first, and found problems start a repair where the mode allows it.
+- New **offline work**: the local model answers after one failed cloud call, scans and fixes use
+  the local copy, and verified fixes are pushed once the PC is online again.
+- A cloud provider without credit is asked once an hour instead of on every request.
+
 ## Unreleased: approvals you can answer (2026-12-23)
 
 - Fixed: a request nobody answered within 7 days stayed "pending" for good, and Approve always

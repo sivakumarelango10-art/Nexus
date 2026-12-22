@@ -88,10 +88,10 @@ function render(s) {
   $("catch-up").textContent = due.length
     ? due.map((m) => `${m.date}: ${m.kind}${m.waiting ? ", waiting" : ""} (try ${m.attempts})`).join("; ")
     : s.cycle.auto_recover ? "Nothing to catch up. Missed days are repeated automatically." : "Automatic catch-up is off.";
-  const dc = s.daily_commit;
+  const dc = s.contribution;
   $("daily-commit").textContent = !dc.enabled ? "Off"
-    : { committed_by_nexus: "Made by NEXUS today", has_commits: "Done today",
-        pending: `Checked from ${dc.after} IST` }[dc.today] || dc.today;
+    : { fulfilled: "Done today", waiting: "Waiting for GitHub",
+        pending: `None yet (checked from ${dc.after} IST)` }[dc.today] || dc.today;
 
   const f = s.fleet;
   $("k-repos").textContent = f.repositories;

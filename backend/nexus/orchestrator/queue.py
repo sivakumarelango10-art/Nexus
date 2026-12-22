@@ -18,6 +18,9 @@ from nexus.db.models import AgentLock, Job, Repository, RepositoryScan
 from nexus.db.session import Database
 
 ACTIVE = ("queued", "running")
+# These job kinds do nothing without GitHub; scans and agent work go on with local copies.
+NEEDS_INTERNET = frozenset({
+    "discover", "merge_pending", "create_project", "approval", "publish_pending"})
 
 
 def worker_id() -> str:

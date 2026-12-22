@@ -77,7 +77,7 @@ def test_summary_publishes_no_private_name_anywhere(tmp_path: Path) -> None:
     assert {j["target"] for j in data["jobs"]["recent"]} == {None, f"{OWNER}/open-tool"}
     assert all(set(c) == {"name", "status"} for c in data["platform"])  # no free text
     assert data["status"]["tone"] == "bad"  # the critical alert, counted
-    assert data["cycle"]["time"] == "2:00 AM"
+    assert data["cycle"]["time"] == "12:10 AM"
     assert data["cycle"]["recent"][0]["jobs_succeeded"] == 8
 
 

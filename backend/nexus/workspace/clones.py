@@ -160,7 +160,7 @@ class CloneResult:
     full_name: str
     path: Path
     head_sha: str
-    action: str  # cloned | updated | unchanged
+    action: str  # cloned | updated | unchanged | offline
 
 
 def clone_dir(workspace: Path, full_name: str) -> Path:
@@ -168,6 +168,10 @@ def clone_dir(workspace: Path, full_name: str) -> Path:
         raise CloneError(f"refusing unsafe repository name {full_name!r}")
     owner, name = full_name.split("/", 1)
     return workspace / "repositories" / f"{owner}__{name}"
+
+
+def clone_exists(workspace: Path, full_name: str) -> bool:
+    return (clone_dir(workspace, full_name) / ".git").exists()
 
 
 def _scrub_secret(text: str, secret: str | None) -> str:
@@ -356,8 +360,12 @@ def ensure_clone(
     clone_base_url: str = "https://github.com",
     retries: int = 2,
     sleep: Callable[[float], None] = time.sleep,
+    online: Callable[[], bool] | None = None,
 ) -> CloneResult:
-    """Clone or fast-forward the managed copy of ``full_name`` (read-only usage)."""
+    """Clone or fast-forward the managed copy of ``full_name`` (read-only usage).
+
+    With `online`, a failed fetch while this PC has no internet returns the existing clean copy
+    as it is (action "offline"), so scans and fixes go on locally. Any other failure is raised."""
     if size_kb / 1024 > max_size_mb:
         raise CloneError(f"{full_name} is {size_kb / 1024:.0f} MB > limit {max_size_mb} MB")
     target = clone_dir(workspace, full_name)
@@ -416,7 +424,12 @@ def ensure_clone(
                 cwd=target, timeout_s=600, _auth_env=auth_env, _secret=secret,
             )
 
-    _run_git_transient_retry(_do_fetch, retries=retries, sleep=sleep)
+    try:
+        _run_git_transient_retry(_do_fetch, retries=retries, sleep=sleep)
+    except CloneError as exc:
+        if online is None or not _is_transient_git_error(exc) or online():
+            raise
+        return CloneResult(full_name, target, before, "offline")
     git("checkout", "--detach", "FETCH_HEAD", cwd=target)
     after = git("rev-parse", "HEAD", cwd=target)
     return CloneResult(full_name, target, after, "unchanged" if after == before else "updated")

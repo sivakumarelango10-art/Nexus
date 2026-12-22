@@ -73,7 +73,7 @@ def spawn_recovery(settings: Settings) -> int:
     child_env["NEXUS_ROOT"] = str(settings.project_root)
     child_env["NEXUS_DATA_DIR"] = str(settings.data_dir)
     child_env["NEXUS_DATABASE_URL"] = settings.database_url
-    child_env["NEXUS_DAILY_COMMIT"] = "true" if settings.daily_commit else "false"
+    child_env["NEXUS_DAILY_CHECK"] = "true" if settings.daily_check else "false"
     child_env["NEXUS_SCAN_ALLOWLIST"] = ",".join(settings.scan_allowlist)
     child_env["NEXUS_WRITE_ALLOWLIST"] = ",".join(settings.write_allowlist)
     child_env["NEXUS_BRANCH_PUSH_ENABLED"] = (

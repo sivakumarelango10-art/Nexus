@@ -89,18 +89,18 @@ of them explicitly to the same values. Check the effective result with `uv run n
 
 | Setting | Default |
 |---|---|
-| `NEXUS_CYCLE_TIME` | `02:00` in IST (UTC+05:30, whatever the PC's time zone); `2:00 AM` also accepted |
+| `NEXUS_CYCLE_TIME` | `00:10` in IST (UTC+05:30, whatever the PC's time zone); `12:10 AM` also accepted |
 | `NEXUS_CYCLE_GRACE_HOURS` | `1` |
 | `NEXUS_CYCLE_STALE_MINUTES` | `20` |
-| `NEXUS_CYCLE_CATCHUP_HOURS` | `18` |
+| `NEXUS_CYCLE_CATCHUP_HOURS` | `23` |
 | `NEXUS_CYCLE_AUTO_RECOVER` | `true` (see [SCHEDULER_OPERATIONS](SCHEDULER_OPERATIONS.md#catching-up)) |
 | `NEXUS_CYCLE_RECOVERY_ATTEMPTS` | `3` |
 | `NEXUS_CYCLE_RETRY_MINUTES` | `30` (minimum 5) |
 | `NEXUS_CYCLE_RECOVER_MIN_BATTERY` | `50` (`101` = mains power only) |
 | `NEXUS_CYCLE_RECOVER_NEEDS_INTERNET` | `true` |
-| `NEXUS_DAILY_COMMIT` | `true` (daily GitHub commit guard, [SCHEDULER_OPERATIONS §8](SCHEDULER_OPERATIONS.md#8-daily-github-commit-guard)) |
-| `NEXUS_DAILY_COMMIT_REPO` | `nexus-daily-log` (private, created on first use) |
-| `NEXUS_DAILY_COMMIT_AFTER` | `21:00` IST; `9:00 PM` also accepted |
+| `NEXUS_DAILY_CHECK` | `true` (daily contribution check, [SCHEDULER_OPERATIONS §8](SCHEDULER_OPERATIONS.md#8-daily-contribution-check)) |
+| `NEXUS_MONITOR_HOURS` | `6` (scan an allowed repository again after this long, [§9](SCHEDULER_OPERATIONS.md#9-monitoring-between-the-checks); `0` = off) |
+| `NEXUS_MONITOR_DAILY_SCANS` | `12` |
 | `NEXUS_SNAPSHOT_PUBLISH` | `false` (public status page on Cloudflare Pages, [DEPLOYMENT §3](DEPLOYMENT.md)) |
 | `NEXUS_SNAPSHOT_PROJECT` | empty (the Pages project name) |
 | `NEXUS_SNAPSHOT_DETAIL` | `summary` (private repositories as counts only) or `full` |

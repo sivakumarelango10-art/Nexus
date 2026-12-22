@@ -986,7 +986,7 @@ async def test_l02_end_to_end_offline_improvement_report_notifications_and_recov
         NEXUS_BRANCH_PUSH_ENABLED="true",
         NEXUS_BRANCH_PUSH_SCOPE="allowlist",
         NEXUS_BRANCH_PUSH_ALLOWLIST=APP,
-        NEXUS_DAILY_COMMIT="false",
+        NEXUS_DAILY_CHECK="false",
         NEXUS_NOTIFY_EMAIL_TO="owner@example.com",
         NEXUS_SMTP_HOST="smtp.example.com",
         NEXUS_TELEGRAM_CHAT_ID="99999",
