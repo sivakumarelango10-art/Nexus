@@ -9,11 +9,20 @@ export function backendUrl(): string {
 
 /** API token for control actions: environment first, then the NEXUS root .env. */
 export function apiToken(): string | undefined {
-  if (process.env.NEXUS_API_TOKEN) return process.env.NEXUS_API_TOKEN;
+  return readSecret("NEXUS_API_TOKEN");
+}
+
+/** Optional distinct proxy token so the backend can cryptographically verify dashboard requests. */
+export function proxyToken(): string | undefined {
+  return readSecret("NEXUS_DASHBOARD_PROXY_TOKEN");
+}
+
+function readSecret(name: string): string | undefined {
+  if (process.env[name]) return process.env[name];
   try {
     const text = readFileSync(join(process.cwd(), "..", "..", ".env"), "utf-8");
-    const line = text.split(/\r?\n/).find((l) => l.startsWith("NEXUS_API_TOKEN="));
-    const value = line?.slice("NEXUS_API_TOKEN=".length).trim();
+    const line = text.split(/\r?\n/).find((l) => l.startsWith(`${name}=`));
+    const value = line?.slice(name.length + 1).trim();
     return value || undefined;
   } catch {
     return undefined;

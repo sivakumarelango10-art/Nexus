@@ -119,6 +119,7 @@ class Settings:
     snapshot_detail: str = "summary"  # summary | full
     snapshot_every_minutes: int = 60
     api_token: str | None = field(default=None, repr=False)
+    dashboard_proxy_token: str | None = field(default=None, repr=False)
     # Raw merged environment (may contain API keys): never printed.
     env: Mapping[str, str] = field(default_factory=dict, repr=False, compare=False)
 
@@ -232,6 +233,7 @@ class Settings:
             snapshot_detail=_detail(merged.get("NEXUS_SNAPSHOT_DETAIL")),
             snapshot_every_minutes=max(15, int(merged.get("NEXUS_SNAPSHOT_EVERY_MINUTES") or 60)),
             api_token=(merged.get("NEXUS_API_TOKEN") or "").strip() or None,
+            dashboard_proxy_token=(merged.get("NEXUS_DASHBOARD_PROXY_TOKEN") or "").strip() or None,
             env=dict(merged),
         )
 
