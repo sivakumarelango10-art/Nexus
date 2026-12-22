@@ -144,7 +144,7 @@ Known limit: if the worker stops in the instant between GitHub opening the pull 
 - **Emergency stop** (`nexus stop`, or the top-bar button) writes `data/STOP`:
   - Every side effect is denied.
   - The worker exits before its next job.
-  - `nexus resume` clears it.
+  - `nexus resume --reason "…" --confirm` clears it.
 - **Kill switch** (`nexus autonomy kill --reason …`, or the Autonomy page):
   - Engages the stop.
   - Drops the global limit to mode 1.

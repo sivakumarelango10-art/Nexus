@@ -17,10 +17,12 @@ from nexus import __version__, audit
 from nexus.config import PROJECT_ROOT, Settings
 from nexus.db.models import Repository
 from nexus.db.session import Database
+from nexus.db.validators import UNICODE_WHITESPACE_STR
 from nexus.github.auth import CredentialError, resolve_read_credential, resolve_write_credential
 from nexus.github.client import GitHubClient
 from nexus.inventory.service import run_discovery
 from nexus.logging_setup import configure_logging
+from nexus.redaction import redact
 
 log = logging.getLogger("nexus")
 
@@ -332,6 +334,160 @@ async def _dispatch_repair_cmd(
     return 0 if result.get("status") == "merged" else 1
 
 
+MAX_RESUME_REASON = 500
+
+
+def _cli_resume(settings: Settings, db: Database, args: argparse.Namespace) -> int:
+    """Clear emergency STOP from the CLI only with explicit --confirm and valid --reason."""
+    now_iso = datetime.now(UTC).isoformat()
+    previous_stop = settings.stop_file.exists()
+    confirm = bool(getattr(args, "confirm", False))
+
+    def record(
+        action: str,
+        *,
+        outcome: str,
+        prev_stop: bool,
+        resulting_stop: bool,
+        confirm_val: bool,
+        reason_val: str | None,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        details: dict[str, Any] = {
+            "operation": "resume",
+            "outcome": outcome,
+            "previous_stop": prev_stop,
+            "resulting_stop": resulting_stop,
+            "confirm": confirm_val,
+            "reason": redact(reason_val) if reason_val is not None else None,
+            "authenticated_principal": "cli_local_operator",
+            "request_source": "cli",
+            "source_verified": True,
+            "timestamp": now_iso,
+        }
+        if extra:
+            details.update(extra)
+        with db.session() as s:
+            audit.append(s, "cli", action, None, details)
+
+    if not confirm:
+        record(
+            "emergency.resume_rejected",
+            outcome="missing_confirmation",
+            prev_stop=previous_stop,
+            resulting_stop=previous_stop,
+            confirm_val=False,
+            reason_val=None,
+        )
+        print(
+            'error: explicit confirmation (--confirm) is required: '
+            'nexus resume --reason "Reason for resuming" --confirm',
+            file=sys.stderr,
+        )
+        return 2
+
+    raw_reason = getattr(args, "reason", None)
+    trimmed = raw_reason.strip(UNICODE_WHITESPACE_STR) if isinstance(raw_reason, str) else ""
+    if not isinstance(raw_reason, str) or not trimmed:
+        record(
+            "emergency.resume_rejected",
+            outcome="missing_reason",
+            prev_stop=previous_stop,
+            resulting_stop=previous_stop,
+            confirm_val=True,
+            reason_val=None,
+        )
+        print(
+            'error: a non-empty --reason is required: '
+            'nexus resume --reason "Reason for resuming" --confirm',
+            file=sys.stderr,
+        )
+        return 2
+    if len(trimmed) > MAX_RESUME_REASON:
+        record(
+            "emergency.resume_rejected",
+            outcome="reason_too_long",
+            prev_stop=previous_stop,
+            resulting_stop=previous_stop,
+            confirm_val=True,
+            reason_val=None,
+            extra={"reason_length": len(trimmed)},
+        )
+        print(
+            f"error: --reason must be at most {MAX_RESUME_REASON} characters",
+            file=sys.stderr,
+        )
+        return 2
+
+    safe_reason = redact(trimmed)
+    if not previous_stop:
+        record(
+            "emergency.resume_noop",
+            outcome="already_resumed",
+            prev_stop=False,
+            resulting_stop=False,
+            confirm_val=True,
+            reason_val=safe_reason,
+        )
+        print("NEXUS was already resumed (STOP inactive)")
+        return 0
+
+    record(
+        "emergency.resume_requested",
+        outcome="requested",
+        prev_stop=True,
+        resulting_stop=True,
+        confirm_val=True,
+        reason_val=safe_reason,
+    )
+    try:
+        settings.stop_file.unlink(missing_ok=True)
+    except OSError as exc:
+        stopped_after = settings.stop_file.exists()
+        record(
+            "emergency.resume_failed",
+            outcome="failed",
+            prev_stop=True,
+            resulting_stop=stopped_after,
+            confirm_val=True,
+            reason_val=safe_reason,
+            extra={"error": redact(str(exc))[:300]},
+        )
+        print(
+            f"error: failed to clear emergency stop ({redact(str(exc))}); STOP remains active",
+            file=sys.stderr,
+        )
+        return 1
+
+    stopped_after = settings.stop_file.exists()
+    if stopped_after:
+        record(
+            "emergency.resume_failed",
+            outcome="failed",
+            prev_stop=True,
+            resulting_stop=True,
+            confirm_val=True,
+            reason_val=safe_reason,
+            extra={"error": "STOP file still present after unlink"},
+        )
+        print(
+            "error: STOP file still present after unlink; STOP remains active",
+            file=sys.stderr,
+        )
+        return 1
+
+    record(
+        "emergency.resume",
+        outcome="resumed",
+        prev_stop=True,
+        resulting_stop=False,
+        confirm_val=True,
+        reason_val=safe_reason,
+    )
+    print("STOP cleared")
+    return 0
+
+
 async def _ops(settings: Settings, db: Database, args: argparse.Namespace) -> int:
     from nexus.orchestrator.queue import JobQueue
     from nexus.orchestrator.worker import run_worker
@@ -346,11 +502,7 @@ async def _ops(settings: Settings, db: Database, args: argparse.Namespace) -> in
         print(f"STOP active ({settings.stop_file}); {cancelled} queued jobs cancelled")
         return 0
     if args.command == "resume":
-        settings.stop_file.unlink(missing_ok=True)
-        with db.session() as s:
-            audit.append(s, "cli", "emergency.resume", None, {})
-        print("STOP cleared")
-        return 0
+        return _cli_resume(settings, db, args)
     if args.command == "jobs" and args.cancel is not None:
         state = JobQueue(db).request_cancel(args.cancel)
         with db.session() as s:
@@ -1034,7 +1186,20 @@ def main(argv: list[str] | None = None) -> int:
                     help="cancel a queued job, or stop a running scan between steps")
     st = sub.add_parser("stop", help="emergency stop: no new side effects")
     st.add_argument("--cancel", action="store_true", help="also cancel queued jobs")
-    sub.add_parser("resume", help="clear the emergency stop")
+    rs = sub.add_parser(
+        "resume",
+        help="clear the emergency stop (requires --reason and --confirm)",
+    )
+    rs.add_argument(
+        "--reason",
+        default=None,
+        help="why NEXUS is being resumed (required, 1-500 chars; redacted and audited)",
+    )
+    rs.add_argument(
+        "--confirm",
+        action="store_true",
+        help="explicitly confirm clearing the emergency STOP",
+    )
     bk = sub.add_parser("backup", help="consistent, rotated backup of the database")
     bk.add_argument("--keep", type=int, default=None, help="backups to keep (default 14)")
     bk.add_argument("--verify-restore", action="store_true",

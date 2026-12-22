@@ -350,7 +350,10 @@ def main() -> None:
     # Deterministic catch-up conditions: never the CI machine's battery or network.
     conditions_mod.recovery_conditions = lambda s: conditions_mod.evaluate(  # type: ignore[assignment]
         s, conditions_mod.Power(True, 100), True)
-    settings = Settings.load(env={"NEXUS_DATA_DIR": str(data_dir), "NEXUS_GITHUB_OWNER": OWNER,
+    db_url = f"sqlite:///{(data_dir / 'database' / 'nexus.db').as_posix()}"
+    settings = Settings.load(env={"NEXUS_DATA_DIR": str(data_dir),
+                                  "NEXUS_DATABASE_URL": db_url,
+                                  "NEXUS_GITHUB_OWNER": OWNER,
                                   "OLLAMA_BASE_URL": "http://127.0.0.1:9",
                                   "NEXUS_MEMORY_EMBEDDINGS": "off",
                                   "NEXUS_API_TOKEN": E2E_TOKEN,
@@ -359,6 +362,10 @@ def main() -> None:
                                   "NEXUS_CYCLE_GRACE_HOURS": "6",
                                   "NEXUS_CYCLE_CATCHUP_HOURS": "18"},
                              root=data_dir)
+    if settings.stop_file.resolve().parent != data_dir.resolve():
+        raise RuntimeError(
+            f"E2E STOP file must stay isolated inside {data_dir}, got {settings.stop_file}"
+        )
     db = Database(settings.database_url)
     db.create_all()
     seed(settings, db)

@@ -171,28 +171,89 @@ test("live scene follows a backend event it did not cause (SSE push, no reload)"
   expect(navigations).toBe(0);
 });
 
-test("emergency stop round-trip through the dashboard", async ({ page, consoleErrors }) => {
+test("emergency stop round-trip through the dashboard", async ({ page, request, consoleErrors }) => {
   void consoleErrors;
+  let resumeCalls = 0;
+  const resumeBodies: unknown[] = [];
+  page.on("request", (req) => {
+    if (req.method() === "POST" && req.url().endsWith("/control/resume")) {
+      resumeCalls += 1;
+      try { resumeBodies.push(req.postDataJSON()); } catch { resumeBodies.push(null); }
+    }
+  });
   await page.goto("/security");
   await ready(page);
   await page.getByRole("button", { name: "Emergency stop" }).click();
   await expect(page.locator("[data-agent-state]")).toHaveAttribute("data-agent-state", "stopped");
   await expect(page.locator(".stage-caption-agent")).toHaveText("agent at Audit vault");
+
   await page.getByRole("button", { name: "Resume agent" }).click();
   const dialog = page.getByRole("dialog", { name: "Confirm Resume Agent" });
   await expect(dialog).toBeVisible();
   await expect(dialog).toContainText("STOP active");
-  await expect(dialog.getByRole("button", { name: "Confirm resume" })).toBeDisabled();
+  const confirmBtn = dialog.getByRole("button", { name: "Confirm resume" });
+  const reasonBox = dialog.getByLabel("Reason (required, recorded in the audit log)");
+  await expect(confirmBtn).toBeDisabled();
+  await reasonBox.fill("   ");
+  await expect(confirmBtn).toBeDisabled();
   await dialog.getByRole("button", { name: "Cancel" }).click();
   await expect(dialog).toBeHidden();
+  expect(resumeCalls).toBe(0);
   await expect(page.locator("[data-agent-state]")).toHaveAttribute("data-agent-state", "stopped");
+
   await page.getByRole("button", { name: "Resume agent" }).click();
   await expect(dialog).toBeVisible();
-  await dialog.getByLabel("Reason (required, recorded in the audit log)")
-    .fill("end-to-end confirmed resume test");
-  await dialog.getByRole("button", { name: "Confirm resume" }).click();
+  await reasonBox.fill("end-to-end confirmed resume test");
+  await confirmBtn.click();
   await expect(dialog).toBeHidden();
+  expect(resumeCalls).toBe(1);
+  expect(resumeBodies[0]).toEqual({
+    reason: "end-to-end confirmed resume test",
+    confirm: true,
+  });
+  expect((await (await request.get(`${API}/api/policy`)).json()).stop).toBe(false);
+  await expect(page.locator(".control-banner[data-tone='success']")).toBeVisible();
   await expect(page.locator("[data-agent-state]")).toHaveAttribute("data-agent-state", "scanning");
+});
+
+test.describe("resume error handling", () => {
+  test.use({ allowErrors: /500 \(Internal Server Error\)/ });
+
+  test("resume confirmation shows visible error when backend rejects resume", async ({
+    page, request, consoleErrors }) => {
+    void consoleErrors;
+    await page.goto("/security");
+    await ready(page);
+    await page.getByRole("button", { name: "Emergency stop" }).click();
+    await expect(page.locator("[data-agent-state]")).toHaveAttribute("data-agent-state", "stopped");
+
+    try {
+      await page.route("**/control/resume", async (route) => {
+        await route.fulfill({
+          status: 500,
+          contentType: "application/json",
+          body: JSON.stringify({ error: "simulated resume failure" }),
+        });
+      });
+      await page.getByRole("button", { name: "Resume agent" }).click();
+      const dialog = page.getByRole("dialog", { name: "Confirm Resume Agent" });
+      await expect(dialog).toBeVisible();
+      await dialog.getByLabel("Reason (required, recorded in the audit log)")
+        .fill("attempt that backend rejects");
+      await dialog.getByRole("button", { name: "Confirm resume" }).click();
+      await expect(dialog.getByRole("alert")).toContainText("simulated resume failure");
+      await expect(dialog.getByRole("alert")).toContainText("STOP remains active");
+      await expect(dialog).toBeVisible();
+      await expect(page.locator(".control-banner[data-tone='success']")).toHaveCount(0);
+      await expect(page.locator("[data-agent-state]")).toHaveAttribute("data-agent-state", "stopped");
+    } finally {
+      await page.unroute("**/control/resume");
+      expect((await request.post(`${API}/api/control/resume`, {
+        headers: { "X-Nexus-Token": "nexus-e2e-token" },
+        data: { reason: "restore after resume error test", confirm: true },
+      })).status()).toBe(200);
+    }
+  });
 });
 
 test("notification centre: unread badge, delivery status and acknowledge round-trip", async ({

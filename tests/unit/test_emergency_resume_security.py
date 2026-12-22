@@ -330,3 +330,149 @@ def test_resume_failure_when_unlink_fails_or_stop_persists(
     assert rows2[-1].details["resulting_stop"] is True
     assert "still present" in rows2[-1].details["error"]
     _assert_chain_ok(db)
+
+
+# ------------------------------------------------------------------ CLI resume hardening
+def _run_cli_isolated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, argv: list[str]
+) -> tuple[int, Settings, Database]:
+    from nexus import cli
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    db_url = f"sqlite:///{(data_dir / 'nexus.db').as_posix()}"
+    monkeypatch.setenv("NEXUS_ROOT", str(tmp_path))
+    monkeypatch.setenv("NEXUS_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("NEXUS_DATABASE_URL", db_url)
+    settings = Settings.load(
+        env={
+            "NEXUS_ROOT": str(tmp_path),
+            "NEXUS_DATA_DIR": str(data_dir),
+            "NEXUS_DATABASE_URL": db_url,
+        },
+        root=tmp_path,
+    )
+    assert settings.stop_file.resolve().is_relative_to(tmp_path.resolve())
+    db = Database(db_url)
+    db.create_all()
+    code = cli.main(argv)
+    return code, settings, db
+
+
+def _seed_stop(tmp_path: Path) -> Path:
+    stop = tmp_path / "data" / "STOP"
+    stop.parent.mkdir(parents=True, exist_ok=True)
+    stop.write_text("stopped for isolated cli test\n", encoding="utf-8")
+    return stop
+
+
+def test_cli_resume_rejects_missing_confirm_and_invalid_reasons(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stop = _seed_stop(tmp_path)
+    cases = [
+        (["resume"], "missing_confirmation"),
+        (["resume", "--reason", "valid reason"], "missing_confirmation"),
+        (["resume", "--confirm"], "missing_reason"),
+        (["resume", "--confirm", "--reason", ""], "missing_reason"),
+        (["resume", "--confirm", "--reason", "   \t\n\u2003\u00a0  "], "missing_reason"),
+        (["resume", "--confirm", "--reason", "x" * 501], "reason_too_long"),
+    ]
+    for argv, expected_outcome in cases:
+        code, settings, db = _run_cli_isolated(tmp_path, monkeypatch, argv)
+        assert code == 2
+        assert settings.stop_file == stop and stop.exists() is True
+        rows = _audit_rows(db)
+        assert rows[-1].actor == "cli"
+        assert rows[-1].action == "emergency.resume_rejected"
+        assert rows[-1].details["outcome"] == expected_outcome
+        assert rows[-1].details["previous_stop"] is True
+        assert rows[-1].details["resulting_stop"] is True
+        assert rows[-1].details["request_source"] == "cli"
+        assert rows[-1].details["authenticated_principal"] == "cli_local_operator"
+        _assert_chain_ok(db)
+
+
+def test_cli_resume_success_redaction_and_already_resumed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stop = _seed_stop(tmp_path)
+    secret_like = "ghp_" + "Z9y8X7w6" * 5
+    code, settings, db = _run_cli_isolated(
+        tmp_path,
+        monkeypatch,
+        ["resume", "--reason", f"  Owner verified ({secret_like})  ", "--confirm"],
+    )
+    assert code == 0
+    assert settings.stop_file == stop and stop.exists() is False
+    rows = _audit_rows(db)
+    assert [r.action for r in rows] == ["emergency.resume_requested", "emergency.resume"]
+    for row in rows:
+        assert row.actor == "cli"
+        assert row.details["confirm"] is True
+        assert row.details["operation"] == "resume"
+        assert row.details["request_source"] == "cli"
+        assert row.details["source_verified"] is True
+        assert secret_like not in str(row.details)
+    assert rows[1].details["previous_stop"] is True
+    assert rows[1].details["resulting_stop"] is False
+    assert rows[1].details["outcome"] == "resumed"
+
+    # Calling again while already resumed records noop safely.
+    code2, _, db2 = _run_cli_isolated(
+        tmp_path,
+        monkeypatch,
+        ["resume", "--reason", "second call when already resumed", "--confirm"],
+    )
+    assert code2 == 0
+    rows2 = _audit_rows(db2)
+    assert rows2[-1].action == "emergency.resume_noop"
+    assert rows2[-1].details["outcome"] == "already_resumed"
+    assert rows2[-1].details["previous_stop"] is False
+    assert rows2[-1].details["resulting_stop"] is False
+    _assert_chain_ok(db2)
+
+
+def test_cli_resume_handles_filesystem_errors_and_persistent_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stop = _seed_stop(tmp_path)
+    orig_unlink = Path.unlink
+
+    def boom_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self == stop:
+            raise OSError("disk read-only")
+        orig_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", boom_unlink)
+    code1, _, db1 = _run_cli_isolated(
+        tmp_path,
+        monkeypatch,
+        ["resume", "--reason", "cli os error test", "--confirm"],
+    )
+    assert code1 == 1
+    assert stop.exists() is True
+    rows1 = _audit_rows(db1)
+    assert rows1[-2].action == "emergency.resume_requested"
+    assert rows1[-1].action == "emergency.resume_failed"
+    assert rows1[-1].details["outcome"] == "failed"
+    assert rows1[-1].details["resulting_stop"] is True
+
+    def noop_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self == stop:
+            return
+        orig_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", noop_unlink)
+    code2, _, db2 = _run_cli_isolated(
+        tmp_path,
+        monkeypatch,
+        ["resume", "--reason", "cli persistent stop test", "--confirm"],
+    )
+    assert code2 == 1
+    assert stop.exists() is True
+    rows2 = _audit_rows(db2)
+    assert rows2[-1].action == "emergency.resume_failed"
+    assert rows2[-1].details["resulting_stop"] is True
+    assert "still present" in rows2[-1].details["error"]
+    _assert_chain_ok(db2)

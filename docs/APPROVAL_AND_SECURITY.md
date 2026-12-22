@@ -69,7 +69,7 @@ On the dashboard, use **Autonomy & approvals** → *Waiting for you*.
 |---|---|---|
 | Pause everything | `uv run nexus stop` (dashboard: **Emergency stop**) | Creates `data\STOP`; no new side effect starts. Running scans stop between steps. |
 | Pause and clear the queue | `uv run nexus stop --cancel` | Also cancels queued jobs |
-| Resume | `uv run nexus resume` | Removes `data\STOP` |
+| Resume | `uv run nexus resume --reason "…" --confirm` | Requires explicit confirmation and a 1–500 char reason (redacted & audited); verifies `data\STOP` is cleared |
 | Kill switch | `uv run nexus autonomy kill --reason "…"` | Emergency stop **and** global mode 1 (observe), cancels queued jobs, asks running ones to stop. The previous mode is remembered. Audited. |
 
 ## 5. Inspect the audit history
@@ -107,6 +107,12 @@ target substring and actor. On the dashboard, **Security & audit** shows the cha
 - **Where the token lives:** the dashboard server reads `NEXUS_API_TOKEN` at request time and adds
   it only to its own server-side calls. It is never in the browser bundle, the HTML or any API
   response.
+- **Optional dashboard-proxy attribution:** set a separate secret in `NEXUS_DASHBOARD_PROXY_TOKEN`
+  for both the FastAPI backend and the Next.js server so `POST /api/control/resume` can
+  cryptographically verify dashboard-proxy calls (`actor="dashboard_proxy"`,
+  `source_verified=true`). Never reuse `NEXUS_API_TOKEN` or expose it to browser JavaScript.
+  When unset, resume calls are honestly logged as `direct_api_or_local_proxy`
+  (`source_verified=false`).
 - **Website protection:** the dashboard refuses control requests from other sites (`Origin` /
   `Sec-Fetch-Site`, 403). It also refuses any `Host` other than `localhost`, `127.0.0.1`, `[::1]`
   or `NEXUS_DASHBOARD_HOSTS` (403), which blocks DNS rebinding.
