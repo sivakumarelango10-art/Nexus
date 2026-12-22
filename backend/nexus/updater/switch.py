@@ -172,7 +172,8 @@ class Switch:
     def finish(self, status: str, error: str | None = None) -> int:
         self.state.update(status=status, error=error, finished_at=now())
         self.save()
-        self.marker.unlink(missing_ok=True)
+        if status != "rollback_failed":  # its marker makes the start script try again
+            self.marker.unlink(missing_ok=True)
         return 0 if status == "installed" else 1
 
     # ------------------------------------------------------------------ helpers
@@ -321,8 +322,10 @@ class Switch:
     # ------------------------------------------------------------------ going back
 
     def restore_database(self) -> None:
-        """Only after the new version ran: it may have changed the database."""
-        if not self.state["new_version_started"] or not self.db_copy.exists():
+        """Only after the new version ran: it may have changed the database. Only once: the old
+        version may have written to it since."""
+        if (not self.state["new_version_started"] or self.state.get("database_restored")
+                or not self.db_copy.exists()):
             return
         self.failed.mkdir(parents=True, exist_ok=True)
         with contextlib.suppress(sqlite3.Error, SwitchError):  # kept for a later look
@@ -336,6 +339,7 @@ class Switch:
                 if live.exists():
                     self.set_aside_as_failed(live)
             copy_sqlite(self.db_copy, self.database)
+        self.state["database_restored"] = True  # saved with this step
 
     def restore_folders(self) -> None:
         for rel in self.plan["replace"]:
@@ -405,19 +409,22 @@ class Switch:
         return code
 
     def recover(self) -> int:
-        """The switch was cut off (power loss, killed). Go back to the old version."""
+        """The switch was cut off (power loss, killed) or could not go back. Go back now."""
         if self.journal_path.exists():
             seen = json.loads(self.journal_path.read_text(encoding="utf-8"))
-            if seen.get("status") != "running":
+            if seen.get("status") not in ("running", "rollback_failed"):
                 self.marker.unlink(missing_ok=True)
                 return 0
-            if pid_running(int(seen.get("pid") or 0)) and seen.get("pid") != os.getpid():
+            if (seen["status"] == "running" and seen.get("pid") != os.getpid()
+                    and pid_running(int(seen.get("pid") or 0))):
                 return 3  # still working
-            self.state = {**seen, "pid": os.getpid()}
+            self.state = {**seen, "pid": os.getpid(), "status": "running"}
+            self.marker.write_text(json.dumps({**json.loads(self.marker.read_text(
+                encoding="utf-8")), "pid": os.getpid()}), encoding="utf-8")
         lock = self.root / ".git" / "index.lock"
         if lock.exists():  # left by the git command that was cut off
             self.set_aside_as_failed(lock)
-        return self.go_back("the update was cut off half-way")
+        return self.go_back(self.state["error"] or "the update was cut off half-way")
 
 
 def main(argv: list[str]) -> int:

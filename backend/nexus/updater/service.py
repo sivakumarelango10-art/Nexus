@@ -447,12 +447,12 @@ class Updater:
         """Copy finished switch results into the database, audit log and notifications."""
         with self.db.session() as s:
             open_rows = [(r.id, r.status, r.pid) for r in s.scalars(
-                select(SelfUpdate).where(SelfUpdate.status.in_(ACTIVE)))]
+                select(SelfUpdate).where(SelfUpdate.status.in_((*ACTIVE, "rollback_failed"))))]
         done = []
         for update_id, status, pid in open_rows:
             alive = pid is not None and switch.pid_running(pid)
             journal = _read_json(self.work_dir(update_id) / "result.json")
-            if journal is not None and journal.get("status") != "running":
+            if journal is not None and journal.get("status") not in ("running", status):
                 self._end(update_id, str(journal["status"]), journal.get("error"),
                           journal.get("steps") or [])
                 done.append(update_id)
@@ -473,11 +473,14 @@ class Updater:
         error = redact(error) if error else None
         with self.db.session() as s:
             row = s.get(SelfUpdate, update_id)
-            if row is None or row.status not in ACTIVE:
+            # Going back can succeed at a later try.
+            if row is None or not (row.status in ACTIVE or (row.status, status) == (
+                    "rollback_failed", "rolled_back")):
                 return
             row.status, row.error = status, error
             row.finished_at = datetime.now(UTC)
-            row.steps = [*row.steps, *(more_steps or [])]
+            more = more_steps or []
+            row.steps = [*(x for x in row.steps if x not in more), *more]
             to_sha = row.to_sha
             audit.append(s, "updater", f"update.{status}", self.settings.self_full_name,
                          {"update": update_id, "from": row.from_sha, "to": to_sha,
@@ -494,7 +497,7 @@ class Updater:
         }.get(status, f"{error} See docs/SELF_CARE.md, \"If going back fails\".")
         notify(self.db, self.settings, Event(Category.SELF_UPDATE, severity, title, text,
                                              source="updater",
-                                             dedupe_key=f"self-update:{update_id}"))
+                                             dedupe_key=f"self-update:{update_id}:{status}"))
 
     def progress(self, row: SelfUpdate) -> dict[str, Any]:
         steps = list(row.steps)

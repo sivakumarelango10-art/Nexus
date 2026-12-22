@@ -367,7 +367,7 @@ async def test_a_cut_while_files_were_written_keeps_a_copy_and_resets(
     update_id = await prepared(nexus, updater)
     first = switcher(nexus, updater, update_id)
     first.previous.mkdir(parents=True)
-    first.marker.write_text("{}")
+    first.marker.write_text('{"pid": 0}')
     first.save()
     (nexus.root / "version.txt").write_text("half-written")
     (nexus.root / ".git" / "index.lock").write_text("")
@@ -407,9 +407,24 @@ async def test_going_back_that_fails_is_reported_as_such(nexus: Installation, up
     updater.settle()
     seen = row(nexus, update_id)
     assert seen.status == "rollback_failed" and "disk is full" in (seen.error or "")
+    assert updater.marker.exists()  # so the start script tries again
     with nexus.db.session() as s:
         n = s.query(Notification).filter_by(category="self_update").one()
         assert n.severity == "CRITICAL"
+    assert updater.settle() == []  # told once
+
+    # What the old version wrote in the meantime is kept: the database is restored only once.
+    con = sqlite3.connect(nexus.root / "data" / "database" / "nexus.db")
+    con.execute("CREATE TABLE written_since (x)")
+    con.close()
+    assert switcher(nexus, updater, update_id).recover() == 1
+    nexus.assert_old()
+    assert "written_since" in nexus.tables()
+    assert updater.settle() == [update_id]
+    seen = row(nexus, update_id)
+    assert seen.status == "rolled_back"
+    names = [(x["name"], x["started_at"]) for x in seen.steps]
+    assert len(names) == len(set(names))
 
 
 # ------------------------------------------------------------------ emergency STOP

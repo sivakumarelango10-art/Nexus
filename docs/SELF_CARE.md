@@ -67,7 +67,7 @@ A version that failed once is not tried again by itself. You can still start it 
 
 NEXUS may be stopped. Everything needed is in `workspace\updates\<number>\`: the reason in
 `result.json`, the old version in `previous\` (`.venv`, dashboard folders, `nexus.db`), and
-`from_sha` in `plan.json`. Try the automatic way again first:
+`from_sha` in `plan.json`. Try the automatic way again first. It continues where it stopped:
 
 ```powershell
 scripts\windows\start_nexus.ps1
