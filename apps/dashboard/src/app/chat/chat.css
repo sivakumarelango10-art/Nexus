@@ -95,6 +95,7 @@
   .chat { grid-template-columns: minmax(0, 1fr); height: auto; }
   .chat .chat-main { height: max(440px, calc(100dvh - 250px)); }
   .chat .chat-side { max-height: 360px; }
+  .chat-convs { flex: 0 1 auto; }  /* no fixed height to fill here, so the content sets it */
   .chat-options select { width: 150px; }
   .chat-question { max-width: 90%; }
 }

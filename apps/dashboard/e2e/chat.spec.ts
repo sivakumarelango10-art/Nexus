@@ -129,6 +129,9 @@ test("chat: usable on a phone, nothing spills sideways", async ({ page, consoleE
     - document.documentElement.clientWidth);
   expect(spill).toBeLessThanOrEqual(0);
   await expect(page.getByRole("button", { name: "Send" })).toBeInViewport();
+  const saved = page.locator(".chat-conv").first(); // the list under the chat is not squashed
+  await saved.scrollIntoViewIfNeeded();
+  await expect(saved).toBeInViewport({ ratio: 1 });
 });
 
 test("chat is refused from another origin and without the token", async ({ request }) => {
