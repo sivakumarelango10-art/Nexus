@@ -520,8 +520,9 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
                 if payload != last:
                     last = payload
                     yield f"event: state\ndata: {payload}\n\n"
-                elif ticks % 10 == 0:
-                    yield ": keep-alive\n\n"
+                elif ticks % 5 == 0:
+                    # an event, not a comment: the page can tell a quiet stream from a dead one
+                    yield "event: ping\ndata: {}\n\n"
                 ticks += 1
                 await asyncio.sleep(2)
 

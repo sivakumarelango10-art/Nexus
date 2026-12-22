@@ -38,7 +38,8 @@ export default function Security() {
         {policy.status === "loading" ? <Skeleton rows={4} /> :
           policy.status === "error" ? <Empty>{`Could not load policy: ${policy.error}`}</Empty> : (
             <dl className="facts">
-              <dt>Write scope</dt><dd>{policy.data.write_scope.join(", ")}</dd>
+              <dt>Write scope</dt><dd>{policy.data.write_scope.join(", ")
+                || <>None: no repository is listed in <code>NEXUS_WRITE_ALLOWLIST</code></>}</dd>
               <dt>Automatic merge</dt><dd>{policy.data.auto_merge ? "private fixture only: low-risk, verified, SHA-pinned; real repositories need your approval" : "disabled: every merge needs your approval"}</dd>
               <dt>Autonomy modes</dt><dd><Link href="/autonomy">Autonomy &amp; approvals</Link></dd>
               <dt>Daily PR cap</dt><dd className="num">{policy.data.max_prs_per_day}</dd>

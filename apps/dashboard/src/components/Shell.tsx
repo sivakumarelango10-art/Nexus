@@ -92,6 +92,9 @@ export function Shell({ children, avatarUrl, avatarLiteUrl }: { children: ReactN
     receivedAt: number | null;
   } | null>(null);
   const reasonRef = useRef<HTMLTextAreaElement | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false); // narrow screens only; the sidebar otherwise
+  const navRef = useRef<HTMLElement | null>(null);
+  const menuRef = useRef<HTMLButtonElement | null>(null);
   const agent = live.state?.agent.state ?? "idle";
   const stopped = liveStopOverride && liveStopOverride.receivedAt === live.receivedAt
     ? liveStopOverride.value
@@ -115,6 +118,24 @@ export function Shell({ children, avatarUrl, avatarLiteUrl }: { children: ReactN
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [resumeOpen, busy]);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      setMenuOpen(false);
+      menuRef.current?.focus();
+    };
+    const onPointer = (event: PointerEvent) => {
+      if (!navRef.current?.contains(event.target as Node)) setMenuOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("pointerdown", onPointer);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("pointerdown", onPointer);
+    };
+  }, [menuOpen]);
 
   function onTopbarControl() {
     if (stopped) {
@@ -196,25 +217,39 @@ export function Shell({ children, avatarUrl, avatarLiteUrl }: { children: ReactN
     return null;
   }
 
+  const isActive = (href: string) => (href === "/" ? pathname === "/" : pathname.startsWith(href));
+  const here = NAV.flatMap((g) => g.items).find((item) => isActive(item.href))?.label ?? "NEXUS";
+  const waiting = unread + pending;
+
   return (
     <div className="shell">
       <a className="skip" href="#main">Skip to content</a>
-      <nav className="sidebar" aria-label="Primary">
+      <nav className="sidebar" aria-label="Primary" ref={navRef}>
         <div className="brand">
           <svg className="brand-mark" viewBox="0 0 24 24" aria-hidden="true">
             <circle cx="12" cy="12" r="9" /><path d="M12 3v4M12 12l5-3" />
           </svg>
           <span>NEXUS</span>
         </div>
+        <span className="nav-here">{here}</span>
+        <button type="button" className="btn nav-toggle" ref={menuRef} aria-expanded={menuOpen}
+          aria-controls="nav-groups" onClick={() => setMenuOpen((o) => !o)}>
+          Menu
+          <span className="nav-badge num" data-severity={unread ? alerts?.highest ?? undefined
+            : "WARNING"} data-empty={waiting === 0 || undefined}
+            aria-label={`${waiting} need your attention`}>{badgeText(waiting)}</span>
+        </button>
+        <div className="nav-groups" id="nav-groups" data-open={menuOpen}>
         {NAV.map((section) => (
           <div className="nav-group" key={section.group}>
             <p className="nav-group-label" id={`nav-${section.group}`}>{section.group}</p>
             <ul aria-labelledby={`nav-${section.group}`}>
               {section.items.map((item) => {
-                const active = item.href === "/" ? pathname === "/" : pathname.startsWith(item.href);
+                const active = isActive(item.href);
                 return (
                   <li key={item.href}>
                     <Link href={item.href} aria-current={active ? "page" : undefined}
+                      onClick={() => setMenuOpen(false)}
                       className={active ? "nav-link active" : "nav-link"}>
                       <svg className="nav-icon" viewBox="0 0 24 24" aria-hidden="true">
                         {GLYPHS[item.icon]}</svg>
@@ -227,14 +262,15 @@ export function Shell({ children, avatarUrl, avatarLiteUrl }: { children: ReactN
             </ul>
           </div>
         ))}
+        </div>
         <p className="sidebar-foot"><span className="fixed-text">
           {`Version ${live.state?.version ?? "—"}, runs on this PC`}</span></p>
       </nav>
       <div className="workspace">
         <header className="topbar">
-          <div className="status-line" data-tone={summary.tone} aria-live="polite">
+          <div className="status-line" data-tone={summary.tone}>
             <span className="status-mark" aria-hidden="true" />
-            <span className="status-text">{summary.text}</span>
+            <span className="status-text" aria-live="polite" title={summary.text}>{summary.text}</span>
             <span className="agent-status" data-agent-state={agent}>
               <span className={`dot dot-${agent}`} aria-hidden="true" />
               <span className="agent-label">Agent <strong>{agent}</strong></span>
@@ -243,8 +279,9 @@ export function Shell({ children, avatarUrl, avatarLiteUrl }: { children: ReactN
           </div>
           <div className="topbar-right">
             <span className={`conn conn-${live.connection}`} data-connection={live.connection}>
-              {`${CONNECTION_LABEL[live.connection]}${now && live.receivedAt
-                ? `, updated ${relative(live.receivedAt, now)}` : ""}`}
+              {CONNECTION_LABEL[live.connection]}
+              {now && live.receivedAt ? <span className="conn-detail">
+                {`, updated ${relative(live.receivedAt, now)}`}</span> : null}
             </span>
             <IstClock />
             <button type="button" className={stopped ? "btn btn-resume" : "btn btn-stop"}

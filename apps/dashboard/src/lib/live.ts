@@ -9,6 +9,7 @@ export type Connection = "connecting" | "live" | "stale" | "offline";
 export interface LiveSnapshot {
   state: NexusState | null;
   connection: Connection;
+  /** When the data last changed. */
   receivedAt: number | null;
 }
 
@@ -17,16 +18,18 @@ export function backoff(attempt: number): number {
   return Math.min(30_000, 1000 * 2 ** Math.max(0, attempt));
 }
 
-/** Data older than this is shown as stale, never as live. */
-export const STALE_AFTER_MS = 15_000;
+/** The API sends data or a ping at least every 10 seconds. After this much silence the page says
+ *  "stale", even if the connection still claims to be open. */
+export const STALE_AFTER_MS = 25_000;
 
 type Listener = () => void;
 
-class LiveStore {
+export class LiveStore {
   private snapshot: LiveSnapshot = { state: null, connection: "connecting", receivedAt: null };
   private listeners = new Set<Listener>();
   private source: EventSource | null = null;
   private attempt = 0;
+  private heardAt = 0;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private staleTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -56,10 +59,15 @@ class LiveStore {
       try {
         const state = JSON.parse((event as MessageEvent<string>).data) as NexusState;
         this.attempt = 0;
-        this.set({ state, connection: "live", receivedAt: Date.now() });
+        this.heardAt = Date.now();
+        this.set({ state, connection: "live", receivedAt: this.heardAt });
       } catch {
         // malformed frame: keep the last good state, it will be marked stale by the timer
       }
+    });
+    source.addEventListener("ping", () => {
+      this.heardAt = Date.now();
+      if (this.snapshot.state && this.snapshot.connection !== "live") this.set({ connection: "live" });
     });
     source.onerror = () => {
       source.close();
@@ -69,10 +77,8 @@ class LiveStore {
     };
     if (!this.staleTimer) {
       this.staleTimer = setInterval(() => {
-        const { receivedAt, connection } = this.snapshot;
-        if (connection === "live" && receivedAt && Date.now() - receivedAt > STALE_AFTER_MS) {
-          // the server only sends on change; a silent but open stream is still live
-          if (this.source?.readyState !== EventSource.OPEN) this.set({ connection: "stale" });
+        if (this.snapshot.connection === "live" && Date.now() - this.heardAt > STALE_AFTER_MS) {
+          this.set({ connection: "stale" });
         }
       }, 5000);
     }

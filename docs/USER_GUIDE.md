@@ -31,19 +31,21 @@ Open <http://localhost:3000>. The dashboard only listens on this PC.
 
 | Page | Use it to |
 |---|---|
-| **Overview** | See the 3D command centre: the avatar's state is the backend's real job state; the live activity feed and the emergency stop button |
+| **Overview** | See the 3D command centre: the avatar's state is the backend's real job state; the live activity feed and the emergency stop button. "Needs attention" lists an active stop, waiting approvals and unread alerts; numbers, categories, jobs and repairs open their page |
 | **Chat** | Ask the agents a question; NEXUS picks the agent and says why, or you choose one. Chat only answers: work starts when you press its button. What stays on this PC: [AGENT_CHAT](AGENT_CHAT.md). Speak and listen: [VOICE](VOICE.md) |
-| **Repositories** | See each repository's last scan: verdict (`clean`, `findings`, `partial`, `empty`, `failed`), coverage, confidence, checks per category, findings with evidence. Mark a finding a false positive or an accepted risk (reason required) |
+| **Repositories** | See each repository's last scan: verdict (`clean`, `findings`, `partial`, `empty`, `failed`), coverage, confidence, checks per category, findings with evidence. Mark a finding a false positive or an accepted risk (reason required). Click a column name to sort |
 | **Autonomous tasks** | See the job queue (scans, repairs, approvals) and the repair jobs with their patches and pull requests. Cancel a job with `uv run nexus jobs --cancel ID` |
 | **Agents** | Start a repository review or a repair, follow each agent's task and messages, cancel a goal |
 | **Memory** | Search what NEXUS has learned; add an instruction or decision; correct or forget an entry |
-| **Autonomy & approvals** | Approve or reject pending actions; change the global limit or a repository's policy; kill switch |
+| **Autonomy & approvals** | Approve or reject pending actions; change the global limit or a repository's policy (mode, operations, files and lines per fix, pull requests a day, a note); kill switch |
 | **Project creator** | Review project ideas; creating a repository always needs your approval |
 | **Integrations** | See AI providers, GitHub, notifications and platform services in one place, each with a real test button (GitHub rate-limit call, provider health pass, live doctor checks) and a receipt in the test history. "Send TEST notification…" asks before it sends. Secrets are never entered here: each panel shows the terminal command that configures it (`/providers` redirects here) |
 | **Security & audit** | Check the audit chain and the effective safety policy: write scope, automatic merge, daily PR cap, sandbox, emergency stop |
 | **Notifications** | Read and acknowledge alerts; see the nightly cycle runs and recover a missed one |
 
-A pending-approval badge appears in the navigation when something waits for you.
+A pending-approval badge appears in the navigation when something waits for you. On a phone, press
+**Menu** for all pages; its badge counts unread alerts and waiting approvals. A selected repository,
+repair or goal is part of the address, so a bookmark or a reload opens it again.
 
 ### The 3D command centre
 

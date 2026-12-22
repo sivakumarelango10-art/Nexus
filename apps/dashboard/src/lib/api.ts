@@ -16,6 +16,30 @@ export async function getJson<T>(path: string, signal?: AbortSignal): Promise<T>
   return (await response.json()) as T;
 }
 
+/** The API's own explanation: FastAPI sends `detail` as text, or as a list for invalid input. */
+function reasonFrom(data: unknown, fallback: string): string {
+  const { detail, error } = (data ?? {}) as { detail?: unknown; error?: unknown };
+  for (const value of [detail, error]) {
+    if (typeof value === "string" && value) return value;
+    if (Array.isArray(value)) {
+      const parts = value.map((v) => (v as { msg?: unknown })?.msg).filter((m) => typeof m === "string");
+      if (parts.length) return parts.join("; ");
+    }
+  }
+  return fallback;
+}
+
+async function postJson<T>(path: string, body: unknown, what: string): Promise<T> {
+  const response = await fetch(path, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  const data: unknown = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new ApiError(response.status, reasonFrom(data, `${what} failed (HTTP ${response.status})`));
+  }
+  return data as T;
+}
+
 /** Control actions go through the dashboard's own server route so the API token never
  *  reaches the browser. */
 export async function control(
@@ -58,40 +82,18 @@ export type NotificationAction =
 
 /** Notification management also goes through the dashboard server (token stays server-side). */
 export async function notificationAction(body: NotificationAction): Promise<unknown> {
-  const response = await fetch("/control/notifications", {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
-  });
-  if (!response.ok) {
-    let reason = `HTTP ${response.status}`;
-    try {
-      const data = (await response.json()) as { error?: unknown; detail?: unknown };
-      const text = data.error ?? data.detail;
-      if (typeof text === "string" && text) reason = text;
-    } catch { /* not JSON: keep the status */ }
-    throw new ApiError(response.status, reason);
-  }
-  return response.json();
+  return postJson("/control/notifications", body, "The request");
 }
 
 /** Real connection test for one integration (token added server-side, receipt audited). */
 export async function integrationTest(target: IntegrationTarget): Promise<IntegrationTestResult> {
-  const response = await fetch("/control/integrations", {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ target }),
-  });
-  if (!response.ok) throw new ApiError(response.status, `${target} test failed`);
-  return (await response.json()) as IntegrationTestResult;
+  return postJson("/control/integrations", { target }, `${target} test`);
 }
 
 export type TriageStatus = "false_positive" | "accepted_risk" | "open";
 
 export async function triageFinding(id: number, status: TriageStatus, reason: string): Promise<unknown> {
-  const response = await fetch("/control/findings", {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ id, status, reason }),
-  });
-  if (!response.ok) throw new ApiError(response.status, `triage ${status} failed`);
-  return response.json();
+  return postJson("/control/findings", { id, status, reason }, "Saving");
 }
 
 export type AgentAction =
@@ -102,14 +104,7 @@ export type AgentAction =
 /** Starting and cancelling agent goals goes through the dashboard server (token stays
  *  server-side), like the autonomy controls. */
 export async function agentAction<T = unknown>(body: AgentAction): Promise<T> {
-  const response = await fetch("/control/agents", {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
-  });
-  const data = (await response.json().catch(() => ({}))) as { detail?: string; error?: string };
-  if (!response.ok) {
-    throw new ApiError(response.status, data.detail ?? data.error ?? `${body.action} failed`);
-  }
-  return data as T;
+  return postJson("/control/agents", body, body.action);
 }
 
 export type MemoryAction =
@@ -119,14 +114,7 @@ export type MemoryAction =
 
 /** Memory changes go through the dashboard server (token stays server-side). */
 export async function memoryAction<T = unknown>(body: MemoryAction): Promise<T> {
-  const response = await fetch("/control/memory", {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
-  });
-  const data = (await response.json().catch(() => ({}))) as { detail?: string; error?: string };
-  if (!response.ok) {
-    throw new ApiError(response.status, data.detail ?? data.error ?? `${body.action} failed`);
-  }
-  return data as T;
+  return postJson("/control/memory", body, body.action);
 }
 
 export type AutonomyAction =
@@ -140,14 +128,7 @@ export type AutonomyAction =
 /** Autonomy changes and approval decisions go through the dashboard server (token stays
  *  server-side). Errors carry the API's message so the page can say why. */
 export async function autonomyAction<T = unknown>(body: AutonomyAction): Promise<T> {
-  const response = await fetch("/control/autonomy", {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
-  });
-  const data = (await response.json().catch(() => ({}))) as { detail?: string; error?: string };
-  if (!response.ok) {
-    throw new ApiError(response.status, data.detail ?? data.error ?? `${body.action} failed`);
-  }
-  return data as T;
+  return postJson("/control/autonomy", body, body.action);
 }
 
 export function relativeTime(iso: string | null, now = Date.now()): string {

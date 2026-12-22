@@ -42,7 +42,7 @@ export function Stage({ avatarUrl, avatarLiteUrl, agent, pathname, state }: {
   );
 
   return (
-    <section className="stage" aria-label="Command center" data-mode={mode}
+    <section className="stage" aria-label="Command centre" data-mode={mode}
       data-gl={lost ? "lost" : render?.mode ?? "probe"} data-reduced-motion={reduced}>
       {render?.mode === "3d" && (
         <div className="stage-layer" aria-hidden="true" style={{ opacity: lost ? 0 : 1 }}>

@@ -1,5 +1,5 @@
+import { forwardPost } from "@/lib/forward";
 import { checkSameOrigin, extraAllowedHosts } from "@/lib/request-guard";
-import { apiToken, backendUrl } from "@/lib/server-config";
 
 export const dynamic = "force-dynamic";
 
@@ -43,16 +43,5 @@ export async function POST(req: Request) {
   }
   const forward = typeof body === "object" && body !== null ? route(body as Body) : null;
   if (!forward) return Response.json({ error: "invalid agents request" }, { status: 400 });
-  const token = apiToken();
-  try {
-    const response = await fetch(`${backendUrl()}${forward.path}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...(token ? { "X-Nexus-Token": token } : {}) },
-      body: JSON.stringify(forward.payload),
-      cache: "no-store",
-    });
-    return Response.json(await response.json(), { status: response.status });
-  } catch {
-    return Response.json({ error: "backend unreachable" }, { status: 502 });
-  }
+  return forwardPost(forward.path, forward.payload);
 }

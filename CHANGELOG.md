@@ -3,6 +3,20 @@
 All notable changes to NEXUS AI. Dates are commit dates (UTC). A readable summary for each
 release is in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## Unreleased: dashboard bug fixes (2026-12-22)
+
+- Phones: every page is in one **Menu**, tables become cards, and list rows show their full text.
+- "Needs attention" also lists waiting approvals and an active emergency stop. Numbers, categories,
+  jobs and repairs on the Overview are links.
+- Failed actions show the API's own reason on screen and keep what you typed. Panels that did not
+  load say so instead of showing "off" or an endless placeholder.
+- Autonomy: unsaved choices survive live updates; a repository's limits on files, lines and pull
+  requests a day, and a note, can be edited.
+- Repositories sort by column. The selected repository, repair or goal is in the address, so it
+  survives a reload.
+- Live updates: `/api/events` sends a `ping` about every 10 s, so the page notices a connection
+  that hangs. Details: [UI_BUG_REGISTER](docs/UI_BUG_REGISTER.md).
+
 ## Unreleased: voice (2026-12-22)
 
 - Speak a chat message (Sarvam speech to text) and have answers read aloud. Your words land in the

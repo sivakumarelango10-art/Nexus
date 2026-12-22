@@ -6,6 +6,25 @@
 
 ---
 
+## Status (2026-12-22)
+
+| ID | Status |
+| --- | --- |
+| UI-001 | Fixed earlier (route and unit test in place) |
+| UI-002, UI-003, UI-004, UI-006, UI-007, UI-008, UI-009 | **Fixed**; regression tests in `e2e/ui.spec.ts` and `tests/errors-and-live.test.ts` |
+| UI-005 | **Partly fixed**: test wording and screenshots match the pages. Still open: a Playwright and axe job in GitHub Actions |
+| UI-010 | **Mostly fixed**: ARIA, reason hint, phone menu, quiet screen-reader status, `.pill-branch_pushed`, one accent colour, "Command centre". Still open: merging the repeated `@media` blocks |
+| UI-011 | **Open**: `/api/fleet`, job cancel and discovery buttons; screenshots for Linux |
+
+Also found and fixed in the same pass: waiting approvals and an active emergency stop were missing
+from "Needs attention"; the last station chip touched the edge of the 3D stage; class labels were
+cut in the repository table; phones showed sideways-scrolling tables, a hidden-scroll navigation
+and list rows cut to a few letters; Security showed an empty write scope as nothing at all.
+
+The table below is the original audit, kept as it was written.
+
+---
+
 ## Severity Legend
 
 - **P0:** Blocks core safety/operation or corrupts state.
