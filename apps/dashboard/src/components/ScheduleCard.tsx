@@ -4,9 +4,9 @@ import type { CSSProperties } from "react";
 import { useNow } from "@/lib/client-stores";
 import { blockedLabel } from "@/lib/notifications";
 import {
-  clock12, duration, fullIst, istMinuteOfDay, nextIstTime, parseApiTime, parseCycleTime, stamp,
+  duration, fullIst, istDay, istMinuteOfDay, nextIstTime, parseApiTime, parseCycleTime, stamp,
 } from "@/lib/time";
-import type { CycleRow, MissedSlot, RecoveryPlan } from "@/lib/types";
+import type { Contributions, CycleRow, MissedSlot, RecoveryPlan } from "@/lib/types";
 import { useApi } from "@/lib/use-api";
 import { Stamp } from "./Stamp";
 import { StatusPill } from "./StatusPill";
@@ -46,7 +46,7 @@ function DayDial({ now, slotMin, graceMin, catchupMin, runs }: {
   const handStyle = { "--turn": `${((nowMin ?? 0) / 1440) * 360}deg` } as CSSProperties;
   return (
     <svg className="dial" viewBox="0 0 220 220" role="img" data-mask=""
-      aria-label="24-hour India time dial: the 2:00 AM run, its catch-up window, today's runs and the time now">
+      aria-label="24-hour India time dial: the daily run, its catch-up window, today's runs and the time now">
       <circle className="dial-face" cx={C} cy={C} r={R + 14} />
       <circle className="dial-track" cx={C} cy={C} r={R} />
       {Array.from({ length: 24 }, (_, h) => {
@@ -103,15 +103,15 @@ function catchUpLine(plan: RecoveryPlan | null | undefined, now: number | null):
   const what = open.kind === "failed" ? "failed" : open.kind === "interrupted" ? "was cut off"
     : "did not start";
   if (open.blocked_reason === "attempts_exhausted") {
-    return { tone: "bad", text: `The ${day} run ${what}`,
+    return { tone: "bad", text: `${day}: the run ${what}`,
       detail: `Gave up after ${open.attempts ?? 0} tries. Run \`nexus cycle\` after checking the error.` };
   }
   if (open.eligible) {
-    return { tone: "live", text: `The ${day} run ${what}`, detail: "Catch-up starts within minutes." };
+    return { tone: "live", text: `${day}: the run ${what}`, detail: "Catch-up starts within minutes." };
   }
   const next = open.blocked_reason === "retry_wait" && open.next_attempt_at
     ? ` Next try ${stamp(parseApiTime(open.next_attempt_at), now ?? Date.now())}.` : "";
-  return { tone: "warn", text: `The ${day} run ${what}`,
+  return { tone: "warn", text: `${day}: the run ${what}`,
     detail: `Catch-up is ${blockedLabel(open.blocked_reason)}.${next} Possible until `
       + `${stamp(parseApiTime(open.catchup_until), now ?? Date.now())}.` };
 }
@@ -124,29 +124,57 @@ function powerText(plan: RecoveryPlan | null | undefined): string {
   return `${power}, ${c.online ? "online" : "offline"}`;
 }
 
-/** The 02:00 IST nightly cycle: when it runs next, how the last one went, and catch-up state. */
+/** Today's GitHub contribution, from the record the daily check keeps. */
+export function contributionLine(data: Contributions | null, today: string | null): {
+  tone: string; text: string; detail: string;
+} {
+  if (!data || !today) return { tone: "quiet", text: "Checking…", detail: "" };
+  if (!data.enabled) {
+    return { tone: "warn", text: "The daily check is off",
+      detail: "Set NEXUS_DAILY_CHECK=true to turn it on." };
+  }
+  const day = data.days.find((d) => d.day === today);
+  if (!day) return { tone: "quiet", text: "Not checked yet today", detail: "" };
+  if (day.state === "fulfilled") {
+    const parts = [[day.commits ?? 0, "commit"], [day.pull_requests ?? 0, "pull request"]]
+      .filter(([n]) => n).map(([n, what]) => `${n} ${what}${n === 1 ? "" : "s"}`);
+    return { tone: "good", text: "Done for today", detail: parts.join(" and ") };
+  }
+  if (day.state === "waiting") {
+    return { tone: "warn", text: "Waiting for the internet", detail: day.reason ?? "" };
+  }
+  return { tone: "warn", text: "Nothing on GitHub yet today", detail: day.reason ?? "" };
+}
+
+/** The nightly cycle: when it is next, how the last one went, today's contribution and catch-up. */
 export function ScheduleCard({ refreshKey }: { refreshKey: string }) {
   const now = useNow();
   const minute = now ? Math.floor(now / 60_000) : 0;
   const plan = useApi<RecoveryPlan>("/api/cycles/recovery", `${refreshKey}:${minute}`);
   const cycles = useApi<CycleRow[]>("/api/cycles?limit=12", `${refreshKey}:${minute}`);
+  const contributions = useApi<Contributions>("/api/contributions?limit=2",
+    `${refreshKey}:${minute}`);
   const at = parseCycleTime(plan.data?.scheduled_time);
   const slotMin = at.hour * 60 + at.minute;
-  const next = now ? nextIstTime(now, at) : null;
+  // Nothing until the real schedule is known: a guessed time would be wrong and then jump.
+  const next = now && plan.data ? nextIstTime(now, at) : null;
   const last = cycles.data?.find((c) => c.status !== "skipped");
   const line = catchUpLine(plan.data, now);
   const runs = cycles.data ?? [];
+  const today = contributions.status === "error"
+    ? { tone: "quiet", text: "Not available", detail: contributions.error }
+    : contributionLine(contributions.data, now ? istDay(now) : null);
 
   return (
     <section className="schedule" aria-labelledby="schedule-title" data-panel="schedule">
       <DayDial now={now} slotMin={slotMin} graceMin={(plan.data?.grace_hours ?? 1) * 60}
-        catchupMin={(plan.data?.catchup_hours ?? 18) * 60} runs={runs} />
+        catchupMin={(plan.data?.catchup_hours ?? 23) * 60} runs={runs} />
       <div className="schedule-body">
         <h2 id="schedule-title" className="schedule-title">Nightly cycle</h2>
-        <p className="schedule-next">
-          <span className="schedule-when num" data-mask="">
+        <p className="schedule-next" data-mask="">
+          <span className="schedule-when num">
             {next ? stamp(next, now as number) : ""}</span>
-          <span className="schedule-in" data-mask="">
+          <span className="schedule-in">
             {next && now ? `in ${duration(next - now)}` : ""}</span>
         </p>
         <dl className="schedule-facts">
@@ -158,6 +186,11 @@ export function ScheduleCard({ refreshKey }: { refreshKey: string }) {
               <Stamp at={last.started_at} />
             </> : cycles.status === "loading" ? "" : "No run yet"}
           </dd>
+          <dt>Contribution</dt>
+          <dd>
+            <span className={`state-line tone-${today.tone}`} data-mask="">{today.text}</span>
+            <span className="state-detail" data-mask="" title={today.detail}>{today.detail}</span>
+          </dd>
           <dt>Catch-up</dt>
           <dd>
             <span className={`state-line tone-${line.tone}`} data-mask="">{line.text}</span>
@@ -167,7 +200,7 @@ export function ScheduleCard({ refreshKey }: { refreshKey: string }) {
           <dd className="muted" data-mask="">{powerText(plan.data)}</dd>
         </dl>
         <p className="schedule-legend" aria-hidden="true">
-          <span className="key key-slot" />{`${clock12({ ...at, second: 0 })} run`}
+          <span className="key key-slot" />scheduled time
           <span className="key key-window" />catch-up window
           <span className="key key-run" />runs today
         </p>
