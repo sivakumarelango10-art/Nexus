@@ -363,8 +363,9 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
 
     @app.get("/api/diagnostics")
     def diagnostics(probe: bool = Query(default=False)) -> dict[str, Any]:
-        """The `nexus doctor` report. Without `probe` it reads the database and files only;
-        with it, it also asks Docker, Ollama and Windows Task Scheduler (a few seconds)."""
+        """The `nexus doctor` report. Without `probe` it reads the database, files and the
+        number of stored AI keys; with it, it also asks Docker, Ollama and Windows Task
+        Scheduler (a few seconds)."""
         from nexus.ops.diagnostics import collect
 
         return collect(settings, database, probe=probe)
@@ -896,7 +897,16 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         x_nexus_token: str | None = Header(default=None),
         x_nexus_proxy_token: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        """Clear emergency STOP only with auth, explicit confirm: true, and a non-empty reason."""
+        """Clear the emergency stop. Requires a JSON object `{"reason": "...", "confirm": true}`
+        (`reason`: non-empty, 1–500 characters after trimming Unicode whitespace, redacted before
+        audit storage; `confirm`: strict boolean `true`; unexpected/forged fields such as `actor`,
+        `source`, or `principal` are rejected with HTTP 400). Optionally accepts server-side header
+        `X-Nexus-Proxy-Token: <NEXUS_DASHBOARD_PROXY_TOKEN>` to cryptographically verify
+        dashboard-proxy attribution (`source_verified: true`). Verifies `STOP` is actually absent
+        after unlinking and records `emergency.resume_requested`, `emergency.resume`,
+        `emergency.resume_noop`, `emergency.resume_rejected`, or `emergency.resume_failed` in the
+        audit chain.
+        """
         max_reason = 500
         max_body_bytes = 16_384
         allowed_fields = frozenset({"reason", "confirm"})

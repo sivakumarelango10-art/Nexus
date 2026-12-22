@@ -24,6 +24,7 @@ from nexus.config import Settings
 from nexus.core.policy.autonomy import K_BEFORE_KILL, AutonomyPolicy
 from nexus.db.models import Job, SystemState
 from nexus.db.session import Database
+from nexus.orchestrator.cycle import pid_alive
 from nexus.orchestrator.queue import JobQueue
 
 
@@ -53,16 +54,6 @@ def kill_switch(settings: Settings, db: Database, actor: str, reason: str) -> di
     return result
 
 
-def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except OSError:
-        return False
-    return True
-
-
 def worker_lock_path(settings: Settings) -> Path:
     return settings.data_dir / "worker.lock"
 
@@ -81,7 +72,7 @@ def acquire_worker_lock(settings: Settings) -> bool:
                 holder = int(info.get("pid", 0))
             except (OSError, ValueError, TypeError):
                 holder = 0
-            if holder and holder != os.getpid() and _pid_alive(holder):
+            if holder and holder != os.getpid() and pid_alive(holder):
                 return False
             with contextlib.suppress(OSError):
                 lock.unlink(missing_ok=True)
@@ -110,7 +101,7 @@ def worker_active(db: Database, settings: Settings | None = None) -> bool:
         if lock.exists():
             try:
                 info = json.loads(lock.read_text(encoding="utf-8"))
-                if _pid_alive(int(info.get("pid", 0))):
+                if pid_alive(int(info.get("pid", 0))):
                     return True
             except (OSError, ValueError, TypeError):
                 pass

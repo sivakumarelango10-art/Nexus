@@ -27,7 +27,7 @@ Liveness: `status` and `database` (`ok` when a query succeeds).
 
 ### `GET /api/diagnostics`
 
-The `nexus doctor` report. Without `probe` it reads the database and files only; with it, it also asks Docker, Ollama and Windows Task Scheduler (a few seconds).
+The `nexus doctor` report. Without `probe` it reads the database, files and the number of stored AI keys; with it, it also asks Docker, Ollama and Windows Task Scheduler (a few seconds).
 
 - Query:
   - `probe`: boolean (optional)
