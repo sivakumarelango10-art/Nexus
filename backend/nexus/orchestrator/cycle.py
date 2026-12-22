@@ -685,7 +685,17 @@ async def run_cycle(settings: Settings, db: Database, *, trigger: str = "manual"
         _finish(db, run_id, status, summary, error)
         release_lock(db, run_id)
         _report(db, settings, run_id, status, summary, error)
+    # After the cycle is closed: an update must not start while a cycle is recorded as running.
+    await _look_after_self(settings, db)
     return code
+
+
+async def _look_after_self(settings: Settings, db: Database) -> None:
+    from nexus.api.app import default_client_factory
+    from nexus.maintenance.nightly import look_after_self
+
+    out = await look_after_self(settings, db, client_factory=default_client_factory)
+    log.info("looked after NEXUS itself: %s", out)
 
 
 def _cache_housekeeping(settings: Settings, db: Database) -> dict[str, Any]:

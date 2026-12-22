@@ -80,6 +80,10 @@ class Settings:
     # --- web research in chat, only when the owner asks for it (docs/RESEARCH.md) ---
     research_enabled: bool = True
     research_daily_searches: int = 30
+    # --- NEXUS looking after itself (docs/SELF_CARE.md) ---
+    self_repo: str = "Nexus"
+    self_update: str = "notify"  # off | notify | install (install: nightly, without asking)
+    self_repair: str = "notify"  # off | notify | prepare (prepare: one patch a night)
     # --- scheduler (Phase 9) ---
     daily_scan_limit: int = 5
     agent_concurrency: int = 3
@@ -125,6 +129,11 @@ class Settings:
     dashboard_proxy_token: str | None = field(default=None, repr=False)
     # Raw merged environment (may contain API keys): never printed.
     env: Mapping[str, str] = field(default_factory=dict, repr=False, compare=False)
+
+    @property
+    def self_full_name(self) -> str:
+        """NEXUS's own repository."""
+        return self.self_repo if "/" in self.self_repo else f"{self.github_owner}/{self.self_repo}"
 
     @property
     def log_dir(self) -> Path:
@@ -203,6 +212,9 @@ class Settings:
             research_enabled=_bool(merged.get("NEXUS_RESEARCH"), True),
             research_daily_searches=max(0, int(
                 merged.get("NEXUS_RESEARCH_DAILY_SEARCHES") or 30)),
+            self_repo=(merged.get("NEXUS_SELF_REPO") or "Nexus").strip(),
+            self_update=_choice(merged.get("NEXUS_SELF_UPDATE"), ("off", "notify", "install")),
+            self_repair=_choice(merged.get("NEXUS_SELF_REPAIR"), ("off", "notify", "prepare")),
             daily_scan_limit=int(merged.get("NEXUS_DAILY_SCAN_LIMIT") or 5),
             agent_concurrency=max(1, int(merged.get("NEXUS_AGENT_CONCURRENCY") or 3)),
             auto_create_projects=_bool(merged.get("NEXUS_AUTO_CREATE_PROJECTS"), True),
@@ -256,6 +268,12 @@ def _detail(value: str | None) -> str:
     """Snapshot detail; anything unknown falls back to the private-safe summary."""
     v = (value or "summary").strip().lower()
     return v if v in ("summary", "full") else "summary"
+
+
+def _choice(value: str | None, allowed: tuple[str, ...]) -> str:
+    """`notify` when unset; anything unknown is `off`."""
+    v = (value or "notify").strip().lower()
+    return v if v in allowed else "off"
 
 
 def _csv(value: str | None) -> tuple[str, ...]:

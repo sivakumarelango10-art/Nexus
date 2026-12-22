@@ -23,6 +23,7 @@ from sqlalchemy import or_, select
 from nexus import __version__, audit
 from nexus.agents.workflows import agents_overview, goal_detail
 from nexus.api.routes.chat import chat_router
+from nexus.api.routes.self_care import self_care_router
 from nexus.api.routes.voice import voice_router
 from nexus.chat import ChatService
 from nexus.config import Settings
@@ -41,9 +42,11 @@ from nexus.db.validators import UNICODE_WHITESPACE_STR
 from nexus.github.auth import CredentialError, resolve_read_credential
 from nexus.github.client import GitHubClient
 from nexus.inventory.service import DiscoverySummary, run_discovery
+from nexus.maintenance import Maintenance
 from nexus.notify.service import summary as notify_summary
 from nexus.redaction import redact
 from nexus.research import ResearchService
+from nexus.updater import Updater
 from nexus.voice import VoiceService
 
 
@@ -283,12 +286,15 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
                worker_launcher: Callable[[Settings, Database], int | None] | None = None,
                chat_ai_factory: Callable[[], Any] | None = None,
                voice_client_factory: Callable[[], Any] | None = None,
-               research: ResearchService | None = None) -> FastAPI:
+               research: ResearchService | None = None,
+               updater: Updater | None = None) -> FastAPI:
     settings = settings or Settings.load()
     database = db or Database(settings.database_url)
     discovery_lock = asyncio.Lock()
     chat = ChatService(settings, database, chat_ai_factory, research)
     voice = VoiceService(settings, database, voice_client_factory)
+    updater = updater or Updater(settings, database, client_factory=client_factory)
+    maintenance = Maintenance(settings, database, worker_launcher=worker_launcher)
 
     async def health_loop() -> None:
         """Startup + periodic: detect missed/interrupted cycles and stalled jobs, retry
@@ -308,6 +314,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
             from nexus.ops import daily_commit
 
             daily_commit.check_daily_commit_sync(database, settings)  # 15-min cooldown inside
+            updater.settle()  # the result of an update that restarted NEXUS
             deliver_pending(database, settings)
             cleanup(database, settings)
 
@@ -356,6 +363,13 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         allow_methods=["GET", "POST"],
         allow_headers=["Content-Type", "X-Nexus-Token"],
     )
+
+    @app.exception_handler(Exception)
+    async def crashed(request: Request, exc: Exception) -> JSONResponse:
+        """A bug: keep the traceback in NEXUS's own log, where self-repair reads it."""
+        log.error("%s %s failed", request.method, request.url.path, exc_info=exc)
+        return JSONResponse(status_code=500, content={"detail": "NEXUS had an internal error; "
+                                                      "see Updates & self-repair"})
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
@@ -475,6 +489,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
 
     app.include_router(chat_router(chat, require_token))
     app.include_router(voice_router(voice, require_token))
+    app.include_router(self_care_router(updater, maintenance, require_token))
 
     @app.post("/api/findings/{finding_id}/triage")
     def triage(finding_id: int, body: TriageIn,

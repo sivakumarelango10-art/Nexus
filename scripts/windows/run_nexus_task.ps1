@@ -211,6 +211,21 @@ try {
         $unfinished = Get-UnfinishedRun
         if ($unfinished) { $extra["previous_run_unfinished"] = $unfinished }
         if ($DelaySeconds -gt 0) { Start-Sleep -Seconds $DelaySeconds }
+        # An update swaps .venv for a few minutes (docs/SELF_CARE.md): wait for it, and if it
+        # was cut off let the start script put the old version back first.
+        $updating = Join-Path $Root "data\UPDATING"
+        $waitUntil = (Get-Date).AddSeconds([Math]::Min(3600, $TimeoutSeconds / 2))
+        while ((Test-Path -LiteralPath $updating) -and (Get-Date) -lt $waitUntil) {
+            $extra["waited_for_update"] = $true
+            $updater = try { ([IO.File]::ReadAllText($updating) | ConvertFrom-Json).pid } catch { 0 }
+            if ($updater -and -not (Get-Process -Id $updater -ErrorAction SilentlyContinue)) {
+                & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `
+                    (Join-Path $PSScriptRoot "start_nexus.ps1") -Root $Root -NoBrowser | Out-Null
+                break
+            }
+            Start-Sleep -Seconds 2
+        }
+        if (Test-Path -LiteralPath $updating) { throw "an update is being installed" }
         $env:PYTHONUTF8 = "1"
         $env:PYTHONIOENCODING = "utf-8"
         # --no-sync: a scheduled run never installs anything. The API (`nexus serve`) keeps

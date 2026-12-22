@@ -1124,6 +1124,82 @@ def safe_output(*streams: object) -> None:
                                                                      errors="replace")
 
 
+def _update_cmd(settings: Settings, db: Database, args: argparse.Namespace) -> int:
+    from nexus.api.app import default_client_factory
+    from nexus.updater import UpdateError, Updater
+
+    updater = Updater(settings, db, client_factory=default_client_factory)
+    try:
+        if args.action == "run":  # started by `install`; not meant to be typed
+            if args.id is None:
+                print("error: give the update's number", file=sys.stderr)
+                return 2
+            return 0 if updater.prepare(args.id) == "switching" else 1
+        if args.action in ("check", "install"):
+            asyncio.run(updater.check())
+        view = updater.overview()
+        seen = view["check"]
+        if args.action == "install":
+            if seen is None or seen["state"] != "ready":
+                print(f"nothing to install: {seen['reason'] if seen else 'not checked'}")
+                return 1
+            if not args.confirm:
+                print(f"{seen['latest']['sha'][:9]} {seen['latest']['title']} is ready. "
+                      "Add --confirm to test and install it.")
+                return 2
+            print(f"update #{updater.start(seen['latest']['sha'], requested_by='cli')} started; "
+                  "follow it with `nexus update`")
+            return 0
+    except UpdateError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(view, indent=2))
+        return 0
+    here = view["installed"]
+    print(f"installed: {here['sha'][:9]} {here['title']}" if here["sha"]
+          else f"installed: unknown ({here['error']})")
+    print(f"newest:    {seen['state']}: {seen['reason']}" if seen
+          else "newest:    not checked yet (nexus update check)")
+    for reason in view["blockers"]:
+        print(f"  cannot install now: {reason}")
+    for u in view["updates"]:
+        print(f"update #{u['id']} to {u['to_sha'][:9]}: {u['status']}"
+              + (f" ({u['error']})" if u["error"] else ""))
+    return 0
+
+
+def _problems_cmd(settings: Settings, db: Database, args: argparse.Namespace) -> int:
+    from nexus.maintenance import Maintenance, MaintenanceError
+
+    own = Maintenance(settings, db)
+    try:
+        if args.action != "list":
+            if args.id is None:
+                print("error: give the problem's number", file=sys.stderr)
+                return 2
+            if args.action == "repair":
+                print(json.dumps(own.prepare_fix(args.id, requested_by="cli")))
+            else:
+                own.dismiss(args.id, args.reason, by="cli")
+                print(f"problem #{args.id} dismissed until it happens again")
+            return 0
+    except MaintenanceError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    own.collect()
+    problems = own.overview()["problems"]
+    if args.json:
+        print(json.dumps(problems, indent=2))
+        return 0
+    for p in problems:
+        print(f"#{p['id']} [{p['state']}] {p['exception']} in {p['function']} "
+              f"({p['path']}:{p['line']}) x{p['occurrences']}")
+    if not problems:
+        print("no problems recorded")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     safe_output()
     parser = argparse.ArgumentParser(prog="nexus", description="NEXUS AI control CLI")
@@ -1290,6 +1366,21 @@ def main(argv: list[str] | None = None) -> int:
                     default="status")
     srv = sub.add_parser("serve", help="run the local API")
     srv.add_argument("--port", type=int, default=None)
+    srv.add_argument("--no-background", action="store_true",
+                     help="answer requests only: no health loop, no alerts, no catch-up")
+    up = sub.add_parser("update", help="newer NEXUS version: status | check | install (tested in "
+                                       "a separate copy, rolled back on failure)")
+    up.add_argument("action", choices=["status", "check", "install", "run"], nargs="?",
+                    default="status")
+    up.add_argument("id", type=int, nargs="?", default=None, help=argparse.SUPPRESS)
+    up.add_argument("--confirm", action="store_true", help="install: start it now")
+    up.add_argument("--json", action="store_true")
+    pb = sub.add_parser("problems", help="crashes NEXUS recorded in itself: list | repair ID | "
+                                         "dismiss ID --reason")
+    pb.add_argument("action", choices=["list", "repair", "dismiss"], nargs="?", default="list")
+    pb.add_argument("id", type=int, nargs="?", default=None)
+    pb.add_argument("--reason", default="")
+    pb.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
 
     settings = Settings.load()
@@ -1398,6 +1489,10 @@ def main(argv: list[str] | None = None) -> int:
                 db, settings, force=True, test=bool(args.test)))
             print(json.dumps(result, default=str))
             return 1 if result.get("action") in ("failed", "error") else 0
+        if args.command == "update":
+            return _update_cmd(settings, db, args)
+        if args.command == "problems":
+            return _problems_cmd(settings, db, args)
         if args.command == "doctor":
             from nexus.ops.diagnostics import collect, render
 
@@ -1424,7 +1519,9 @@ def main(argv: list[str] | None = None) -> int:
 
             from nexus.api.app import create_app
 
-            uvicorn.run(create_app(settings, db), host=settings.api_host,
+            app = (create_app(settings, db, health_interval_s=0) if args.no_background
+                   else create_app(settings, db))
+            uvicorn.run(app, host=settings.api_host,
                         port=args.port or settings.api_port)
             return 0
     except CredentialError as exc:

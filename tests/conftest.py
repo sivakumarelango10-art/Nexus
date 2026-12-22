@@ -72,6 +72,10 @@ def _no_real_alerts(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, str]]:
     monkeypatch.setattr("nexus.orchestrator.cycle._docker_preflight",
                         lambda _s, _db: {"available": True, "started": False,
                                          "detail": "stubbed in tests"})
+    async def no_self_care(_s: Any, _db: Any) -> None:
+        """Tests of the cycle never ask GitHub for a newer NEXUS (test_self_care.py does)."""
+
+    monkeypatch.setattr("nexus.orchestrator.cycle._look_after_self", no_self_care)
     monkeypatch.setattr("nexus.orchestrator.cycle._cache_housekeeping",
                         lambda _s, _db: {"stubbed": True})
     # catch-up conditions: tests never probe the real battery or network; a test that checks

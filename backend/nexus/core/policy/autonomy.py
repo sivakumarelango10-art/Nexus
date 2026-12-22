@@ -526,6 +526,9 @@ class AutonomyPolicy:
             if op in ("propose_patch", "branch_push", "open_pr", "merge") and repo is not None and (
                     repo.is_archived or repo.is_disabled or repo.access_status != "accessible"):
                 limits.append(("deny", "repository is archived, disabled or inaccessible"))
+            if op == "branch_push" and key == self.settings.self_full_name.lower():
+                limits.append(("approval", "hard rule: a change to NEXUS itself is never pushed "
+                                           "without a person's approval"))
             if op == "branch_push" and not branch_ok:
                 limits.append(("deny", f"hard rule: {branch_why}"))
             if op in ("open_pr", "merge"):

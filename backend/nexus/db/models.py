@@ -636,3 +636,45 @@ class ChatMessage(Base):
     reply_to_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
     finished_at: Mapped[datetime | None] = mapped_column(nullable=True)
+
+
+class SelfUpdate(Base):
+    """One attempt to install a newer NEXUS (docs/SELF_CARE.md). The switch itself runs outside
+    NEXUS and writes a journal file; its result is copied here afterwards."""
+
+    __tablename__ = "self_updates"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    from_sha: Mapped[str] = mapped_column(String(64))
+    to_sha: Mapped[str] = mapped_column(String(64), index=True)
+    # preparing|switching|installed|failed|rolled_back|rollback_failed
+    # failed = nothing in the running installation was changed
+    status: Mapped[str] = mapped_column(String(16), default="preparing", index=True)
+    steps: Mapped[list[Any]] = mapped_column(default=list)  # [{name, status, seconds, detail}]
+    error: Mapped[str | None] = mapped_column(Text)
+    requested_by: Mapped[str] = mapped_column(String(64))
+    pid: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow)
+    finished_at: Mapped[datetime | None] = mapped_column(nullable=True)
+
+
+class SelfProblem(Base):
+    """One kind of crash in NEXUS's own code, grouped from its log (docs/SELF_CARE.md)."""
+
+    __tablename__ = "self_problems"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    fingerprint: Mapped[str] = mapped_column(String(64), unique=True)
+    exception: Mapped[str] = mapped_column(String(120))
+    path: Mapped[str] = mapped_column(String(255))  # inside the repository, e.g. backend/nexus/…
+    function: Mapped[str] = mapped_column(String(120))
+    line: Mapped[int] = mapped_column(Integer)
+    message: Mapped[str] = mapped_column(Text, default="")  # redacted; stays on this PC
+    frames: Mapped[list[Any]] = mapped_column(default=list)  # [{path, line, function}]
+    occurrences: Mapped[int] = mapped_column(Integer, default=1)
+    first_seen_at: Mapped[datetime]
+    last_seen_at: Mapped[datetime] = mapped_column(index=True)
+    goal_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    dismissed_at: Mapped[datetime | None] = mapped_column(nullable=True)
+    dismissed_reason: Mapped[str | None] = mapped_column(Text, nullable=True)

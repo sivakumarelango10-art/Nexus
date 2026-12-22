@@ -13,7 +13,7 @@ import re
 import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select
 
@@ -41,6 +41,9 @@ from nexus.core.policy import WritePolicy
 from nexus.core.policy.autonomy import HARD_MAX_FILES, HARD_MAX_LINES
 from nexus.db.models import AgentMessage, RepairJob, Repository, RepositoryScan, ScanFinding
 from nexus.redaction import redact
+
+if TYPE_CHECKING:
+    from nexus.repair.improvements import ImprovementCandidate
 
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 REPAIR_FOLLOW_UP = ("security", "reviewer", "devops")
@@ -155,8 +158,10 @@ class Manager:
             return {"status": "planned", "tasks": ctx.task.checkpoint["planned"]}
         WritePolicy(ctx.settings, ctx.db).check_operation("propose_patch", ctx.target)
         job_id = ctx.task.checkpoint.get("repair_job_id")
+        problem = ctx.task.goal_params.get("self_problem")
         if job_id is None:
-            finding = ctx.task.goal_params.get("finding_id") or next_fixable(ctx.db, ctx.target)
+            finding = None if problem is not None else (
+                ctx.task.goal_params.get("finding_id") or next_fixable(ctx.db, ctx.target))
             if finding is not None:
                 self._release_orphans(ctx, int(finding))
                 try:
@@ -170,8 +175,17 @@ class Manager:
                 )
             else:
                 self._release_improvement_orphans(ctx)
+                def known_crash(root: Path) -> ImprovementCandidate:
+                    from nexus.maintenance.service import MaintenanceError, candidate_for
+
+                    try:
+                        return candidate_for(ctx.db, int(problem or 0), root)
+                    except MaintenanceError as exc:
+                        raise PermanentError(str(exc)) from exc
+
                 imp_ctx, job_id, decline = await start_improvement_job(
-                    ctx.settings, ctx.db, ctx.target, router=ctx.router()
+                    ctx.settings, ctx.db, ctx.target, router=ctx.router(),
+                    choose=known_crash if problem is not None else None,
                 )
                 if imp_ctx is None or job_id is None:
                     return {

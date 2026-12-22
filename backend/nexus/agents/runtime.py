@@ -248,7 +248,8 @@ class AgentRuntime:
             self.stats["retried" if state == "ready" else "failed"] += 1
             self._audit("agent.task_failed", task, {"state": state,
                                                     "error": str(exc)[:300]})
-            log.warning("agent task %s (%s.%s) failed: %s", task.id, task.role, task.step, exc)
+            log.error("agent task %s (%s.%s) failed: %s", task.id, task.role, task.step, exc,
+                      exc_info=exc)
         else:
             # Replan while this task is still `running`, so no dependent task can be promoted
             # before the plan is updated; then record the result.
