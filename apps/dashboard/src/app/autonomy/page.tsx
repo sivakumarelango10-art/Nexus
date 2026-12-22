@@ -14,7 +14,7 @@ import type {
 } from "@/lib/types";
 import { useApi } from "@/lib/use-api";
 import { useEdits } from "@/lib/use-edits";
-import { useQueryParam } from "@/lib/use-query-param";
+import { useQueryRepo } from "@/lib/use-query-param";
 
 const MODE_LABEL: Record<number, string> = { 1: "1 · Observe", 2: "2 · Analyze", 3: "3 · Assist",
   4: "4 · Controlled", 5: "5 · Full workflow" };
@@ -23,8 +23,15 @@ const OP_LABEL: Record<string, string> = { scan: "Scan", ai_analysis: "AI analys
   open_pr: "Open pull requests", merge: "Merge", create_repo: "Create repositories" };
 const OP_SHORT: Record<string, string> = { scan: "Scan", ai_analysis: "AI", propose_patch: "Patch",
   branch_push: "Branch", open_pr: "PR", merge: "Merge", create_repo: "New repo" };
-const KIND_LABEL: Record<string, string> = { open_pr: "pull request", merge: "merge",
+const KIND_LABEL: Record<string, string> = { branch_push: "feature branch", open_pr: "pull request", merge: "merge",
   create_repo: "new repository" };
+/** What approving starts, so nobody has to guess from the title. */
+const KIND_EFFECT: Record<string, string> = {
+  branch_push: "Approving pushes this exact change to its own nexus/ branch. Nothing is merged.",
+  open_pr: "Approving opens this pull request. Nothing is merged.",
+  merge: "Approving merges this exact commit if its checks still pass.",
+  create_repo: "Approving creates this private repository with its starter files.",
+};
 
 function errorText(err: unknown): string {
   return err instanceof Error ? err.message : "request failed";
@@ -157,23 +164,40 @@ function KillSwitch({ data, onDone }: { data: AutonomyOverview; onDone: (msg: st
 }
 
 /* ------------------------------------------------------------------ approvals */
-function ApprovalCard({ row, onDone }: { row: ApprovalRow; onDone: (msg: string) => void }) {
+function ApprovalCard({ row, stopped, onDone }: {
+  row: ApprovalRow; stopped: boolean; onDone: (msg: string) => void;
+}) {
   const now = useNow();
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
+  const canRenew = row.status === "expired" && row.kind === "create_repo" && row.subject_id !== null;
   const why = Array.isArray(row.details.why) ? (row.details.why as string[]) : [];
 
   async function decide(decision: "approve" | "reject") {
     setBusy(true);
     try {
       const r = await autonomyAction<{ worker_started: boolean }>(
-        { action: "decide", id: row.id, decision, reason: reason.trim() });
+        { action: "decide", id: row.id, decision, reason: hasReason(reason) ? reason.trim()
+          : `${decision === "approve" ? "Approved" : "Rejected"} on the dashboard without a note` });
       onDone(decision === "approve"
         ? `Approved #${row.id}. ${r.worker_started ? "A worker started to carry it out."
           : "It runs with the next worker or daily cycle."}`
         : `Rejected #${row.id}. NEXUS will not ask about this change again for 30 days.`);
     } catch (err) {
       onDone(`Not saved: ${errorText(err)}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function renew() {
+    setBusy(true);
+    try {
+      const r = await autonomyAction<{ approval: ApprovalRow }>(
+        { action: "renew", id: row.id, reason: "Asked again on the dashboard" });
+      onDone(`Asked again as #${r.approval.id}. It is under "Waiting for you".`);
+    } catch (err) {
+      onDone(`Could not ask again: ${errorText(err)}`);
     } finally {
       setBusy(false);
     }
@@ -204,11 +228,22 @@ function ApprovalCard({ row, onDone }: { row: ApprovalRow; onDone: (msg: string)
       ) : null}
       {row.status === "pending" ? (
         <div className="triage-form" role="group" aria-label={`Decide approval ${row.id}`}>
-          <ReasonField value={reason} onChange={setReason} />
+          <input className="search" type="text" maxLength={500} value={reason}
+            placeholder="Note for the audit log (optional)"
+            aria-label="Note for the audit log (optional)"
+            onChange={(e) => setReason(e.target.value)} />
           <button type="button" className="btn btn-sm btn-resume" onClick={() => decide("approve")}
-            disabled={busy || !hasReason(reason)}>Approve</button>
+            disabled={busy || stopped}>Approve</button>
           <button type="button" className="btn btn-sm btn-stop" onClick={() => decide("reject")}
-            disabled={busy || !hasReason(reason)}>Reject</button>
+            disabled={busy}>Reject</button>
+          <p className="muted note">{stopped
+            ? "Approve is off while the emergency stop is on, because nothing could run. You can still reject."
+            : KIND_EFFECT[row.kind]}{now ? ` Answer by ${istStamp(row.expires_at, now)}.` : ""}</p>
+        </div>
+      ) : canRenew ? (
+        <div className="triage-form">
+          <p className="muted note">Nobody answered in time, so NEXUS did nothing.</p>
+          <button type="button" className="btn btn-sm" onClick={renew} disabled={busy}>Ask me again</button>
         </div>
       ) : row.reason ? <p className="muted">{`${row.decided_by ?? ""}: ${row.reason}`}</p> : null}
       {row.error ? <p className="muted">{`Error: ${row.error}`}</p> : null}
@@ -370,7 +405,7 @@ export default function Autonomy() {
   const [filter, setFilter] = useState<"pending" | "all">("pending");
   const [query, setQuery] = useState("");
   const deferred = useDeferredValue(query.trim().toLowerCase());
-  const [selected, setSelected] = useQueryParam("repo");
+  const [selected, setSelected] = useQueryRepo("repo");
   const pendingCount = state?.autonomy?.pending_approvals;
   const overview = useApi<AutonomyOverview>("/api/autonomy", `${rev}:${state?.stop}`);
   const approvals = useApi<ApprovalRow[]>(
@@ -416,7 +451,8 @@ export default function Autonomy() {
             approvals.data.length === 0 ? <Empty>{filter === "pending"
               ? "Nothing is waiting for your approval." : "No approvals yet."}</Empty> : (
               <ul className="cards approval-cards">
-                {approvals.data.map((a) => <ApprovalCard key={`${a.id}:${a.status}`} row={a} onDone={done} />)}
+                {approvals.data.map((a) => <ApprovalCard key={`${a.id}:${a.status}`} row={a}
+                  stopped={state?.stop ?? false} onDone={done} />)}
               </ul>
             )}
         </div>
@@ -459,7 +495,7 @@ export default function Autonomy() {
             <PolicyEditor key={current.full_name} policy={current} data={overview.data} onDone={done} />}
         </div>
       </Panel>
-      <Panel id="mode-matrix" title="What each mode allows" className="span-2">
+      <Panel id="mode-matrix" title="What each mode allows" className="span-3">
         <div className="scroll" tabIndex={0} role="region" aria-label="What each mode allows">
           {overview.status === "error" ? <Empty>{`Could not load the modes: ${overview.error}`}</Empty> :
             overview.status !== "ok" ? <Skeleton rows={5} /> : (
@@ -469,8 +505,10 @@ export default function Autonomy() {
               </thead>
               <tbody>
                 {overview.data.modes.map((m) => (
-                  <tr key={m.mode} title={m.summary}>
-                    <td>{MODE_LABEL[m.mode]}</td>
+                  <tr key={m.mode} aria-current={m.mode === overview.data.global.mode ? "true" : undefined}>
+                    <td className="mode-cell"><strong>{MODE_LABEL[m.mode]}</strong>
+                      {m.mode === overview.data.global.mode ? <span className="tag">global limit</span> : null}
+                      <span className="mode-summary">{m.summary}</span></td>
                     {overview.data.operations.map((op) => <td key={op}><StatusPill value={m.operations[op]} /></td>)}
                   </tr>
                 ))}
@@ -479,7 +517,7 @@ export default function Autonomy() {
           )}
         </div>
       </Panel>
-      <Panel id="autonomy-history" title="Autonomy history">
+      <Panel id="autonomy-history" title="Autonomy history" className="span-3">
         <div className="scroll" tabIndex={0} role="region" aria-label="Autonomy history">
           {history.status === "loading" ? <Skeleton /> :
             history.status === "error" ? <Empty>{`Could not load history: ${history.error}`}</Empty> :

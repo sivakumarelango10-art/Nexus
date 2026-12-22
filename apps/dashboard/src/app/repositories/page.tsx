@@ -9,7 +9,7 @@ import { triageFinding, type TriageStatus } from "@/lib/api";
 import { revealPanel } from "@/lib/reveal";
 import type { Finding, Repository, ScanRow } from "@/lib/types";
 import { useApi } from "@/lib/use-api";
-import { useQueryParam } from "@/lib/use-query-param";
+import { useQueryParam, useQueryRepo } from "@/lib/use-query-param";
 
 const CATEGORY_LABELS: [string, string][] = [["install", "Install"], ["lint", "Lint"],
   ["typecheck", "Type check"], ["test", "Tests"], ["build", "Build"], ["security", "Security"]];
@@ -120,7 +120,7 @@ export default function Repositories() {
   const setQuery = (value: string) => setParam(value || null);
   const [sort, setSort] = useState<{ key: SortKey; reversed: boolean } | null>(null);
   const deferred = useDeferredValue(query.trim().toLowerCase());
-  const [selected, setSelected] = useQueryParam("repo");
+  const [selected, setSelected] = useQueryRepo("repo");
   const [revision, setRevision] = useState(0);
   const [triageMessage, setTriageMessage] = useState("");
   const findings = useApi<Finding[]>(selected ? `/api/repositories/${selected}/findings?min_confidence=smell` : null,

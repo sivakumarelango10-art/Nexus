@@ -91,13 +91,23 @@ An approval records exactly what you are approving through its **pin**:
 
 | Kind | What it allows | Pinned to |
 |---|---|---|
+| `branch_push` | push a verified patch to its own `nexus/` branch | the patch's diff hash |
 | `open_pr` | publish a verified patch as a branch and pull request | the patch's diff hash |
 | `merge` | merge a NEXUS pull request through the merge gate | the pull request's head SHA |
 | `create_repo` | create a private repository from a project idea | the repository name |
 
 **Lifecycle:** `pending` becomes `approved`, `rejected` or `expired` (after 7 days). An `approved` approval then becomes `executed` or `failed`.
 
-**Deciding** needs a reason of at least 5 characters, which is kept in the audit log.
+A request nobody answers in 7 days counts as `expired` from that moment: it leaves "Waiting for
+you" and the counts, and NEXUS does nothing. An expired request for a new repository has an
+**Ask me again** button (under **All**), which opens a new request for the same idea. Other kinds
+are pinned to a change, so NEXUS prepares and asks again itself.
+
+**Deciding** records a reason in the audit log. On the dashboard the note is optional; without one
+the log says so. The CLI and the API need a reason of at least 5 characters.
+
+**During an emergency stop** you can reject but not approve: an approved action could not be
+queued, so it would never run. The request keeps waiting.
 
 **When you approve:**
 - The action is queued as an `approval` job.

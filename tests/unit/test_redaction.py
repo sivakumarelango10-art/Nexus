@@ -19,6 +19,14 @@ def test_redacts_known_token_formats() -> None:
         assert MASK in out
 
 
+def test_redacts_sarvam_style_keys_but_not_ordinary_names() -> None:
+    key = "sk_" + "a1b2c3d4" + "_" + "Zz9" * 8
+    assert redact(f"key={key} end") == "key=[REDACTED] end"
+    assert redact("sk_" + "q7" * 16) == "[REDACTED]"
+    for name in ("sk_learn_model", "sk_test", "task_sk_internationalisation", "disk_usage_1"):
+        assert redact(name) == name
+
+
 def test_authorization_header_keeps_scheme() -> None:
     out = redact("Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345")
     assert out == f"Authorization: Bearer {MASK}"
