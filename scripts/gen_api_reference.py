@@ -93,7 +93,6 @@ NOTES = {
     "POST /api/memory/{entry_id}/correct": "Replace an entry's text (reason required).",
     "POST /api/memory/{entry_id}/forget": "Forget an entry (reason required).",
     "POST /api/control/stop": "Emergency stop: no new side effects.",
-    "POST /api/control/resume": "Clear the emergency stop.",
     "GET /api/notifications": "Alerts with their per-channel delivery status.",
     "GET /api/notifications/summary": ("Unread counts, each channel's minimum severity, muted "
                                        "categories."),
@@ -180,16 +179,22 @@ def render(spec: dict[str, Any]) -> str:
     return "\n".join(out).rstrip() + "\n"
 
 
-def main() -> None:
+def generate() -> str:
+    """The reference as text. The app gets a temporary root, so no real `.env` is read."""
     with tempfile.TemporaryDirectory(prefix="nexus-apiref-") as tmp:
         url = f"sqlite:///{Path(tmp, 'ref.db').as_posix()}"
-        settings = Settings.load(env={"NEXUS_DATA_DIR": tmp, "NEXUS_DATABASE_URL": url})
+        settings = Settings.load(env={"NEXUS_DATA_DIR": tmp, "NEXUS_DATABASE_URL": url},
+                                 root=Path(tmp))
         db = Database(url)
         db.create_all()
         spec = create_app(settings, db, health_interval_s=0).openapi()
         db.engine.dispose()
-    OUT.write_text(render(spec), encoding="utf-8", newline="\n")
-    print(f"wrote {OUT.relative_to(ROOT)} ({len(spec['paths'])} paths)")
+    return render(spec)
+
+
+def main() -> None:
+    OUT.write_text(generate(), encoding="utf-8", newline="\n")
+    print(f"wrote {OUT.relative_to(ROOT)}")
 
 
 if __name__ == "__main__":

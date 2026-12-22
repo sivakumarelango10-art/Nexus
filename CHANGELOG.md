@@ -18,6 +18,8 @@ release is in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 - Fixed: `nexus doctor` and `/api/diagnostics` missed AI keys kept in Windows Credential Manager.
   They now count them per provider; the keys themselves are never shown.
 - `NEXUS_CLOUD_AI_ALLOWED_REPOS` ignores letter case, as GitHub does. It allows no other repository.
+- `scripts/gen_api_reference.py` no longer drops the full description of `/api/control/resume`; a
+  test fails when `docs/API_REFERENCE.md` differs from what the script writes.
 
 ## Unreleased: agent chat (2026-12-22)
 
