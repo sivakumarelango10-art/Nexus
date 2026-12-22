@@ -58,7 +58,7 @@ Logs are in `data\logs`: `scheduler.log` (the task wrapper's start/signal/end li
 | Repair job `blocked` | Risk tier high or critical, or the repository is outside the write scope. Review it yourself ([APPROVAL_AND_SECURITY](APPROVAL_AND_SECURITY.md)). |
 | PR stays `pr_opened` | Checks are pending or failing; `merge-pending` re-evaluates them. Failing checks are never overridden. |
 | `github_auth` alert | `gh auth status`. Sign in again with `gh auth login`. |
-| `PolicyViolation: emergency stop` | `data\STOP` exists; run `uv run nexus resume`. |
+| `PolicyViolation: emergency stop` | `data\STOP` exists; run `uv run nexus resume --reason "…" --confirm`. |
 
 ## Notifications
 

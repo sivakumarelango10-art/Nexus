@@ -93,7 +93,7 @@ Start a real repository at mode 3, where every PR and every merge needs you.
 ## 7. Stopping everything
 
 - **Emergency stop** (Overview button or `uv run nexus stop`): no new side effect starts, and
-  queued work is cancelled with `--cancel`. `uv run nexus resume` lifts it.
+  queued work is cancelled with `--cancel`. `uv run nexus resume --reason "…" --confirm` lifts it.
 - **Kill switch** (Autonomy page or `uv run nexus autonomy kill --reason …`): stop, plus the
   global mode set to 1 (observe), plus queued and running work cancelled.
 

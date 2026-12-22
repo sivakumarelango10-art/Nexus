@@ -286,8 +286,14 @@ def test_state_and_control_endpoints(db, tmp_path) -> None:  # type: ignore[no-u
         assert http.post("/api/control/stop", headers={"X-Nexus-Token": "t0k"}).json()["stop"]
         assert settings.stop_file.exists()
         assert http.get("/api/state").json()["agent"]["state"] == "stopped"
-        assert not http.post("/api/control/resume",
-                             headers={"X-Nexus-Token": "t0k"}).json()["stop"]
+        assert http.post("/api/control/resume",
+                             headers={"X-Nexus-Token": "t0k"}).status_code == 400
+        assert settings.stop_file.exists()
+        assert not http.post(
+            "/api/control/resume",
+            headers={"X-Nexus-Token": "t0k"},
+            json={"reason": "integration test resume", "confirm": True},
+        ).json()["stop"]
         assert http.get("/api/jobs").json()[0]["kind"] == "scan"
         assert http.get("/api/repairs").json() == [] and http.get("/api/ideas").json() == []
         assert http.get("/api/audit/verify").json()["ok"] is True

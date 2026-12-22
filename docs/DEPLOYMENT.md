@@ -130,7 +130,7 @@ It shows the data as of the last publish, says how old it is, and has no buttons
    and use whatever `uv sync` last installed.
 4. Start the API and dashboard again (`scripts\windows\start_nexus.ps1`), and resume:
    ```powershell
-   uv run nexus resume
+   uv run nexus resume --reason "deployment verified" --confirm
    ```
    ```powershell
    uv run nexus doctor
