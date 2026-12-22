@@ -5,7 +5,7 @@ The local API is served by `uv run nexus serve` on `http://127.0.0.1:8765` (`NEX
 the token.
 
 - **Read endpoints (`GET`)** are open on loopback and return JSON, except those marked **token**
-  (chat conversations).
+  (chat conversations, voice status).
 - **Every `POST` changes state** and needs `X-Nexus-Token: <NEXUS_API_TOKEN>`. Without a
   configured token these endpoints answer 503; with a wrong one, 401
   ([APPROVAL_AND_SECURITY §6](APPROVAL_AND_SECURITY.md)).
@@ -263,6 +263,7 @@ Ask a question; the answer is written in the background. 409 while the conversat
   - `agent`: string | null (optional)
   - `repository`: string | null (optional)
   - `keep_local`: boolean (optional)
+  - `spoken`: boolean (optional)
 
 ### `POST /api/chat/messages/{reply_id}/cancel` — **token**
 
@@ -273,6 +274,35 @@ Stop an answer that is being written.
 
 Delete a conversation and its messages.
 
+
+### `GET /api/voice/status` — **token**
+
+Whether voice is set up, and how to set it up. Never the key.
+
+
+### `POST /api/voice/transcribe` — **token**
+
+Speech to text. The body is the recording itself (WebM, Ogg, MP4 or WAV, up to 30 seconds, 3 MB). 409 for a private conversation or repository, 503 without a key.
+
+- Query:
+  - `conversation_id`: integer | null (optional)
+  - `repository`: string | null (optional)
+
+### `POST /api/voice/speech/plan` — **token**
+
+How to read an answer aloud: its parts, its language and whether Sarvam or a voice on this PC reads it.
+
+- Body (JSON):
+  - `message_id`: integer
+  - `part`: integer (optional)
+
+### `POST /api/voice/speech` — **token**
+
+One part of an answer as sound. 409 when the answer is private.
+
+- Body (JSON):
+  - `message_id`: integer
+  - `part`: integer (optional)
 
 ### `GET /api/agents`
 

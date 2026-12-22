@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 
 from sqlalchemy import func, select
 
@@ -97,6 +98,27 @@ def must_stay_local(repos: Iterable[RepoRef], text: str) -> bool:
     only costs speed; a missed one would leak) or contains pasted code or a local path."""
     return bool(_LOCAL_ONLY.search(text)) or any(
         r.private and r.name and _name_pattern(r.name).search(text) for r in repos)
+
+
+def sounds_private(repos: Iterable[RepoRef], text: str) -> bool:
+    """For dictated text: does it contain something that sounds like a private repository's name?
+    Speech recognition splits and misspells names ("store side", "lumen a i"), so compare runs of
+    words without spaces. A false match only means a slower, local answer."""
+    words = [re.sub(r"\W+", "", w).lower() for w in text.split()]
+    words = [w for w in words if w]
+    for repo in repos:
+        name = re.sub(r"\W+|_", "", repo.name).lower()
+        if not repo.private or len(name) < 4:
+            continue
+        for i in range(len(words)):
+            for n in range(1, 6):
+                run = "".join(words[i:i + n])
+                if len(run) > len(name) + 3:
+                    break
+                if abs(len(run) - len(name)) <= 3 and SequenceMatcher(
+                        None, run, name).ratio() >= 0.8:
+                    return True
+    return False
 
 
 def wants_system_state(text: str) -> bool:

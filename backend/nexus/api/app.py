@@ -23,6 +23,7 @@ from sqlalchemy import or_, select
 from nexus import __version__, audit
 from nexus.agents.workflows import agents_overview, goal_detail
 from nexus.api.routes.chat import chat_router
+from nexus.api.routes.voice import voice_router
 from nexus.chat import ChatService
 from nexus.config import Settings
 from nexus.db.models import (
@@ -42,6 +43,7 @@ from nexus.github.client import GitHubClient
 from nexus.inventory.service import DiscoverySummary, run_discovery
 from nexus.notify.service import summary as notify_summary
 from nexus.redaction import redact
+from nexus.voice import VoiceService
 
 
 class LanguageOut(BaseModel):
@@ -278,11 +280,13 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
                health_interval_s: float = 300,
                recovery_launcher: Callable[[Settings], int] | None = None,
                worker_launcher: Callable[[Settings, Database], int | None] | None = None,
-               chat_ai_factory: Callable[[], Any] | None = None) -> FastAPI:
+               chat_ai_factory: Callable[[], Any] | None = None,
+               voice_client_factory: Callable[[], Any] | None = None) -> FastAPI:
     settings = settings or Settings.load()
     database = db or Database(settings.database_url)
     discovery_lock = asyncio.Lock()
     chat = ChatService(settings, database, chat_ai_factory)
+    voice = VoiceService(settings, database, voice_client_factory)
 
     async def health_loop() -> None:
         """Startup + periodic: detect missed/interrupted cycles and stalled jobs, retry
@@ -467,6 +471,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
             raise HTTPException(401, "missing or invalid X-Nexus-Token")
 
     app.include_router(chat_router(chat, require_token))
+    app.include_router(voice_router(voice, require_token))
 
     @app.post("/api/findings/{finding_id}/triage")
     def triage(finding_id: int, body: TriageIn,

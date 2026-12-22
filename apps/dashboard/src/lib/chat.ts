@@ -29,7 +29,7 @@ export type ChatThread = Omit<ChatConversationRow, "messages"> & { messages: Cha
 
 export type ChatAction =
   | { action: "ask"; text: string; conversation_id?: number; agent?: string; repository?: string;
-      keep_local?: boolean }
+      keep_local?: boolean; spoken?: boolean }
   | { action: "cancel"; id: number }
   | { action: "delete"; id: number };
 

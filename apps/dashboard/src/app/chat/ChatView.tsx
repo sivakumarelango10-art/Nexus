@@ -9,7 +9,10 @@ import { chatAction, readChat, type ChatConversationRow, type ChatThread } from 
 import { useLive } from "@/lib/live";
 import type { AgentsOverview } from "@/lib/types";
 import { useApi } from "@/lib/use-api";
+import { appendText, readFlag, readVoice, writeFlag, type VoiceStatus } from "@/lib/voice";
 import { Answer } from "./Answer";
+import { useRecorder } from "./use-recorder";
+import { useSpeaker } from "./use-speaker";
 
 const MAX_TEXT = 4000;
 const POLL_MS = 1000;
@@ -75,6 +78,37 @@ function useConversations(revision: string) {
   return state;
 }
 
+function useVoiceStatus() {
+  const [status, setStatus] = useState<VoiceStatus | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    readVoice(controller.signal).then(setStatus).catch(() => {}); // asked again on first use
+    return () => controller.abort();
+  }, []);
+  return [status, setStatus] as const;
+}
+
+const MIC = <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor"
+  strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
+  <rect x="9" y="4" width="6" height="10" rx="3" /><path d="M6 11.5a6 6 0 0 0 12 0M12 17.5V20" /></svg>;
+
+/** Shown once, before the browser asks for the microphone. */
+function MicrophoneNotice({ onAccept, onDecline }: { onAccept: () => void; onDecline: () => void }) {
+  return (
+    <div className="chat-notice" role="group" aria-label="Before you use the microphone">
+      <p>Your recording is sent to Sarvam, a cloud service, to be turned into text. General answers
+        you have read aloud are sent there too. NEXUS keeps no recording, but Sarvam&apos;s own terms
+        apply: check in your Sarvam account whether your data may be used for training.</p>
+      <p>In a private conversation the microphone is off. Elsewhere, do not mention a private
+        repository by voice: Sarvam hears the recording before NEXUS can check it.</p>
+      <span className="chat-waiting">
+        <button type="button" className="btn btn-sm" autoFocus onClick={onAccept}>Use the microphone</button>
+        <button type="button" className="link-btn" onClick={onDecline}>Not now</button>
+      </span>
+    </div>
+  );
+}
+
 function openConversation(id: number | null) {
   window.history.pushState(null, "", id === null ? "/chat" : `/chat?c=${id}`);
 }
@@ -125,9 +159,25 @@ export function ChatView() {
   const thread = loaded?.thread ?? null;
   const last = thread?.messages.at(-1);
   const waiting = last?.status === "pending";
+  const [voice, setVoice] = useVoiceStatus();
+  const [dictated, setDictated] = useState(false);
+  const [asking, setAsking] = useState(false);
+  const [readAnswers, setReadAnswers] = useState(() => readFlag("read-answers"));
+  const repos = useApi<{ full_name: string; is_private?: boolean }[]>("/api/repositories");
+  // the chosen repository counts too: a question about a private one makes the conversation private
+  const isPrivate = keepLocal || Boolean(thread?.private)
+    || Boolean(repos.data?.find((r) => r.full_name === repository)?.is_private);
+  const speaker = useSpeaker(setProblem);
+  const recorder = useRecorder({ maxSeconds: voice?.max_seconds ?? 30, onProblem: setProblem,
+    target: isPrivate ? null : { conversation: open, repository },
+    onText: (words) => {
+      setText((old) => appendText(old, words).slice(0, MAX_TEXT));
+      setDictated(true);
+      input.current?.focus();
+    } });
+  const recording = recorder.phase !== "idle";
   const list = useConversations(`${revision}:${last?.id ?? 0}:${last?.status ?? ""}`);
   const agents = useApi<AgentsOverview>("/api/agents");
-  const repos = useApi<{ full_name: string }[]>("/api/repositories");
   const log = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
 
@@ -138,15 +188,47 @@ export function ChatView() {
     if (box && latest) box.scrollTop = latest.offsetTop - box.offsetTop - 4;
   }, [open, last?.id, last?.status]);
 
+  const expected = useRef<number | null>(null);
+  const { speak, stop: silence } = speaker;
+  useEffect(() => {  // read an answer aloud only when it was written while the page was open
+    if (last?.status === "pending") expected.current = last.id;
+    else if (last && expected.current === last.id) {
+      expected.current = null;
+      if (readAnswers && last.status === "done") void speak(last.id);
+    }
+  }, [last, readAnswers, speak]);
+  useEffect(() => silence, [open, silence]);
+
+  async function dictate() {
+    speaker.stop();
+    setProblem(null);
+    let status = voice;
+    if (!status?.available) { // the key may have been stored since the page was opened
+      try {
+        status = await readVoice();
+        setVoice(status);
+      } catch (err) {
+        setProblem((err as Error).message);
+        return;
+      }
+    }
+    if (!status.available) {
+      setProblem(`Voice needs your Sarvam key. In PowerShell, in the NEXUS folder, run: ${status.setup}`);
+    } else if (!readFlag("consent")) setAsking(true);
+    else void recorder.start();
+  }
+
   async function ask(message: string) {
-    if (!message.trim() || sending || waiting) return;
+    if (!message.trim() || sending || waiting || recording) return;
     setSending(true);
     setProblem(null);
     try {
       const out = await chatAction<{ conversation_id: number }>({ action: "ask", text: message,
         ...(open ? { conversation_id: open } : {}), ...(agent ? { agent } : {}),
-        ...(repository ? { repository } : {}), ...(keepLocal ? { keep_local: true } : {}) });
+        ...(repository ? { repository } : {}), ...(keepLocal ? { keep_local: true } : {}),
+        ...(dictated ? { spoken: true } : {}) });
       setText("");
+      setDictated(false);
       if (out.conversation_id !== open) openConversation(out.conversation_id);
       setRevision((r) => r + 1);
     } catch (err) {
@@ -177,8 +259,12 @@ export function ChatView() {
 
   const messages = thread?.messages ?? [];
   const question = (id: number | null) => messages.find((m) => m.id === id)?.content ?? "";
-  const privacy = thread?.private || keepLocal
-    ? "This conversation stays on this PC, so answers are slower."
+  const hint = recorder.phase === "recording"
+    ? `Listening, ${recorder.seconds} of ${voice?.max_seconds ?? 30} seconds. Your words appear in the box to check before you send.`
+    : recorder.phase === "writing" ? "Turning your recording into text."
+    : recorder.phase === "starting" ? "Starting the microphone."
+    : isPrivate
+    ? "This conversation stays on this PC, so answers are slower and the microphone is off."
     : "General questions use a cloud model. Private repositories and pasted code stay on this PC.";
 
   return (
@@ -207,17 +293,27 @@ export function ChatView() {
               : <Answer key={m.id} message={m} local={thread.private} stopped={stopped}
                 asked={question(m.reply_to)} onStop={() => void act("cancel", m.id)}
                 onRetry={m === last && (m.status === "error" || m.status === "cancelled")
-                  ? () => void ask(question(m.reply_to)) : null} />)}
+                  ? () => void ask(question(m.reply_to)) : null}
+                speaking={speaker.speaking === m.id}
+                onSpeak={() => speaker.speaking === m.id ? speaker.stop() : void speaker.speak(m.id)} />)}
         </div>
         <form className="chat-composer" onSubmit={(e) => { e.preventDefault(); void ask(text); }}>
           <p className="chat-problem" role="alert">{problem
             ?? (thread && loaded?.error ? `Connection lost, retrying: ${loaded.error}` : "")}</p>
+          {asking ? <MicrophoneNotice onDecline={() => { setAsking(false); input.current?.focus(); }}
+            onAccept={() => { writeFlag("consent", true); setAsking(false); void recorder.start(); }} /> : null}
           <div className="chat-input">
             <textarea ref={input} className="search" rows={2} maxLength={MAX_TEXT} value={text}
               aria-label="Message" placeholder="Ask your agents" onKeyDown={onKey}
-              onChange={(e) => setText(e.target.value)} />
-            <button type="submit" className="btn chat-send"
-              disabled={!text.trim() || sending || waiting}>{sending ? "Sending…" : "Send"}</button>
+              onChange={(e) => { setText(e.target.value); if (!e.target.value) setDictated(false); }} />
+            {recording ? <button type="button" className="btn chat-mic" data-live={recorder.phase === "recording"}
+              disabled={recorder.phase !== "recording"} onClick={recorder.stop}>Done</button>
+              : <button type="button" className="btn chat-mic" aria-label="Speak your message"
+                title="Speak your message" disabled={isPrivate || sending || asking}
+                onClick={() => void dictate()}>{MIC}</button>}
+            {recording ? <button type="button" className="btn chat-send chat-cancel"
+              onClick={recorder.cancel}>Cancel</button> : <button type="submit" className="btn chat-send"
+              disabled={!text.trim() || sending || waiting}>{sending ? "Sending…" : "Send"}</button>}
           </div>
           <div className="chat-options">
             <label>Agent
@@ -235,8 +331,15 @@ export function ChatView() {
             <label className="check"><input type="checkbox" checked={keepLocal || Boolean(thread?.private)}
               disabled={Boolean(thread?.private)} onChange={(e) => setKeepLocal(e.target.checked)} />
               Keep on this PC</label>
+            <label className="check"><input type="checkbox" checked={readAnswers} onChange={(e) => {
+              setReadAnswers(e.target.checked);
+              writeFlag("read-answers", e.target.checked);
+              if (!e.target.checked) speaker.stop();
+            }} />Read answers aloud</label>
           </div>
-          <p className="chat-privacy muted">{privacy}</p>
+          <p className="chat-privacy muted">{hint}</p>
+          <p className="visually-hidden" role="status">{recorder.phase === "recording" ? "Listening"
+            : recorder.phase === "writing" ? "Turning your recording into text" : ""}</p>
         </form>
       </>}
     />

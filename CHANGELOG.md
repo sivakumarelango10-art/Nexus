@@ -3,6 +3,14 @@
 All notable changes to NEXUS AI. Dates are commit dates (UTC). A readable summary for each
 release is in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## Unreleased: voice (2026-12-22)
+
+- Speak a chat message (Sarvam speech to text) and have answers read aloud. Your words land in the
+  message box to check; nothing is sent by itself ([VOICE](docs/VOICE.md)).
+- Private conversations are never sent to Sarvam: the microphone is off there, and a Windows voice
+  reads the answers.
+- New key name `SARVAM_API_KEY` for `nexus keys set`. Without a key, typing works as before.
+
 ## Unreleased: agent chat (2026-12-22)
 
 - New **Chat** page: ask the ten agents a question. NEXUS picks the agent and shows why, or you
