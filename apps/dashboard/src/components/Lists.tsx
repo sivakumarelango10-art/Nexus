@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import type { JobRow, RepairRow } from "@/lib/types";
 import { Stamp } from "./Stamp";
 import { StatusPill } from "./StatusPill";
@@ -24,7 +25,9 @@ export function JobList({ jobs }: { jobs: JobRow[] }) {
         <li key={j.id} className="row">
           <StatusPill value={j.status} />
           <span className="row-main">{j.kind.replace(/_/g, " ")}</span>
-          <span className="row-sub">{j.target ?? "all repositories"}</span>
+          <span className="row-sub" title={j.target ?? undefined}>{j.target
+            ? <Link href={`/repositories?repo=${encodeURIComponent(j.target)}`}>{j.target}</Link>
+            : "all repositories"}</span>
           <Stamp at={j.updated_at} />
         </li>
       ))}
@@ -37,11 +40,11 @@ export function RepairList({ repairs }: { repairs: RepairRow[] }) {
   return (
     <ul className="rows">
       {repairs.map((r) => (
-        <li key={r.id} className="row">
+        <li key={r.id} className="item-row">
+          <Link className="row-main" href={`/tasks?repair=${r.id}`} title={r.repository ?? undefined}>
+            {r.repository?.split("/")[1] ?? `Repair #${r.id}`}</Link>
           <StatusPill value={r.status} />
-          <span className="row-main" title={r.repository ?? undefined}>
-            {r.repository?.split("/")[1] ?? "—"}</span>
-          <span className="row-sub">risk {r.risk ?? "—"}
+          <span className="row-sub">{`risk ${r.risk ?? "not rated"}`}
             {r.pr_url ? <> · <a href={r.pr_url} target="_blank" rel="noreferrer">PR</a></> : null}
           </span>
           <Stamp at={r.updated_at} />

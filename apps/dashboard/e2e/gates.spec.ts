@@ -110,7 +110,8 @@ test.describe("gate 9: a failing panel does not take down the dashboard", () => 
     await ready(page);
     await expect(page.locator("[data-fallback='Activity']")).toBeVisible();
     await expect(page.locator("[data-panel='repairs'] .rows")).toBeVisible();
-    await page.getByRole("link", { name: "Repositories" }).click();
+    await page.getByRole("navigation", { name: "Primary" })
+      .getByRole("link", { name: "Repositories" }).click();
     await expect(page.locator("table")).toBeVisible();
   });
 });
@@ -143,7 +144,7 @@ test("platform health shows the backend's real diagnostics", async ({ page, requ
     await expect(row.locator(".pill")).toHaveText(c.status);
     await expect(row).toContainText(c.summary.slice(0, 40));
   }
-  if (!problems.length) await expect(panel).toContainText(`All ${report.checks.length} checks ok.`);
+  if (!problems.length) await expect(panel).toContainText(`All ${report.checks.length} checks passed.`);
 });
 
 test("live scene follows a backend event it did not cause (SSE push, no reload)", async ({

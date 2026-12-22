@@ -17,29 +17,31 @@ function lastTest(history: IntegrationHistoryRow[], target: string) {
   return row ? { ok: Boolean(row.details?.ok), at: row.at } : null;
 }
 
-function TestButton({ target, label, onDone }: {
+function TestButton({ target, label, onDone, onError }: {
   target: IntegrationTarget; label: string; onDone: (r: IntegrationTestResult) => void;
+  onError: (target: IntegrationTarget, message: string | null) => void;
 }) {
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   async function run() {
     setBusy(true);
-    setError(null);
+    onError(target, null);
     try {
       onDone(await integrationTest(target));
     } catch (e) {
-      setError(e instanceof Error ? e.message : "test failed");
+      onError(target, e instanceof Error ? e.message : "the request failed");
     } finally {
       setBusy(false);
     }
   }
   return (
-    <span className="test-action">
-      <button type="button" className="btn" onClick={run} disabled={busy}
-        aria-busy={busy} data-test-target={target}>{busy ? "Testing…" : label}</button>
-      <span className="control-error" role="status">{error ?? ""}</span>
-    </span>
+    <button type="button" className="btn" onClick={run} disabled={busy}
+      aria-busy={busy} data-test-target={target}>{busy ? "Testing…" : label}</button>
   );
+}
+
+function TestError({ message }: { message: string | null | undefined }) {
+  return message ? <p className="field-error" role="alert">{`The test did not run: ${message}`}</p>
+    : null;
 }
 
 function TestedLine({ test, result, now }: {
@@ -70,7 +72,11 @@ export default function Integrations() {
   const ai = useApi<{ providers: ProviderStatus[] }>("/api/ai/status", refresh);
   const [results, setResults] = useState<Partial<Record<IntegrationTarget,
     IntegrationTestResult>>>({});
+  const [errors, setErrors] = useState<Partial<Record<IntegrationTarget, string | null>>>({});
+  const failed = (target: IntegrationTarget, message: string | null) =>
+    setErrors((x) => ({ ...x, [target]: message }));
   const [confirmSend, setConfirmSend] = useState(false);
+  const [sending, setSending] = useState(false);
   const [sendState, setSendState] = useState<string>("");
   const done = (r: IntegrationTestResult) => {
     setResults((x) => ({ ...x, [r.target]: r }));
@@ -85,7 +91,8 @@ export default function Integrations() {
     : <Empty>{`Could not load integrations: ${data.error ?? ""}`}</Empty>;
 
   async function sendTest() {
-    setSendState("sending…");
+    setSending(true);
+    setSendState("Sending…");
     try {
       await notificationAction({ action: "test" });
       setSendState("TEST notification recorded; deliveries below update as channels confirm.");
@@ -93,6 +100,7 @@ export default function Integrations() {
     } catch {
       setSendState("Could not send the TEST notification. Run `uv run nexus notify check` in a terminal to see why.");
     } finally {
+      setSending(false);
       setConfirmSend(false);
     }
   }
@@ -100,22 +108,25 @@ export default function Integrations() {
   return (
     <div className="grid">
       <Panel id="integration-ai" title="AI providers" className="span-2" index={0}
-        actions={<TestButton target="ai" label="Test providers" onDone={done} />}>
+        actions={<TestButton target="ai" label="Test providers" onDone={done} onError={failed} />}>
         <div className="scroll mid">
+        <TestError message={errors.ai} />
         {!d ? pending : ai.status === "loading" && !results.ai ? <Skeleton rows={5} /> : <>
+        {ai.status === "error" && !results.ai ? <p className="field-error" role="alert">
+          {`Provider status did not load: ${ai.error}`}</p> : null}
         <TestedLine test={lastTest(d.history, "ai")} result={results.ai ?? null} now={now} />
-        <table className="table">
+        <table className="table stack">
             <thead><tr><th>Provider</th><th>State</th><th>Quota group</th>
               <th className="right">Models</th><th>Note</th></tr></thead>
             <tbody>
               {providers.map((p, i) => (
                 <tr key={`${p.provider}-${p.quota_group ?? i}`}>
                   <td>{p.provider}</td>
-                  <td><StatusPill value={!p.configured ? "not_configured" : p.healthy ? "healthy"
+                  <td data-label="State"><StatusPill value={!p.configured ? "not_configured" : p.healthy ? "healthy"
                     : "unreachable"} /></td>
-                  <td>{p.quota_group ?? "—"}</td>
-                  <td className="right num">{p.models ?? "—"}</td>
-                  <td className="muted">{p.cooldown_s ? `cooling down ${Math.round(p.cooldown_s)}s`
+                  <td data-label="Quota group">{p.quota_group ?? "—"}</td>
+                  <td className="right num" data-label="Models">{p.models ?? "—"}</td>
+                  <td className="muted" data-label="Note">{p.cooldown_s ? `cooling down ${Math.round(p.cooldown_s)}s`
                     : p.error ?? ""}</td>
                 </tr>
               ))}
@@ -130,8 +141,9 @@ export default function Integrations() {
       </Panel>
 
       <Panel id="integration-github" title="GitHub" index={1}
-        actions={<TestButton target="github" label="Test connection" onDone={done} />}>
+        actions={<TestButton target="github" label="Test connection" onDone={done} onError={failed} />}>
         <div className="scroll mid">
+        <TestError message={errors.github} />
         {!d ? pending : <>
         <TestedLine test={lastTest(d.history, "github")} result={gh ?? null} now={now} />
         <dl className="facts compact">
@@ -155,7 +167,7 @@ export default function Integrations() {
       <Panel id="integration-notifications" title="Notifications" className="span-2" index={2}
         actions={confirmSend ? (
           <span className="test-action">
-            <button type="button" className="btn" onClick={sendTest}>Send now</button>
+            <button type="button" className="btn" onClick={sendTest} disabled={sending}>Send now</button>
             <button type="button" className="btn" onClick={() => setConfirmSend(false)}>Cancel</button>
           </span>
         ) : (
@@ -170,7 +182,7 @@ export default function Integrations() {
         {n.problems.length ? (
           <ul className="problems">{n.problems.map((p) => <li key={p}>{p}</li>)}</ul>
         ) : null}
-        <table className="table">
+        <table className="table stack">
           <thead><tr><th>Channel</th><th>Configured</th><th>Last delivery</th>
             <th>Receipt</th><th>Owner confirmed arrival</th></tr></thead>
           <tbody>
@@ -180,12 +192,12 @@ export default function Integrations() {
               return (
                 <tr key={c} data-channel={c}>
                   <td>{c}</td>
-                  <td><StatusPill value={n.channels[c] ? "configured" : "not_configured"} /></td>
-                  <td>{r ? <StatusPill value={r.status} /> : "—"}</td>
-                  <td className="muted">{r ? `${r.title} · ${r.attempts} attempt${r.attempts === 1
+                  <td data-label="Configured"><StatusPill value={n.channels[c] ? "configured" : "not_configured"} /></td>
+                  <td data-label="Last delivery">{r ? <StatusPill value={r.status} /> : "—"}</td>
+                  <td className="muted" data-label="Receipt">{r ? `${r.title} · ${r.attempts} attempt${r.attempts === 1
                     ? "" : "s"}${r.delivered_at && now ? ` · ${istStamp(r.delivered_at, now)}`
                     : ""}${r.error ? ` · ${r.error}` : ""}` : "no delivery yet"}</td>
-                  <td>{arrived && now ? istStamp(arrived, now) : "—"}</td>
+                  <td data-label="Arrival confirmed">{arrived && now ? istStamp(arrived, now) : "—"}</td>
                 </tr>
               );
             })}
@@ -200,8 +212,9 @@ export default function Integrations() {
       </Panel>
 
       <Panel id="integration-platform" title="Platform services" index={3}
-        actions={<TestButton target="platform" label="Run live checks" onDone={done} />}>
-        <div className="scroll mid">
+        actions={<TestButton target="platform" label="Run live checks" onDone={done} onError={failed} />}>
+        <div className="scroll mid" tabIndex={0} role="region" aria-label="Platform services">
+        <TestError message={errors.platform} />
         {!d ? pending : <>
         <TestedLine test={lastTest(d.history, "platform")} result={results.platform ?? null}
           now={now} />
@@ -221,7 +234,7 @@ export default function Integrations() {
 
       <Panel id="integration-history" title="Test history (audit receipts)" className="span-3"
         index={4}>
-        <div className="scroll">
+        <div className="scroll" tabIndex={0} role="region" aria-label="Test history">
         {!d ? pending : d.history.length === 0 ? <Empty>No integration tests recorded yet.</Empty> : (
           <ul className="rows">
             {d.history.map((h) => (

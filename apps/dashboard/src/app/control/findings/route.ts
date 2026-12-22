@@ -1,5 +1,5 @@
+import { forwardPost } from "@/lib/forward";
 import { checkSameOrigin, extraAllowedHosts } from "@/lib/request-guard";
-import { apiToken, backendUrl } from "@/lib/server-config";
 
 export const dynamic = "force-dynamic";
 
@@ -23,17 +23,5 @@ export async function POST(req: Request) {
     || (reason !== undefined && (typeof reason !== "string" || reason.length > 500))) {
     return Response.json({ error: "invalid triage request" }, { status: 400 });
   }
-
-  const token = apiToken();
-  try {
-    const response = await fetch(`${backendUrl()}/api/findings/${id}/triage`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...(token ? { "X-Nexus-Token": token } : {}) },
-      body: JSON.stringify({ status, reason: reason ?? "" }),
-      cache: "no-store",
-    });
-    return Response.json(await response.json(), { status: response.status });
-  } catch {
-    return Response.json({ error: "backend unreachable" }, { status: 502 });
-  }
+  return forwardPost(`/api/findings/${id}/triage`, { status, reason: reason ?? "" });
 }

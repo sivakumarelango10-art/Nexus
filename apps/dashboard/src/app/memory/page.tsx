@@ -3,6 +3,7 @@
 import { Fragment, useState } from "react";
 import { Empty, Skeleton } from "@/components/Lists";
 import { Panel } from "@/components/Panel";
+import { hasReason, ReasonField } from "@/components/ReasonField";
 import { StatusPill } from "@/components/StatusPill";
 import { memoryAction } from "@/lib/api";
 import type { MemoryEntryRow, MemoryList, MemoryStats } from "@/lib/types";
@@ -18,8 +19,10 @@ function EntryRow({ entry, onDone }: { entry: MemoryEntryRow; onDone: (msg: stri
   const [mode, setMode] = useState<"none" | "correct" | "forget">("none");
   const [text, setText] = useState(entry.content);
   const [reason, setReason] = useState("");
+  const [busy, setBusy] = useState(false);
 
   async function submit() {
+    setBusy(true);
     try {
       if (mode === "correct") {
         const out = await memoryAction<{ corrected_by: number }>(
@@ -33,6 +36,8 @@ function EntryRow({ entry, onDone }: { entry: MemoryEntryRow; onDone: (msg: stri
       setReason("");
     } catch (err) {
       onDone(`Could not ${mode}: ${(err as Error).message}`);
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -67,11 +72,9 @@ function EntryRow({ entry, onDone }: { entry: MemoryEntryRow; onDone: (msg: stri
             <textarea className="search memory-text" aria-label="Corrected text" maxLength={2000}
               value={text} onChange={(e) => setText(e.target.value)} />
           ) : null}
-          <input className="search reason" type="text" maxLength={500}
-            placeholder="Reason (kept in the audit log)" aria-label={`Reason to ${mode}`}
-            value={reason} onChange={(e) => setReason(e.target.value)} />
+          <ReasonField label={`Reason to ${mode}`} value={reason} onChange={setReason} />
           <button type="button" className={mode === "forget" ? "btn danger" : "btn"}
-            disabled={reason.trim().length < 5 || (mode === "correct" && !text.trim())}
+            disabled={busy || !hasReason(reason) || (mode === "correct" && !text.trim())}
             onClick={submit}>{mode === "correct" ? "Save correction" : "Forget for good"}</button>
           <button type="button" className="link-btn" onClick={() => setMode("none")}>Cancel</button>
         </div>
@@ -85,8 +88,10 @@ function AddInstruction({ onDone }: { onDone: (msg: string) => void }) {
   const [kind, setKind] = useState<"instruction" | "decision">("instruction");
   const [repository, setRepository] = useState("");
   const [content, setContent] = useState("");
+  const [busy, setBusy] = useState(false);
 
   async function submit() {
+    setBusy(true);
     try {
       const out = await memoryAction<{ id: number; created: boolean }>({
         action: "add", kind, content: content.trim(), ...(repository ? { repository } : {}) });
@@ -94,6 +99,8 @@ function AddInstruction({ onDone }: { onDone: (msg: string) => void }) {
       setContent("");
     } catch (err) {
       onDone(`Could not store: ${(err as Error).message}`);
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -114,11 +121,13 @@ function AddInstruction({ onDone }: { onDone: (msg: string) => void }) {
             {r.full_name.split("/")[1]}</option>)}
         </select>
       </label>
+      {repos.status === "error" ? <p className="field-error span-all" role="alert">
+        {`Repositories did not load: ${repos.error}`}</p> : null}
       <textarea className="search memory-text span-all" maxLength={2000}
         placeholder="For example: keep the public API of calc backwards compatible"
         aria-label="Instruction text" value={content}
         onChange={(e) => setContent(e.target.value)} />
-      <button type="button" className="btn" disabled={content.trim().length < 5}
+      <button type="button" className="btn" disabled={busy || content.trim().length < 5}
         onClick={submit}>Remember</button>
       <p className="muted span-all">Agents read instructions first for that repository. They
         inform the agents; they never loosen the autonomy policy.</p>
@@ -154,7 +163,8 @@ export default function Memory() {
           onSubmit={(e) => { e.preventDefault(); setSubmitted(query.trim()); }}>
           <input className="search" type="search" maxLength={500} aria-label="Search memory"
             placeholder="Search by meaning, e.g. prisma version" value={query}
-            onChange={(e) => setQuery(e.target.value)} />
+            onChange={(e) => { setQuery(e.target.value);
+              if (!e.target.value) setSubmitted(""); /* cleared: show everything again */ }} />
           <select aria-label="Filter by kind" value={kind} onChange={(e) => setKind(e.target.value)}>
             <option value="">All kinds</option>
             {Object.entries(KIND_LABEL).map(([k, label]) => <option key={k} value={k}>{label}</option>)}
@@ -164,7 +174,8 @@ export default function Memory() {
         <div className="scroll tall" tabIndex={0} role="region" aria-label="Memory entries">
           {list.status === "loading" ? <Skeleton /> : list.status === "error"
             ? <Empty>{`Could not load memory: ${list.error}`}</Empty>
-            : list.data.entries.length === 0 ? <Empty>Nothing remembered yet.</Empty> : (
+            : list.data.entries.length === 0 ? <Empty>{submitted || kind
+              ? "Nothing matches this search." : "Nothing remembered yet."}</Empty> : (
               <ul className="rows memory-list" data-memory-mode={list.data.mode}>
                 {list.data.entries.map((e) => <EntryRow key={e.id} entry={e} onDone={done} />)}
               </ul>
@@ -172,7 +183,8 @@ export default function Memory() {
         </div>
       </Panel>
       <Panel id="memory-stats" title="What is remembered">
-        {!stats.data ? <Skeleton /> : (
+        {stats.status === "error" ? <Empty>{`Could not load the statistics: ${stats.error}`}</Empty>
+          : !stats.data ? <Skeleton /> : (
           <dl className="facts compact" data-memory-stats>
             {Object.entries(KIND_LABEL).map(([k, label]) => (
               <Fragment key={k}><dt>{label}</dt>

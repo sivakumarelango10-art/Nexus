@@ -44,7 +44,8 @@ NOTES = {
     "GET /api/state": ("Snapshot the dashboard renders: agent state, queue, recent jobs, "
                        "repairs, ideas, emergency stop."),
     "GET /api/events": ("Server-sent events: an `event: state` carrying the `/api/state` payload "
-                        "whenever it changes (checked every 2 s), keep-alive comments otherwise."),
+                        "whenever it changes (checked every 2 s), otherwise an `event: ping` about "
+                        "every 10 s, so a client can tell a quiet stream from a dead one."),
     "GET /api/repositories": "Inventory with latest scan and health per repository.",
     "GET /api/repositories/{owner}/{name}": "One repository with its metadata and latest scan.",
     "GET /api/repositories/{owner}/{name}/scans": "Scan history, newest first.",

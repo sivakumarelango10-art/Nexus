@@ -213,8 +213,9 @@ def check_fleet(db: Database, now: datetime) -> Check:
     data = {"total": fleet["total"], "counts": counts, "refresh": fleet["refresh"]}
     stale = len(fleet["refresh"])
     if stale:
+        listed = ", ".join(f"{n} {name}" for name, n in counts.items())
         return Check("fleet", WARN, f"{fleet['total']} repositories; {stale} not fresh "
-                     f"({counts})", data, "`uv run nexus fleet --refresh` then a worker run.")
+                     f"({listed})", data, "`uv run nexus fleet --refresh` then a worker run.")
     return Check("fleet", OK, f"{fleet['total']} repositories, all fresh or empty", data)
 
 

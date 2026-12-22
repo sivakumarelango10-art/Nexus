@@ -3,12 +3,15 @@
 import { useState } from "react";
 import { Empty, Skeleton } from "@/components/Lists";
 import { Panel } from "@/components/Panel";
+import { hasReason, ReasonField } from "@/components/ReasonField";
 import { StatusPill } from "@/components/StatusPill";
 import { agentAction, istStamp } from "@/lib/api";
 import { useNow } from "@/lib/client-stores";
 import { useLive } from "@/lib/live";
+import { revealPanel } from "@/lib/reveal";
 import type { AgentGoalDetail, AgentRoleRow, AgentsOverview } from "@/lib/types";
 import { useApi } from "@/lib/use-api";
+import { useQueryId } from "@/lib/use-query-param";
 
 const KIND_LABEL: Record<string, string> = { repo_review: "Repository review", repair: "Repair" };
 
@@ -76,11 +79,11 @@ function StartGoal({ onDone }: { onDone: (msg: string) => void }) {
           Scan again even if a recent scan exists
         </label>
       ) : null}
-      <input className="search reason" type="text" maxLength={500}
-        placeholder="Reason (kept in the audit log)" aria-label="Reason for the goal"
-        value={reason} onChange={(e) => setReason(e.target.value)} />
+      {repos.status === "error" ? <p className="field-error span-all" role="alert">
+        {`Repositories did not load: ${repos.error}`}</p> : null}
+      <ReasonField label="Reason for the goal" value={reason} onChange={setReason} />
       <button type="button" className="btn" disabled={busy || !repository
-        || reason.trim().length < 5} onClick={submit}>Start goal</button>
+        || !hasReason(reason)} onClick={submit}>Start goal</button>
       <p className="muted span-all">Repairs follow the autonomy policy: real repositories get
         local proposals or approval requests, never unapproved writes.</p>
     </div>
@@ -91,17 +94,21 @@ function GoalDetail({ id, rev, onDone }: { id: number; rev: unknown;
   onDone: (msg: string) => void }) {
   const goal = useApi<AgentGoalDetail>(`/api/agents/goals/${id}`, rev);
   const [reason, setReason] = useState("");
+  const [busy, setBusy] = useState(false);
   if (goal.status === "loading") return <Skeleton />;
   if (goal.status === "error") return <Empty>{`Could not load goal: ${goal.error}`}</Empty>;
   const g = goal.data;
   const active = g.status === "planned" || g.status === "running";
 
   async function cancel() {
+    setBusy(true);
     try {
       await agentAction({ action: "cancel", id, reason: reason.trim() });
       onDone(`Cancellation of goal #${id} requested.`);
     } catch (err) {
       onDone(`Could not cancel: ${(err as Error).message}`);
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -129,7 +136,7 @@ function GoalDetail({ id, rev, onDone }: { id: number; rev: unknown;
       {g.messages.length === 0 ? <Empty>No messages yet.</Empty> : (
         <ul className="rows">
           {g.messages.map((m) => (
-            <li key={m.id} className="row">
+            <li key={m.id} className="agent-msg">
               <details>
                 <summary><strong>{m.type}</strong> <span className="muted">{m.from} → {m.to === "*" ? "all" : m.to}</span></summary>
                 <pre className="diff">{JSON.stringify(m.payload, null, 2)}</pre>
@@ -140,10 +147,8 @@ function GoalDetail({ id, rev, onDone }: { id: number; rev: unknown;
       )}
       {active ? (
         <div className="triage-form" role="group" aria-label={`Cancel goal ${g.id}`}>
-          <input className="search reason" type="text" maxLength={500}
-            placeholder="Reason (kept in the audit log)" aria-label="Reason to cancel"
-            value={reason} onChange={(e) => setReason(e.target.value)} />
-          <button type="button" className="btn danger" disabled={reason.trim().length < 5
+          <ReasonField label="Reason to cancel" value={reason} onChange={setReason} />
+          <button type="button" className="btn danger" disabled={busy || !hasReason(reason)
             || g.cancel_requested} onClick={cancel}>
             {g.cancel_requested ? "Cancelling…" : "Cancel goal"}</button>
         </div>
@@ -157,7 +162,7 @@ export default function Agents() {
   const now = useNow();
   const [rev, setRev] = useState(0);
   const [message, setMessage] = useState("");
-  const [open, setOpen] = useState<number | null>(null);
+  const [open, setOpen] = useQueryId("goal");
   const live = state?.agents;
   const overview = useApi<AgentsOverview>("/api/agents",
     `${rev}:${live?.running_tasks}:${live?.goals[0]?.status}:${live?.goals[0]?.id}`);
@@ -176,7 +181,8 @@ export default function Agents() {
         actions={<span className="muted num">{data ? `${data.running_tasks} running · ` +
           `${data.active_goals} active goal(s)` : ""}</span>}>
         <div className="scroll mid" tabIndex={0} role="region" aria-label="Agent roles">
-          {!data ? <Skeleton /> : (
+          {!data ? (overview.status === "error"
+            ? <Empty>{`Could not load agents: ${overview.error}`}</Empty> : <Skeleton />) : (
             <ul className="agent-grid">
               {data.roles.map((r) => <RoleCard key={r.role} role={r} now={now} />)}
             </ul>
@@ -188,13 +194,15 @@ export default function Agents() {
       </Panel>
       <Panel id="agent-goals" title="Goals">
         <div className="scroll mid">
-          {!data ? <Skeleton /> : data.goals.length === 0 ? <Empty>No goals yet.</Empty> : (
+          {!data ? (overview.status === "error" ? <Empty>Goals did not load.</Empty> : <Skeleton />)
+            : data.goals.length === 0 ? <Empty>No goals yet.</Empty> : (
             <ul className="rows">
               {data.goals.map((g) => (
-                <li key={g.id} className="row goal-row" data-goal-row={g.id}>
+                <li key={g.id} className="row goal-row" data-goal-row={g.id}
+                  data-selected={g.id === selected || undefined}>
                   <StatusPill value={g.status} />
                   <button type="button" className="link-btn row-main" aria-pressed={g.id === selected}
-                    onClick={() => setOpen(g.id)}>#{g.id} {KIND_LABEL[g.kind] ?? g.kind}</button>
+                    onClick={() => { setOpen(g.id); revealPanel("agent-goal"); }}>#{g.id} {KIND_LABEL[g.kind] ?? g.kind}</button>
                   <span className="row-sub">{g.target?.split("/")[1] ?? "—"}
                     {g.summary.result ? ` · ${String(g.summary.result).replace(/_/g, " ")}` : ""}</span>
                 </li>

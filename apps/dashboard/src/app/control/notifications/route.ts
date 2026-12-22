@@ -1,5 +1,5 @@
+import { forwardPost } from "@/lib/forward";
 import { checkSameOrigin, extraAllowedHosts } from "@/lib/request-guard";
-import { apiToken, backendUrl } from "@/lib/server-config";
 
 export const dynamic = "force-dynamic";
 
@@ -29,14 +29,5 @@ export async function POST(req: Request) {
   } else {
     return Response.json({ error: "unknown action" }, { status: 400 });
   }
-
-  const token = apiToken();
-  try {
-    const response = await fetch(`${backendUrl()}${path}`, {
-      method: "POST", headers: token ? { "X-Nexus-Token": token } : {}, cache: "no-store",
-    });
-    return Response.json(await response.json(), { status: response.status });
-  } catch {
-    return Response.json({ error: "backend unreachable" }, { status: 502 });
-  }
+  return forwardPost(path);
 }

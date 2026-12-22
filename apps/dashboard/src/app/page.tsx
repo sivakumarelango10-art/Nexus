@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import type { CSSProperties } from "react";
 import { AnimatedNumber } from "@/components/AnimatedNumber";
 import { Empty, JobList, RepairList, Skeleton } from "@/components/Lists";
@@ -13,21 +14,39 @@ import { clip, sortNotifications } from "@/lib/notifications";
 import type { DiagnosticsReport, NotificationRow } from "@/lib/types";
 import { useApi } from "@/lib/use-api";
 
-/** Unread notifications, most severe first: what the owner should look at today. */
+/** What the owner should look at today: emergency stop, waiting approvals, then unread
+ *  notifications, most severe first. */
 function NeedsAttention({ refreshKey }: { refreshKey: string }) {
+  const { state } = useLive();
   const list = useApi<NotificationRow[]>("/api/notifications?status=unread&limit=20", refreshKey);
-  if (list.status === "loading") return <Skeleton rows={5} />;
-  if (list.status === "error") {
-    return <Empty>{`Notifications did not load (${list.error}). Check that the NEXUS API is running.`}</Empty>;
+  if (list.status === "loading" || (!state && list.status === "ok")) return <Skeleton rows={5} />;
+  const pending = state?.autonomy?.pending_approvals ?? 0;
+  const rows = list.status === "ok" ? sortNotifications(list.data).slice(0, 6) : [];
+  const failed = list.status === "error"
+    ? `Notifications did not load (${list.error}). Check that the NEXUS API is running.` : null;
+  if (!state?.stop && !pending && rows.length === 0) {
+    return <Empty>{failed ?? "Nothing needs your attention."}</Empty>;
   }
-  const rows = sortNotifications(list.data).slice(0, 6);
-  if (rows.length === 0) return <Empty>Nothing needs your attention.</Empty>;
   return (
     <ul className="rows attention">
+      {state?.stop ? (
+        <li className="row attention-row">
+          <span className="sev sev-ERROR">stopped</span>
+          <Link className="row-main" href="/autonomy">Emergency stop is on: agents are paused</Link>
+        </li>
+      ) : null}
+      {pending ? (
+        <li className="row attention-row">
+          <span className="sev sev-WARNING">approve</span>
+          <Link className="row-main" href="/autonomy">
+            {`${pending} ${pending === 1 ? "action is" : "actions are"} waiting for your approval`}</Link>
+        </li>
+      ) : null}
+      {failed ? <li><p className="field-error" role="alert">{failed}</p></li> : null}
       {rows.map((n) => (
         <li key={n.id} className="row attention-row" data-severity={n.severity}>
           <span className={`sev sev-${n.severity}`}>{n.severity.toLowerCase()}</span>
-          <a className="row-main" href="/notifications" title={n.title}>{clip(n.title, 90)}</a>
+          <Link className="row-main" href="/notifications" title={n.title}>{clip(n.title, 90)}</Link>
           <Stamp at={n.last_seen_at} />
         </li>
       ))}
@@ -45,10 +64,10 @@ function PlatformHealth() {
   return (
     <ul className="rows" aria-label="Platform health checks">
       {(shown.length ? shown : report.data.checks.slice(0, 4)).map((c) => (
-        <li key={c.name} className="row">
+        <li key={c.name} className="row row-grow">
           <StatusPill value={c.status} />
           <span className="row-main">{c.name}</span>
-          <span className="row-sub">
+          <span className="row-sub row-wide">
             {c.summary}
             {c.hint && c.status !== "ok" ? <span className="health-hint">{c.hint}</span> : null}
           </span>
@@ -77,14 +96,17 @@ export default function Overview() {
       </Panel>
       <div className="kpis" role="list">
         {[
-          { label: "Repositories", value: p?.repositories, decimals: 0 },
-          { label: "Average health", value: p?.average_health, decimals: 1 },
-          { label: "Jobs running", value: state ? state.queue.running ?? 0 : null, decimals: 0 },
-          { label: "Fixes merged", value: merged, decimals: 0 },
+          { label: "Repositories", value: p?.repositories, decimals: 0, href: "/repositories" },
+          { label: "Average health", value: p?.average_health, decimals: 1, href: "/repositories" },
+          { label: "Jobs running", value: state ? state.queue.running ?? 0 : null, decimals: 0,
+            href: "/tasks" },
+          { label: "Fixes merged", value: merged, decimals: 0, href: "/tasks" },
         ].map((k) => (
-          <div className="kpi" role="listitem" key={k.label}>
-            <span className="kpi-label">{k.label}</span>
-            <span className="kpi-value"><AnimatedNumber value={k.value} decimals={k.decimals} /></span>
+          <div role="listitem" key={k.label}>
+            <Link className="kpi" href={k.href}>
+              <span className="kpi-label">{k.label}</span>
+              <span className="kpi-value"><AnimatedNumber value={k.value} decimals={k.decimals} /></span>
+            </Link>
           </div>
         ))}
       </div>
@@ -95,20 +117,28 @@ export default function Overview() {
         <div className="scroll">{state ? <RepairList repairs={state.repairs} /> : <Skeleton />}</div>
       </Panel>
       <Panel id="health" title="Platform health" index={4} className="span-2">
-        <div className="scroll"><PlatformHealth /></div>
+        <div className="scroll" tabIndex={0} role="region" aria-label="Platform health"><PlatformHealth /></div>
       </Panel>
       <Panel id="categories" title="Portfolio by category" index={5}>
-        <ul className="bars scroll">
-          {categories.map(([name, n]) => (
-            <li key={name} className="bar-row">
-              <span className="bar-label">{name.replace(/_/g, " ")}</span>
-              <span className="bar-track">
-                <span className="bar-fill" style={{ "--v": n / maxCat } as CSSProperties} />
-              </span>
-              <span className="bar-value num">{n}</span>
-            </li>
-          ))}
-        </ul>
+        <div className="scroll">
+          {!state ? <Skeleton /> : categories.length === 0
+            ? <Empty>No repositories yet. Run `nexus discover` to find them.</Empty> : (
+              <ul className="bars">
+                {categories.map(([name, n]) => (
+                  <li key={name}>
+                    <Link className="bar-row" href={`/repositories?q=${encodeURIComponent(
+                      name.replace(/_/g, " "))}`}>
+                      <span className="bar-label">{name.replace(/_/g, " ")}</span>
+                      <span className="bar-track">
+                        <span className="bar-fill" style={{ "--v": n / maxCat } as CSSProperties} />
+                      </span>
+                      <span className="bar-value num">{n}</span>
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+            )}
+        </div>
       </Panel>
     </div>
   );

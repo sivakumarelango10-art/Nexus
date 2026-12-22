@@ -1,11 +1,12 @@
 "use client";
 
-import { useState } from "react";
 import { Empty, JobList, Skeleton } from "@/components/Lists";
 import { Panel } from "@/components/Panel";
 import { StatusPill } from "@/components/StatusPill";
 import { useLive } from "@/lib/live";
+import { revealPanel } from "@/lib/reveal";
 import { useApi } from "@/lib/use-api";
+import { useQueryId } from "@/lib/use-query-param";
 
 interface RepairDetail {
   id: number;
@@ -23,9 +24,11 @@ interface RepairDetail {
 
 export default function Tasks() {
   const { state } = useLive();
-  const latestRepair = state?.repairs[0]?.id ?? 0;
-  const repairs = useApi<RepairDetail[]>("/api/repairs", latestRepair);
-  const [open, setOpen] = useState<number | null>(null);
+  // any change to a recent repair, not only a new one, reads the list again
+  const revision = state?.repairs.map((r) => `${r.id}:${r.status}:${r.pr_url ?? ""}`).join() ?? "";
+  const repairs = useApi<RepairDetail[]>("/api/repairs", revision);
+  const names = new Map(state?.repairs.map((r) => [r.id, r.repository?.split("/")[1]]));
+  const [open, setOpen] = useQueryId("repair");
   const detail = repairs.data?.find((r) => r.id === open) ?? repairs.data?.[0] ?? null;
 
   return (
@@ -42,11 +45,12 @@ export default function Tasks() {
             repairs.data.length === 0 ? <Empty>No repair jobs yet.</Empty> : (
               <ul className="rows">
                 {repairs.data.map((r) => (
-                  <li key={r.id} className="row">
+                  <li key={r.id} className="row item-row" data-selected={r.id === detail?.id || undefined}>
+                    <button type="button" className="link-btn row-main" aria-pressed={r.id === detail?.id}
+                      onClick={() => { setOpen(r.id); revealPanel("repair-detail"); }}>Repair #{r.id}</button>
                     <StatusPill value={r.status} />
-                    <button type="button" className="link-btn row-main"
-                      onClick={() => setOpen(r.id)}>Repair #{r.id}</button>
-                    <span className="row-sub">risk {r.risk_tier ?? "—"} · {r.model ?? "—"}</span>
+                    <span className="row-sub">{[names.get(r.id), `risk ${r.risk_tier ?? "not rated"}`,
+                      r.model].filter(Boolean).join(" · ")}</span>
                   </li>
                 ))}
               </ul>
@@ -58,8 +62,9 @@ export default function Tasks() {
         <div className="scroll tall">
           {!detail ? <Empty>Select a repair to inspect its patch and merge-gate decision.</Empty> : (
             <div className="detail">
-              <p>{detail.explanation ?? detail.error ?? "—"}</p>
-              <p className="muted">Risk: {detail.risk_tier ?? "—"} — {detail.risk_reasons.join("; ")}</p>
+              <p>{detail.explanation ?? detail.error ?? "No explanation was recorded."}</p>
+              <p className="muted">{`Risk: ${detail.risk_tier ?? "not rated"}`
+                + (detail.risk_reasons.length ? `. ${detail.risk_reasons.join("; ")}` : "")}</p>
               {detail.gate.reasons?.length ? (
                 <ul className="gate">{detail.gate.reasons.map((g) => <li key={g}>{g}</li>)}</ul>
               ) : null}

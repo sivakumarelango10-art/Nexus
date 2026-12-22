@@ -245,7 +245,7 @@ export default function Notifications() {
       </Panel>
 
       <Panel id="cycles" title="Nightly cycle runs" className="span-2" index={1}>
-        <div className="scroll">
+        <div className="scroll" tabIndex={0} role="region" aria-label="Nightly cycle runs">
           {cycles.status === "loading" ? <Skeleton /> : cycles.status === "error"
             ? <Empty>{`Could not load cycle runs (${cycles.error}).`}</Empty>
             : cycles.data.length === 0 ? <Empty>No cycle has run yet.</Empty> : (
@@ -269,7 +269,8 @@ export default function Notifications() {
       </Panel>
 
       <Panel id="channels" title="Delivery channels" index={2}>
-        {summary.status === "loading" ? <Skeleton rows={4} /> : (
+        {summary.status === "loading" ? <Skeleton rows={4} /> : summary.status === "error"
+          ? <Empty>{`Could not load the channels (${summary.error}).`}</Empty> : (
           <dl className="facts">
             {KNOWN_CHANNELS.map((name) => (
               <div key={name} style={{ display: "contents" }}>

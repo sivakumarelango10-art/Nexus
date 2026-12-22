@@ -3,10 +3,13 @@
 import { useDeferredValue, useState } from "react";
 import { Empty, Skeleton } from "@/components/Lists";
 import { Panel } from "@/components/Panel";
+import { hasReason, ReasonField } from "@/components/ReasonField";
 import { StatusPill } from "@/components/StatusPill";
 import { triageFinding, type TriageStatus } from "@/lib/api";
+import { revealPanel } from "@/lib/reveal";
 import type { Finding, Repository, ScanRow } from "@/lib/types";
 import { useApi } from "@/lib/use-api";
+import { useQueryParam } from "@/lib/use-query-param";
 
 const CATEGORY_LABELS: [string, string][] = [["install", "Install"], ["lint", "Lint"],
   ["typecheck", "Type check"], ["test", "Tests"], ["build", "Build"], ["security", "Security"]];
@@ -54,23 +57,23 @@ function TriageForm({ finding, onDone }: { finding: Finding; onDone: (msg: strin
   const [status, setStatus] = useState<TriageStatus>("false_positive");
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   if (!open) {
     return <button type="button" className="btn btn-sm triage-open" onClick={() => setOpen(true)}
       aria-label={`Dismiss finding ${finding.rule} in ${finding.path ?? "repository"}`}>Dismiss…</button>;
   }
   async function submit() {
     setBusy(true);
+    setError(null);
     try {
       await triageFinding(finding.id, status, reason.trim());
       onDone(`Marked ${finding.rule} as ${status === "false_positive" ? "a false positive"
         : "an accepted risk"}. It no longer counts toward health.`);
-    } catch (err) {
-      const code = (err as { status?: number }).status;
-      onDone(code === 400 ? "Not saved: give a reason of at least 5 characters."
-        : "Not saved. Check that the NEXUS API is running and the token is set.");
+      setOpen(false);
+    } catch (err) { // keep the form and the typed reason, so nothing has to be written twice
+      setError(`Not saved: ${err instanceof Error ? err.message : "request failed"}`);
     } finally {
       setBusy(false);
-      setOpen(false);
     }
   }
   return (
@@ -80,21 +83,44 @@ function TriageForm({ finding, onDone }: { finding: Finding; onDone: (msg: strin
         <option value="false_positive">False positive</option>
         <option value="accepted_risk">Accepted risk</option>
       </select>
-      <input className="search" type="text" placeholder="Reason (kept in the audit log)"
-        aria-label="Reason" maxLength={500} value={reason} onChange={(e) => setReason(e.target.value)} />
-      <button type="button" className="btn btn-sm" disabled={busy || reason.trim().length < 5}
+      <ReasonField label="Reason" value={reason} onChange={setReason} />
+      <button type="button" className="btn btn-sm" disabled={busy || !hasReason(reason)}
         onClick={submit}>Confirm</button>
       <button type="button" className="btn btn-sm" disabled={busy}
-        onClick={() => setOpen(false)}>Cancel</button>
+        onClick={() => { setOpen(false); setError(null); }}>Cancel</button>
+      {error ? <p className="field-error" role="alert">{error}</p> : null}
     </div>
   );
 }
 
+type SortKey = "name" | "category" | "primary_language" | "effective_class" | "open_pr_count"
+  | "open_issues";
+const COLUMNS: { key: SortKey; label: string; number?: true }[] = [
+  { key: "name", label: "Repository" }, { key: "category", label: "Category" },
+  { key: "primary_language", label: "Language" }, { key: "effective_class", label: "Class" },
+  { key: "open_pr_count", label: "PRs", number: true },
+  { key: "open_issues", label: "Issues", number: true }];
+
+/** Text A to Z, numbers largest first; unknown values always last. */
+function sorted(rows: Repository[], key: SortKey, reversed: boolean): Repository[] {
+  const flip = reversed ? -1 : 1;
+  return [...rows].sort((a, b) => {
+    const [x, y] = [a[key], b[key]];
+    if (x === null || x === undefined) return y === null || y === undefined ? 0 : 1;
+    if (y === null || y === undefined) return -1;
+    return flip * (typeof x === "number" && typeof y === "number" ? y - x
+      : String(x).localeCompare(String(y)));
+  });
+}
+
 export default function Repositories() {
   const repos = useApi<Repository[]>("/api/repositories");
-  const [query, setQuery] = useState("");
+  const [param, setParam] = useQueryParam("q");
+  const query = param ?? "";
+  const setQuery = (value: string) => setParam(value || null);
+  const [sort, setSort] = useState<{ key: SortKey; reversed: boolean } | null>(null);
   const deferred = useDeferredValue(query.trim().toLowerCase());
-  const [selected, setSelected] = useState<string | null>(null);
+  const [selected, setSelected] = useQueryParam("repo");
   const [revision, setRevision] = useState(0);
   const [triageMessage, setTriageMessage] = useState("");
   const findings = useApi<Finding[]>(selected ? `/api/repositories/${selected}/findings?min_confidence=smell` : null,
@@ -102,8 +128,9 @@ export default function Repositories() {
   const scans = useApi<ScanRow[]>(selected ? `/api/repositories/${selected}/scans?limit=1` : null, revision);
   const latest = scans.data?.[0];
   const incomplete = latest !== undefined && latest.status !== "succeeded";
-  const rows = repos.data?.filter((r) => !deferred || r.full_name.toLowerCase().includes(deferred) ||
-    r.category.includes(deferred)) ?? [];
+  const matching = repos.data?.filter((r) => !deferred || r.full_name.toLowerCase().includes(deferred)
+    || r.category.replace(/_/g, " ").includes(deferred.replace(/_/g, " "))) ?? [];
+  const rows = sort ? sorted(matching, sort.key, sort.reversed) : matching;
 
   return (
     <div className="grid">
@@ -115,25 +142,29 @@ export default function Repositories() {
           {repos.status === "loading" ? <Skeleton rows={10} /> :
             repos.status === "error" ? <Empty>{`Could not load repositories: ${repos.error}`}</Empty> :
             rows.length === 0 ? <Empty>No repositories match.</Empty> : (
-              <table className="table">
+              <table className="table stack repo-table">
                 <thead>
-                  <tr><th>Repository</th><th>Category</th><th>Language</th><th>Class</th>
-                    <th className="right">PRs</th><th className="right">Issues</th></tr>
+                  <tr>{COLUMNS.map(({ key, label, number }) => (
+                    <th key={key} className={number ? "right" : undefined} aria-sort={sort?.key !== key
+                      ? undefined : sort.reversed === Boolean(number) ? "ascending" : "descending"}>
+                      <button type="button" className="sort" onClick={() => setSort({ key,
+                        reversed: sort?.key === key && !sort.reversed })}>{label}</button></th>
+                  ))}</tr>
                 </thead>
                 <tbody>
                   {rows.map((r) => (
-                    <tr key={r.id} aria-selected={selected === r.full_name}
-                      className={selected === r.full_name ? "selected" : undefined}>
+                    <tr key={r.id} className={selected === r.full_name ? "selected" : undefined}>
                       <td>
-                        <button type="button" className="link-btn"
-                          onClick={() => { setSelected(r.full_name); setTriageMessage(""); }}>{r.name}</button>
+                        <button type="button" className="link-btn" aria-pressed={selected === r.full_name}
+                          onClick={() => { setSelected(r.full_name); setTriageMessage("");
+                            revealPanel("repo-health"); }}>{r.name}</button>
                         {r.visibility === "private" ? <span className="tag">private</span> : null}
                       </td>
-                      <td>{r.category.replace(/_/g, " ")}</td>
-                      <td>{r.primary_language ?? "—"}</td>
-                      <td><StatusPill value={r.effective_class} /></td>
-                      <td className="right num">{r.open_pr_count ?? "—"}</td>
-                      <td className="right num">{r.open_issues ?? "—"}</td>
+                      <td data-label="Category">{r.category.replace(/_/g, " ")}</td>
+                      <td data-label="Language">{r.primary_language ?? "—"}</td>
+                      <td data-label="Class"><StatusPill value={r.effective_class} /></td>
+                      <td className="right num" data-label="PRs">{r.open_pr_count ?? "—"}</td>
+                      <td className="right num" data-label="Issues">{r.open_issues ?? "—"}</td>
                     </tr>
                   ))}
                 </tbody>

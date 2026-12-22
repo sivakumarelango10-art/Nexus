@@ -77,6 +77,7 @@ export function relative(ms: number, now: number): string {
   const a = Math.abs(s);
   const text = a < 60 ? `${a} s` : a < 3600 ? `${Math.round(a / 60)} min`
     : a < 86_400 ? duration(a * 1000) : `${Math.round(a / 86_400)} d`;
+  if (a === 0) return "just now";
   return s >= 0 ? `in ${text}` : `${text} ago`;
 }
 

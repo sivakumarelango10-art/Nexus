@@ -39,7 +39,7 @@ Snapshot the dashboard renders: agent state, queue, recent jobs, repairs, ideas,
 
 ### `GET /api/events`
 
-Server-sent events: an `event: state` carrying the `/api/state` payload whenever it changes (checked every 2 s), keep-alive comments otherwise.
+Server-sent events: an `event: state` carrying the `/api/state` payload whenever it changes (checked every 2 s), otherwise an `event: ping` about every 10 s, so a client can tell a quiet stream from a dead one.
 
 
 
