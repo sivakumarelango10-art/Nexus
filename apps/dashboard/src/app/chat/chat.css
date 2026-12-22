@@ -25,6 +25,15 @@
 .chat-text ul, .chat-text ol { margin: 0; padding-left: 22px; display: grid; gap: 4px; }
 .chat-text .chat-heading { font-weight: 600; }
 .chat-text .diff { max-height: 320px; }
+.chat-cite { font-size: 0.85em; text-decoration: none; padding: 0 1px; }
+.chat-cite:hover { text-decoration: underline; }
+.chat-web { display: grid; gap: 6px; font-size: 13px; overflow-wrap: anywhere; min-width: 0; }
+.chat-web p { margin: 0; }
+.chat-web ol { margin: 0; padding-left: 26px; display: grid; gap: 8px; }
+.chat-web li > .muted { display: block; font-size: 12px; }
+.chat-web summary { width: max-content; cursor: pointer; font-size: 12px; color: var(--muted); }
+.chat-web blockquote { margin: 6px 0 0; padding-left: 12px; border-left: 2px solid var(--line-2);
+  color: var(--muted); max-width: 70ch; }
 .chat-answer > p { margin: 0; }
 .chat-failed { color: #ffb4b4; }
 .chat-note { padding: 8px 12px; border-radius: 8px; background: var(--bg-2); font-size: 13px; }

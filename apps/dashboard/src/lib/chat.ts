@@ -8,19 +8,26 @@ export interface ChatConversationRow {
 export interface ChatRoute {
   role?: string; title?: string; reason?: string; confidence?: number;
   method?: "manual" | "mention" | "rules" | "follow_up" | "model" | "default";
-  repositories?: string[]; note?: { text: string; href?: string; label?: string };
+  repositories?: string[]; web?: boolean; note?: { text: string; href?: string; label?: string };
 }
 
 export interface ChatProposal {
   kind: "repo_review" | "repair"; repository: string; blocked: string | null;
 }
 
+/** Something an answer used: a page of this dashboard, or (kind "web") a numbered web source. */
+export interface ChatSource {
+  kind: string; label: string; href: string; n?: number; site?: string;
+  origin?: "advisory" | "package" | "page" | "search"; date?: string | null; excerpt?: string;
+  cited?: boolean;
+}
+
 export interface ChatMessageRow {
   id: number; role: "user" | "assistant"; agent: string | null; agent_title: string | null;
   status: "pending" | "done" | "cancelled" | "error"; content: string; route: ChatRoute;
-  sources: { kind: string; label: string; href: string }[];
+  sources: ChatSource[];
   model: { provider?: string; model?: string; latency_ms?: number; private?: boolean;
-    method?: "facts" };
+    method?: "facts"; web?: { sources: number; notes: string[] } };
   proposal: ChatProposal | null; reply_to: number | null; created_at: string;
   finished_at: string | null;
 }
@@ -29,7 +36,7 @@ export type ChatThread = Omit<ChatConversationRow, "messages"> & { messages: Cha
 
 export type ChatAction =
   | { action: "ask"; text: string; conversation_id?: number; agent?: string; repository?: string;
-      keep_local?: boolean; spoken?: boolean }
+      keep_local?: boolean; spoken?: boolean; web?: boolean }
   | { action: "cancel"; id: number }
   | { action: "delete"; id: number };
 
@@ -55,6 +62,18 @@ export async function chatAction<T = unknown>(body: ChatAction): Promise<T> {
   }));
 }
 
+/** The web sources of an answer. The addresses come from what NEXUS read, never from the model's
+ *  text, and only https ones become links. */
+export function webSources(m: ChatMessageRow): (ChatSource & { n: number })[] {
+  return m.sources.filter((s): s is ChatSource & { n: number } => s.kind === "web"
+    && typeof s.n === "number" && /^https:\/\/[^/]/.test(s.href));
+}
+
+export const ORIGIN_LABEL: Record<NonNullable<ChatSource["origin"]>, string> = {
+  advisory: "security advisory database", package: "package registry", page: "page you linked",
+  search: "search result",
+};
+
 const PROVIDER: Record<string, string> = { groq: "Groq", gemini: "Gemini" };
 
 /** Where the answer was written, in plain words. */
@@ -73,7 +92,8 @@ export const WORK_LABEL: Record<ChatProposal["kind"], { title: string; button: s
 };
 
 // ------------------------------------------------------------------ message text
-export type Inline = { kind: "text" | "code" | "bold"; text: string };
+export type Inline = { kind: "text" | "code" | "bold"; text: string }
+  | { kind: "cite"; text: string; n: number };
 export type Block =
   | { kind: "paragraph" | "heading"; inlines: Inline[] }
   | { kind: "list"; ordered: boolean; items: Inline[][] }
@@ -82,9 +102,10 @@ export type Block =
 export function parseInline(text: string): Inline[] {
   const out: Inline[] = [];
   let at = 0;
-  for (const m of text.matchAll(/`([^`\n]+)`|\*\*([^*\n]+)\*\*/g)) {
+  for (const m of text.matchAll(/`([^`\n]+)`|\*\*([^*\n]+)\*\*|\[(\d{1,3})\]/g)) {
     if (m.index > at) out.push({ kind: "text", text: text.slice(at, m.index) });
     out.push(m[1] !== undefined ? { kind: "code", text: m[1] }
+      : m[3] !== undefined ? { kind: "cite", text: m[0], n: Number(m[3]) }
       : { kind: "bold", text: m[2] ?? "" });
     at = m.index + m[0].length;
   }

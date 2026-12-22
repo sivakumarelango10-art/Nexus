@@ -263,6 +263,7 @@ Ask a question; the answer is written in the background. 409 while the conversat
   - `agent`: string | null (optional)
   - `repository`: string | null (optional)
   - `keep_local`: boolean (optional)
+  - `web`: boolean (optional)
   - `spoken`: boolean (optional)
 
 ### `POST /api/chat/messages/{reply_id}/cancel` — **token**

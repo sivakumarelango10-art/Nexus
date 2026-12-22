@@ -30,7 +30,10 @@ Your choice in the menu is never overridden.
 An answer can use what NEXUS has already recorded: inventory, the last scan, open findings, recent
 repairs and memory of up to three repositories you name, or the system status (approvals, jobs,
 the last nightly cycle) when you ask a general status question. The records used are linked under
-the answer. Chat does not read repository files and does not browse the web.
+the answer. Chat does not read repository files.
+
+It uses the web only when you ask for it: tick **Search the web**, or write "search the web for …".
+The answer then links its sources. What is fetched and what leaves this PC: [RESEARCH](RESEARCH.md).
 
 Recorded text is passed to the model as data, with instructions to ignore any commands inside it.
 A model can still be wrong or misled; because an answer cannot act, the worst case is a wrong answer.
@@ -56,7 +59,7 @@ A model can still be wrong or misled; because an answer cannot act, the worst ca
 | Situation | Chat answers | Work started from chat |
 |---|---|---|
 | Normal | yes | the button runs the usual policy checks |
-| Emergency STOP on | yes (owner decision, 2026-12-22) | blocked; the button is replaced by the reason |
+| Emergency STOP on | yes (owner decision, 2026-12-22), without the web | blocked; the button is replaced by the reason |
 | `ai_analysis` denied for a repository | recorded facts only, no model used | blocked where the policy says so |
 | Kill switch (mode 1) | as the row above, for every repository | blocked |
 

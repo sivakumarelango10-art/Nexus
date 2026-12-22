@@ -77,6 +77,9 @@ class Settings:
     # --- voice (docs/VOICE.md); a speaker belongs to one model ---
     voice_model: str = "bulbul:v4-flash"
     voice_speaker: str = "simran_en_customer"
+    # --- web research in chat, only when the owner asks for it (docs/RESEARCH.md) ---
+    research_enabled: bool = True
+    research_daily_searches: int = 30
     # --- scheduler (Phase 9) ---
     daily_scan_limit: int = 5
     agent_concurrency: int = 3
@@ -197,6 +200,9 @@ class Settings:
             cloud_ai_allowed_repos=_csv(merged.get("NEXUS_CLOUD_AI_ALLOWED_REPOS")),
             voice_model=(merged.get("NEXUS_VOICE_MODEL") or "bulbul:v4-flash").strip(),
             voice_speaker=(merged.get("NEXUS_VOICE_SPEAKER") or "simran_en_customer").strip(),
+            research_enabled=_bool(merged.get("NEXUS_RESEARCH"), True),
+            research_daily_searches=max(0, int(
+                merged.get("NEXUS_RESEARCH_DAILY_SEARCHES") or 30)),
             daily_scan_limit=int(merged.get("NEXUS_DAILY_SCAN_LIMIT") or 5),
             agent_concurrency=max(1, int(merged.get("NEXUS_AGENT_CONCURRENCY") or 3)),
             auto_create_projects=_bool(merged.get("NEXUS_AUTO_CREATE_PROJECTS"), True),

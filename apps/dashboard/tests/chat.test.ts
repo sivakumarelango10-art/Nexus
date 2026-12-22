@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("server-only", () => ({}));
 
 import { GET, POST } from "../src/app/control/chat/route";
-import { answeredBy, parseMessage, readChat, type ChatMessageRow } from "../src/lib/chat";
+import { answeredBy, parseMessage, readChat, webSources, type ChatMessageRow } from "../src/lib/chat";
 
 const BASE = "http://127.0.0.1:3000/control/chat";
 const SAME = { host: "127.0.0.1:3000", origin: "http://127.0.0.1:3000",
@@ -54,7 +54,7 @@ describe("control/chat route", () => {
       { action: "delete", id: -1 }, { action: "ask", text: 5 },
       { action: "ask", text: "x", agent: "../stop" },
       { action: "ask", text: "x", repository: "no-owner" },
-      { action: "ask", text: "x", keep_local: "yes" },
+      { action: "ask", text: "x", keep_local: "yes" }, { action: "ask", text: "x", web: 1 },
       { action: "ask", text: "x", conversation_id: 1.5 }];
     for (const body of bad) expect((await post(body)).status, JSON.stringify(body)).toBe(400);
     for (const id of ["0", "1/delete", "abc", "-1"]) {
@@ -63,9 +63,31 @@ describe("control/chat route", () => {
     expect(calls).toHaveLength(0);
   });
 
+  it("passes the choice to search the web on", async () => {
+    await post({ action: "ask", text: "hi", web: true });
+    expect(JSON.parse(String(calls[0]?.init.body))).toEqual({ text: "hi", keep_local: false,
+      web: true });
+  });
+
   it("does not pass unknown fields on", async () => {
     await post({ action: "ask", text: "hi", status: "done", path: "/api/control/resume" });
     expect(JSON.parse(String(calls[0]?.init.body))).toEqual({ text: "hi", keep_local: false });
+  });
+});
+
+describe("web sources", () => {
+  it("only stored https addresses become links", () => {
+    const hrefs = ["https://pypi.org/project/x/", "http://pypi.org/", "javascript:alert(1)",
+      "//evil.example", "https:///x", "/repositories"];
+    const sources = hrefs.map((href, i) => ({ kind: "web", label: "x", href, n: i + 1 }));
+    const row = { sources: [...sources, { kind: "memory", label: "m", href: "https://a.b/" }] };
+    expect(webSources(row as unknown as ChatMessageRow).map((s) => s.href)).toEqual([hrefs[0]]);
+  });
+
+  it("finds source numbers in text, not in code", () => {
+    expect(parseMessage("Out [2]. `a[1]`")).toEqual([{ kind: "paragraph", inlines: [
+      { kind: "text", text: "Out " }, { kind: "cite", text: "[2]", n: 2 },
+      { kind: "text", text: ". " }, { kind: "code", text: "a[1]" }] }]);
   });
 });
 
