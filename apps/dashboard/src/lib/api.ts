@@ -18,11 +18,38 @@ export async function getJson<T>(path: string, signal?: AbortSignal): Promise<T>
 
 /** Control actions go through the dashboard's own server route so the API token never
  *  reaches the browser. */
-export async function control(action: "stop" | "resume"): Promise<boolean> {
-  const response = await fetch(`/control/${action}`, { method: "POST" });
-  if (!response.ok) throw new ApiError(response.status, `control ${action} failed`);
-  const body = (await response.json()) as { stop: boolean };
-  return body.stop;
+export async function control(
+  action: "stop" | "resume",
+  payload?: { reason: string; confirm: true },
+): Promise<{ stop: boolean; status?: string; previous_stop?: boolean; reason?: string }> {
+  const init: RequestInit = { method: "POST" };
+  if (action === "resume") {
+    if (!payload || payload.confirm !== true || !payload.reason.trim()) {
+      throw new ApiError(400, "Resume requires a non-empty reason and explicit confirmation.");
+    }
+    init.headers = { "Content-Type": "application/json" };
+    init.body = JSON.stringify({ reason: payload.reason.trim(), confirm: true });
+  }
+  const response = await fetch(`/control/${action}`, init);
+  const data = (await response.json().catch(() => ({}))) as {
+    stop?: boolean; status?: string; previous_stop?: boolean; reason?: string;
+    detail?: string; error?: string;
+  };
+  if (!response.ok) {
+    throw new ApiError(response.status, data.detail ?? data.error ?? `control ${action} failed`);
+  }
+  return {
+    stop: Boolean(data.stop),
+    status: data.status,
+    previous_stop: data.previous_stop,
+    reason: data.reason,
+  };
+}
+
+/** Read the authoritative backend STOP flag without assuming optimistic success. */
+export async function fetchStopState(): Promise<boolean> {
+  const policy = await getJson<{ stop: boolean }>("/api/policy");
+  return Boolean(policy.stop);
 }
 
 export type NotificationAction =

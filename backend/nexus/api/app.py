@@ -34,6 +34,7 @@ from nexus.db.models import (
     RepositoryScan,
 )
 from nexus.db.session import Database
+from nexus.db.validators import UNICODE_WHITESPACE_STR
 from nexus.github.auth import CredentialError, resolve_read_credential
 from nexus.github.client import GitHubClient
 from nexus.inventory.service import DiscoverySummary, run_discovery
@@ -878,12 +879,251 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         return {"stop": True}
 
     @app.post("/api/control/resume")
-    def resume(x_nexus_token: str | None = Header(default=None)) -> dict[str, Any]:
-        require_token(x_nexus_token)
-        settings.stop_file.unlink(missing_ok=True)
-        with database.session() as s:
-            audit.append(s, "api", "emergency.resume", None, {})
-        return {"stop": False}
+    async def resume(
+        request: Request,
+        x_nexus_token: str | None = Header(default=None),
+        x_nexus_proxy_token: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Clear emergency STOP only with auth, explicit confirm: true, and a non-empty reason."""
+        max_reason = 500
+        max_body_bytes = 16_384
+        allowed_fields = frozenset({"reason", "confirm"})
+        forged_id_fields = frozenset({
+            "actor", "source", "principal", "requested_by", "identity", "user",
+        })
+        now_iso = datetime.now(UTC).isoformat()
+        client_host = request.client.host if request.client else None
+        proxy_expected = settings.dashboard_proxy_token
+        source_verified = bool(
+            proxy_expected
+            and x_nexus_proxy_token
+            and hmac.compare_digest(x_nexus_proxy_token.encode(), proxy_expected.encode())
+        )
+        request_source = "dashboard_proxy" if source_verified else "direct_api_or_local_proxy"
+        audit_actor = "dashboard_proxy" if source_verified else "api"
+
+        def record_resume_event(
+            action: str,
+            *,
+            outcome: str,
+            previous_stop: bool,
+            resulting_stop: bool,
+            confirm: bool | None,
+            reason: str | None,
+            principal: str,
+            extra: dict[str, Any] | None = None,
+        ) -> None:
+            details: dict[str, Any] = {
+                "operation": "resume",
+                "outcome": outcome,
+                "previous_stop": previous_stop,
+                "resulting_stop": resulting_stop,
+                "confirm": confirm,
+                "reason": redact(reason) if reason is not None else None,
+                "authenticated_principal": principal,
+                "request_source": request_source,
+                "source_verified": source_verified,
+                "client_host": client_host,
+                "timestamp": now_iso,
+            }
+            if extra:
+                details.update(extra)
+            with database.session() as s:
+                audit.append(s, audit_actor, action, None, details)
+
+        try:
+            require_token(x_nexus_token)
+        except HTTPException as exc:
+            stopped_now = settings.stop_file.exists()
+            record_resume_event(
+                "emergency.resume_rejected",
+                outcome="control_disabled" if exc.status_code == 503 else "unauthorized",
+                previous_stop=stopped_now,
+                resulting_stop=stopped_now,
+                confirm=None,
+                reason=None,
+                principal="unauthenticated",
+                extra={"status_code": exc.status_code},
+            )
+            raise
+
+        principal = "api_token_owner"
+        stopped_before = settings.stop_file.exists()
+        raw_body = await request.body()
+        if not raw_body or len(raw_body) > max_body_bytes:
+            record_resume_event(
+                "emergency.resume_rejected",
+                outcome="invalid_body",
+                previous_stop=stopped_before,
+                resulting_stop=stopped_before,
+                confirm=None,
+                reason=None,
+                principal=principal,
+            )
+            raise HTTPException(
+                400, "resume requires a JSON object containing reason and confirm: true"
+            )
+
+        def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            out: dict[str, Any] = {}
+            for key, value in pairs:
+                if key in out:
+                    raise ValueError("duplicate key")
+                out[key] = value
+            return out
+
+        try:
+            parsed: Any = json.loads(raw_body.decode("utf-8"), object_pairs_hook=_no_duplicates)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            parsed = None
+        if not isinstance(parsed, dict):
+            record_resume_event(
+                "emergency.resume_rejected",
+                outcome="invalid_body",
+                previous_stop=stopped_before,
+                resulting_stop=stopped_before,
+                confirm=None,
+                reason=None,
+                principal=principal,
+            )
+            raise HTTPException(
+                400, "resume requires a JSON object containing reason and confirm: true"
+            )
+
+        unexpected_raw = sorted(set(str(k) for k in parsed) - allowed_fields)
+        if unexpected_raw:
+            forged = sorted(set(unexpected_raw) & forged_id_fields)
+            safe_keys = [redact(k)[:64] for k in unexpected_raw[:20]]
+            record_resume_event(
+                "emergency.resume_rejected",
+                outcome="unexpected_fields",
+                previous_stop=stopped_before,
+                resulting_stop=stopped_before,
+                confirm=None,
+                reason=None,
+                principal=principal,
+                extra={"unexpected_fields": safe_keys, "forged_identity_fields": forged},
+            )
+            raise HTTPException(
+                400, f"unexpected fields in resume request: {', '.join(safe_keys)}"
+            )
+
+        raw_confirm = parsed.get("confirm")
+        confirm_val = raw_confirm if isinstance(raw_confirm, bool) else None
+        if raw_confirm is not True:
+            record_resume_event(
+                "emergency.resume_rejected",
+                outcome="missing_confirmation",
+                previous_stop=stopped_before,
+                resulting_stop=stopped_before,
+                confirm=confirm_val,
+                reason=None,
+                principal=principal,
+            )
+            raise HTTPException(
+                400, "explicit confirmation (confirm: true) is required to resume NEXUS"
+            )
+
+        raw_reason = parsed.get("reason")
+        trimmed = raw_reason.strip(UNICODE_WHITESPACE_STR) if isinstance(raw_reason, str) else ""
+        if not isinstance(raw_reason, str) or not trimmed:
+            record_resume_event(
+                "emergency.resume_rejected",
+                outcome="missing_reason",
+                previous_stop=stopped_before,
+                resulting_stop=stopped_before,
+                confirm=True,
+                reason=None,
+                principal=principal,
+            )
+            raise HTTPException(400, "a non-empty reason is required to resume NEXUS")
+        if len(trimmed) > max_reason:
+            record_resume_event(
+                "emergency.resume_rejected",
+                outcome="reason_too_long",
+                previous_stop=stopped_before,
+                resulting_stop=stopped_before,
+                confirm=True,
+                reason=None,
+                principal=principal,
+                extra={"reason_length": len(trimmed)},
+            )
+            raise HTTPException(400, f"reason must be at most {max_reason} characters")
+
+        safe_reason = redact(trimmed)
+        if not stopped_before:
+            record_resume_event(
+                "emergency.resume_noop",
+                outcome="already_resumed",
+                previous_stop=False,
+                resulting_stop=False,
+                confirm=True,
+                reason=safe_reason,
+                principal=principal,
+            )
+            return {
+                "stop": False,
+                "previous_stop": False,
+                "status": "already_resumed",
+                "reason": safe_reason,
+            }
+
+        record_resume_event(
+            "emergency.resume_requested",
+            outcome="requested",
+            previous_stop=True,
+            resulting_stop=True,
+            confirm=True,
+            reason=safe_reason,
+            principal=principal,
+        )
+        try:
+            settings.stop_file.unlink(missing_ok=True)
+        except OSError as exc:
+            stopped_after = settings.stop_file.exists()
+            record_resume_event(
+                "emergency.resume_failed",
+                outcome="failed",
+                previous_stop=True,
+                resulting_stop=stopped_after,
+                confirm=True,
+                reason=safe_reason,
+                principal=principal,
+                extra={"error": redact(str(exc))[:300]},
+            )
+            raise HTTPException(
+                500, "failed to clear emergency stop; STOP remains active"
+            ) from None
+
+        stopped_after = settings.stop_file.exists()
+        if stopped_after:
+            record_resume_event(
+                "emergency.resume_failed",
+                outcome="failed",
+                previous_stop=True,
+                resulting_stop=True,
+                confirm=True,
+                reason=safe_reason,
+                principal=principal,
+                extra={"error": "STOP file still present after unlink"},
+            )
+            raise HTTPException(500, "failed to clear emergency stop; STOP remains active")
+
+        record_resume_event(
+            "emergency.resume",
+            outcome="resumed",
+            previous_stop=True,
+            resulting_stop=False,
+            confirm=True,
+            reason=safe_reason,
+            principal=principal,
+        )
+        return {
+            "stop": False,
+            "previous_stop": True,
+            "status": "resumed",
+            "reason": safe_reason,
+        }
 
     @app.get("/api/notifications")
     def list_notifications(status: str = Query(default="all", pattern="^(all|unread)$"),

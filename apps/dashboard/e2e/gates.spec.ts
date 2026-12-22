@@ -161,7 +161,10 @@ test("live scene follows a backend event it did not cause (SSE push, no reload)"
     await expect(agent).toHaveAttribute("data-agent-state", "stopped");
     await expect(page.locator(".stage-caption-agent")).toHaveText("agent at Audit vault");
   } finally {
-    expect((await request.post(`${API}/api/control/resume`, token)).status()).toBe(200);
+    expect((await request.post(`${API}/api/control/resume`, {
+      ...token,
+      data: { reason: "restore after SSE push test", confirm: true },
+    })).status()).toBe(200);
   }
   await expect(agent).toHaveAttribute("data-agent-state", "scanning");
   await expect(page.locator(".stage-caption-agent")).toHaveText("agent at Scanner");
@@ -176,6 +179,19 @@ test("emergency stop round-trip through the dashboard", async ({ page, consoleEr
   await expect(page.locator("[data-agent-state]")).toHaveAttribute("data-agent-state", "stopped");
   await expect(page.locator(".stage-caption-agent")).toHaveText("agent at Audit vault");
   await page.getByRole("button", { name: "Resume agent" }).click();
+  const dialog = page.getByRole("dialog", { name: "Confirm Resume Agent" });
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText("STOP active");
+  await expect(dialog.getByRole("button", { name: "Confirm resume" })).toBeDisabled();
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.locator("[data-agent-state]")).toHaveAttribute("data-agent-state", "stopped");
+  await page.getByRole("button", { name: "Resume agent" }).click();
+  await expect(dialog).toBeVisible();
+  await dialog.getByLabel("Reason (required, recorded in the audit log)")
+    .fill("end-to-end confirmed resume test");
+  await dialog.getByRole("button", { name: "Confirm resume" }).click();
+  await expect(dialog).toBeHidden();
   await expect(page.locator("[data-agent-state]")).toHaveAttribute("data-agent-state", "scanning");
 });
 
@@ -376,7 +392,9 @@ test("autonomy: kill switch needs confirmation, stops the agent and lowers the l
   await expect(kill).toContainText("1 · Observe");
   await expect(kill).toContainText("Before kill switch");
   // restore for any later test: resume, then raise the limit again (an explicit act)
-  expect((await request.post("/control/resume")).status()).toBe(200);
+  expect((await request.post("/control/resume", {
+    data: { reason: "restore after kill switch test", confirm: true },
+  })).status()).toBe(200);
   expect((await request.post("/control/autonomy",
     { data: { action: "global", mode: 5, reason: "restore after test" } })).status()).toBe(200);
 });
