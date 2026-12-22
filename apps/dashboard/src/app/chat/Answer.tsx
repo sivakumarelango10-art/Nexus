@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useState } from "react";
 import { agentAction } from "@/lib/api";
-import { answeredBy, WORK_LABEL, type ChatMessageRow, type ChatProposal } from "@/lib/chat";
+import { answeredBy, ORIGIN_LABEL, webSources, WORK_LABEL, type ChatMessageRow, type ChatProposal } from "@/lib/chat";
 import { useSecond } from "@/lib/client-stores";
 import { parseApiTime } from "@/lib/time";
 import { MessageText } from "./MessageText";
@@ -55,6 +55,29 @@ function Proposal({ proposal, stopped, asked }: { proposal: ChatProposal; stoppe
   );
 }
 
+/** What was read on the web, numbered as in the answer, with the words it was based on. */
+function WebSources({ message }: { message: ChatMessageRow }) {
+  const rows = webSources(message);
+  const notes = message.model.web?.notes ?? [];
+  if (!rows.length && !notes.length) return null;
+  return (
+    <section className="chat-web" aria-label="Sources from the web">
+      {rows.length ? <ol>
+        {rows.map((s) => (
+          <li key={s.n} value={s.n} data-cited={s.cited}>
+            <a href={s.href} target="_blank" rel="noopener noreferrer">{s.label}
+              <span className="visually-hidden"> (opens a new tab)</span></a>
+            <span className="muted">{[s.site, s.origin ? ORIGIN_LABEL[s.origin] : null, s.date,
+              s.cited ? null : "read, not used in the answer"].filter(Boolean).join(" · ")}</span>
+            {s.excerpt ? <details><summary>What it says</summary>
+              <blockquote>{s.excerpt}</blockquote></details> : null}
+          </li>))}
+      </ol> : null}
+      {notes.map((n) => <p key={n} className="muted">{n}</p>)}
+    </section>
+  );
+}
+
 function Waiting({ message, local, onStop }: { message: ChatMessageRow; local: boolean;
   onStop: () => void }) {
   const now = useSecond();
@@ -62,7 +85,8 @@ function Waiting({ message, local, onStop }: { message: ChatMessageRow; local: b
   return (
     <div className="chat-waiting">
       <span className="chat-dots" aria-hidden="true"><i /><i /><i /></span>
-      <span>{message.agent ? "Writing an answer" : "Choosing the best agent"}
+      <span>{!message.agent ? "Choosing the best agent"
+        : message.route.web && !local ? "Reading the web and writing an answer" : "Writing an answer"}
         {local ? " on this PC. This can take a minute or two." : "."}</span>
       <span className="num muted" aria-hidden="true">{`${seconds} s`}</span>
       <button type="button" className="btn btn-sm" onClick={onStop}>Stop answer</button>
@@ -82,7 +106,8 @@ export function Answer({ message, local, stopped, asked, onStop, onRetry, speaki
         {route.reason ? <span className="muted">{route.reason}</span> : null}
       </header>
       {status === "pending" ? <Waiting message={message} local={local} onStop={onStop} />
-        : status === "done" ? <MessageText text={message.content} />
+        : status === "done" ? <><MessageText text={message.content} sources={webSources(message)} />
+          <WebSources message={message} /></>
           : <p className={status === "error" ? "chat-failed" : "muted"}>{message.content}</p>}
       {onRetry ? <button type="button" className="btn btn-sm chat-retry" onClick={onRetry}>
         Ask again</button> : null}
@@ -95,7 +120,7 @@ export function Answer({ message, local, stopped, asked, onStop, onRetry, speaki
           <button type="button" className="link-btn chat-speak" onClick={onSpeak}>
             {speaking ? "Stop reading" : "Read aloud"}</button>
           {by ? <span>{by}</span> : null}
-          {message.sources.length ? <span className="chat-sources">Used:{" "}
+          {message.sources.some((s) => s.href.startsWith("/")) ? <span className="chat-sources">Used:{" "}
             {message.sources.filter((s) => s.href.startsWith("/")).map((s, i) => (
               <Link key={i} href={s.href}>{s.label}</Link>))}</span> : null}
         </footer>

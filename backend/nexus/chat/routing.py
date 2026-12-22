@@ -94,11 +94,12 @@ def route_by_rules(text: str, *, chosen: str | None = None,
         word = next(g for g in named.groups() if g).lower()
         return Route(_ALIASES.get(word, word), "You addressed this agent by name.", 1.0,
                      "mention")
+    words_only = re.sub(r"https?://\S+", " ", text)  # "docs" in a link says nothing
     scores: dict[str, int] = {}
     hits: dict[str, list[str]] = {}
     for role, rules in _COMPILED.items():
         for pattern, weight in rules:
-            for word in dict.fromkeys(m.group(0).lower() for m in pattern.finditer(text)):
+            for word in dict.fromkeys(m.group(0).lower() for m in pattern.finditer(words_only)):
                 scores[role] = scores.get(role, 0) + weight
                 hits.setdefault(role, []).append(word)
     if scores:

@@ -97,6 +97,8 @@ To prevent conflating internal workflow artifacts with user-facing conversations
     than sketched here ([DATA_MODEL §1d](DATA_MODEL.md)). Attachments, tool executions and token
     streaming are not built. The tables are purely additive, so Alembic was not introduced for them.
 - **Research evidence (M5)**: `research_sources` & `research_claims` (URL, title, accessed_at, published_at, excerpt, claim, confidence, trust_tier, issue_link, conflict_group).
+  - *Built 2026-12-22, first part:* sources are stored with the chat answer
+    ([RESEARCH](RESEARCH.md)); separate claim records are not built.
 - **Computer-control audit (M7)**: `computer_actions` (capability, target, confirmation_approval_id, status, stdout/stderr redacted refs, started_at, finished_at).
 - **Continuous learning (M8)**: `learning_episodes`, `learning_datasets`, `learning_eval_runs`, `model_registry` (see [CONTINUOUS_LEARNING.md](CONTINUOUS_LEARNING.md)).
 - **Migrations**: Adopt **Alembic** (with baseline revision stamped against existing 22-table SQLite schema) before M4 so every future table/constraint change is versioned, reversible where safe, and tested against copies of the production schema.

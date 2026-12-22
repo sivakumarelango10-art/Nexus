@@ -59,7 +59,7 @@ class Context:
     def text(self) -> str:
         out = "\n".join(self.lines)[:MAX_CONTEXT]
         # the block's own tags cannot be closed or opened by what a repository contains
-        return re.sub(r"<(/?)(records|message)", r"(\1\2", out, flags=re.I)
+        return re.sub(r"<(/?)(records|message|web)", r"(\1\2", out, flags=re.I)
 
     @property
     def privacy(self) -> Privacy:
