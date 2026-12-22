@@ -71,7 +71,7 @@ def _settings(tmp_path: Path, **extra: str) -> Settings:
             "NEXUS_WRITE_ALLOWLIST": "",
             "NEXUS_AUTO_OPEN_PR": "false",
             "NEXUS_AUTO_MERGE": "false",
-            "NEXUS_DAILY_COMMIT": "false",
+            "NEXUS_DAILY_CHECK": "false",
             **extra,
         },
     )

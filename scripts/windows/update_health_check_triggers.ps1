@@ -1,9 +1,9 @@
 <#
 .SYNOPSIS
-  Gives the existing 'NEXUS AI health check' task its sign-in, hourly and wake triggers.
+  Gives the existing 'NEXUS AI health check' task its sign-in and wake triggers (and no other).
 .DESCRIPTION
   Changes only that task's triggers: its command, power settings and 10-minute limit stay as
-  they are, and 'NEXUS AI daily cycle' (02:00 IST, mains power only, wake timer) is not
+  they are, and 'NEXUS AI daily cycle' (12:10 AM IST, mains power only, wake timer) is not
   touched. The task definition is exported to data\backups\tasks first, so it can be put back
   with: Register-ScheduledTask -TaskName 'NEXUS AI health check' -Xml (Get-Content <file> -Raw) -Force
   Use -WhatIf to see the triggers without changing anything.
@@ -15,7 +15,7 @@ $name = "NEXUS AI health check"
 $task = Get-ScheduledTask -TaskName $name
 . (Join-Path $PSScriptRoot "health_check_triggers.ps1")
 $triggers = New-NexusHealthCheckTriggers -User $task.Principal.UserId
-if ($PSCmdlet.ShouldProcess($name, "set sign-in, hourly and wake triggers")) {
+if ($PSCmdlet.ShouldProcess($name, "set sign-in and wake triggers")) {
     $backupDir = Join-Path $Root "data\backups\tasks"
     New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
     $stamp = Get-Date -Format "yyyyMMdd-HHmmss"

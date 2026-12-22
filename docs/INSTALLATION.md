@@ -79,7 +79,7 @@ Start the API and dashboard, then open http://localhost:3000:
 
 Register the daily cycle and the sign-in health check ([SCHEDULER_OPERATIONS](SCHEDULER_OPERATIONS.md)):
 ```powershell
-.\scripts\windows\register_daily_task.ps1 -At 02:00 -HealthCheckAtLogon -WakeToRun
+.\scripts\windows\register_daily_task.ps1 -At 00:10 -HealthCheckAtLogon -WakeToRun
 ```
 Optionally start the API and dashboard at sign-in:
 ```powershell

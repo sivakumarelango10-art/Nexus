@@ -24,7 +24,7 @@ and nothing in the cloud holds a token for the owner's private repositories.
 |---|---|---|
 | API | `scripts\windows\start_nexus.ps1` (or the sign-in shortcut) | `GET /api/health` → `status=ok`, `database=ok` |
 | Dashboard | same script; serves the production build in `apps/dashboard/.next` | HTTP 200 on `/` |
-| Daily cycle | Task Scheduler, 02:00, mains power only ([SCHEDULER_OPERATIONS](SCHEDULER_OPERATIONS.md)) | `nexus doctor` → scheduler |
+| Daily cycle | Task Scheduler, 12:10 AM IST, mains power only ([SCHEDULER_OPERATIONS](SCHEDULER_OPERATIONS.md)) | `nexus doctor` → scheduler |
 | Health check | Task Scheduler, at sign-in | same |
 
 `start_nexus.ps1`:
@@ -53,8 +53,8 @@ The dashboard also binds `127.0.0.1` only (`npm run start`, since 2026-12-12). B
 listened on every network, and anyone on the same Wi-Fi could send it a request with a forged
 `Host: localhost` header that the action guard accepted as local.
 
-**Self-healing (2026-12-12):** the health check (sign-in, hourly, on wake) probes the API and the
-dashboard and, if either is down, starts `scripts/windows/start_nexus.ps1 -NoBrowser` in its own
+**Self-healing (2026-12-12):** the health check (sign-in, on wake) and the daily cycle probe the
+API and the dashboard and, if either is down, start `scripts/windows/start_nexus.ps1 -NoBrowser` in its own
 process (outside the task, like a catch-up cycle), at most every 10 minutes. The script starts
 only what is missing. Audit entry: `services.restart_requested`.
 
@@ -87,13 +87,13 @@ now creates new Pages projects as Workers with static assets, so the address is
 `https://<project>.<account>.workers.dev` and publishing uses `wrangler deploy --assets`.
 It shows the data as of the last publish, says how old it is, and has no buttons.
 - **What it shows** (`NEXUS_SNAPSHOT_DETAIL=summary`, the default): status, the nightly cycle
-  (next run, recent runs, catch-up), daily commit state, fleet counts and average health, public
+  (next run, recent runs, catch-up), daily contribution state, fleet counts and average health, public
   repositories with health and last scan, open finding counts by severity, job counts, alert
   counts and platform check states. Private repositories appear only as a count; no alert title,
   job error, finding text, path, setting or token is published (`backend/nexus/ops/snapshot.py`
   copies allowlisted fields only). `NEXUS_SNAPSHOT_DETAIL=full` adds private repository names,
   job targets, alert titles and check summaries; the page is public either way.
-- **When:** `nexus health-check` (sign-in, hourly, on wake) publishes at most every
+- **When:** `nexus health-check` (sign-in, on wake) publishes at most every
   `NEXUS_SNAPSHOT_EVERY_MINUTES` (60, with 5 minutes of slack). `uv run nexus snapshot publish`
   publishes now; `uv run nexus snapshot export` only writes `data/status-site`.
 - **Setup, once** (done on 2026-12-12):

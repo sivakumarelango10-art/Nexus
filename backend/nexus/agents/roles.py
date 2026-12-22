@@ -967,10 +967,12 @@ class DevOps:
         return {"workflows": len(names), "latest": latest}
 
     async def _route(self, ctx: AgentContext) -> dict[str, Any]:
+        from nexus.github.client import GitHubError
         from nexus.repair.service import (
             RepairOutcome,
             _set_finding,
             _update,
+            hold_push,
             record_proposal,
             route_proposal,
         )
@@ -999,13 +1001,19 @@ class DevOps:
         risk = record_proposal(ctx.db, job.id, dict(job.verification or {}))
         eff = WritePolicy(ctx.settings, ctx.db).autonomy.effective(rctx.full_name)
         authorized = eff.write_authorized or eff.branch_push_authorized
-        writer = await ctx.services.writer() if authorized else None
-        reader = await ctx.services.reader() if authorized else None
         stats = job.change_stats or {}
-        outcome = await route_proposal(
-            ctx.settings, ctx.db, rctx, started.finding_id, job.id,
-            RepairOutcome(job.id, "proposed"), risk=risk, files=int(stats.get("files", 0)),
-            lines=int(stats.get("lines", 0)), writer=writer, reader=reader)
+        try:
+            writer = await ctx.services.writer() if authorized else None
+            reader = await ctx.services.reader() if authorized else None
+            outcome = await route_proposal(
+                ctx.settings, ctx.db, rctx, started.finding_id, job.id,
+                RepairOutcome(job.id, "proposed"), risk=risk, files=int(stats.get("files", 0)),
+                lines=int(stats.get("lines", 0)), writer=writer, reader=reader)
+        except GitHubError as exc:
+            note = hold_push(ctx.db, rctx.full_name, job.id, exc)
+            if note is None:
+                raise
+            outcome = RepairOutcome(job.id, "proposed", risk.tier, reasons=[note])
         ctx.send(DevOpsReport(repository=rctx.full_name, subject="patch", status=outcome.status,
                               outcome=outcome.to_dict()))
         return {"status": outcome.status, "reasons": outcome.reasons[:2]}

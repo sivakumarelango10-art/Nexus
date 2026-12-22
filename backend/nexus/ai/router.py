@@ -14,12 +14,15 @@ Policy (deterministic, see docs/AI_PROVIDER_ROUTING.md):
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 
 import httpx
+from sqlalchemy import select
 
 from nexus.ai.keys import KeySlot, load_slots
 from nexus.ai.models import AIRequest, AIResponse, ProviderError, RouteAttempt, RoutingFailure
@@ -45,6 +48,10 @@ MODEL_HINTS = {
     ("groq", "fast"): ("8b", "instant", "gpt-oss-20b"),
     ("ollama", "local"): ("coder", "qwen", "llama"),
 }
+
+
+CLOUD = ("gemini", "groq")
+OFFLINE_PAUSE_S = 60.0
 
 
 @dataclass
@@ -131,8 +138,10 @@ class QuotaManager:
 class AIRouter:
     def __init__(self, settings: Settings, db: Database | None = None,
                  transport: httpx.AsyncBaseTransport | None = None,
-                 slots: list[KeySlot] | None = None, use_keyring: bool = True) -> None:
+                 slots: list[KeySlot] | None = None, use_keyring: bool = True,
+                 online: Callable[[], bool] | None = None) -> None:
         self.settings = settings
+        self._online = online or self._probe_internet
         env = settings.env
         self.quota = QuotaManager(
             db, threshold=_int(env.get("NEXUS_AI_BREAKER_THRESHOLD"), 3),
@@ -163,6 +172,30 @@ class AIRouter:
             env.get("OLLAMA_BASE_URL") or "http://127.0.0.1:11434", transport,
             max_parallel=_int(env.get("NEXUS_OLLAMA_MAX_PARALLEL"), 1),
             num_ctx=_int(env.get("NEXUS_OLLAMA_NUM_CTX"), 8192)))
+
+        self._resume_cooldowns(db)
+
+    def _resume_cooldowns(self, db: Database | None) -> None:
+        """A new worker process does not ask a provider again that just said "no credit left"
+        (402, asked hourly) or "too many requests" (429, five minutes)."""
+        if db is None:
+            return
+        now = datetime.now(UTC)
+        with db.session() as s:
+            rows = list(s.execute(select(AIUsage.quota_group, AIUsage.status_code,
+                                         AIUsage.created_at).where(
+                AIUsage.created_at >= now - timedelta(hours=1)).order_by(AIUsage.id)))
+        latest = {group: (status, at) for group, status, at in rows}
+        for provider in (p for name in CLOUD for p in self.providers[name]):
+            status, at = latest.get(provider.quota_group, (None, now))
+            wait = {402: 3600.0, 429: 300.0}.get(status or 0, 0.0)
+            at = at if at.tzinfo else at.replace(tzinfo=UTC)
+            left = wait - (now - at).total_seconds()
+            if left > 0:
+                key = (f"provider:{provider.name}"
+                       if status == 429 and self.quota_scope == "provider"
+                       else provider.quota_group)
+                self.quota.cooldown(key, left)
 
     # ---------------------------------------------------------------- quota
     def usable(self, provider: Provider) -> bool:
@@ -209,10 +242,10 @@ class AIRouter:
             self._discovery_errors[provider.quota_group] = f"model discovery failed: {exc}"
             if exc.status == 429:
                 self.rate_limited(provider, exc.retry_after_s)
-            elif exc.status in (401, 403):
+            elif exc.status in (401, 402, 403):
                 self.quota.cooldown(provider.quota_group, 3600)
             elif exc.retryable:
-                self._outage(provider)
+                await self._outage(provider, exc)
             return None
         return pick_model(available, preferred, MODEL_HINTS[(provider.name, tier)])
 
@@ -283,13 +316,13 @@ class AIRouter:
                               False, error=exc)
             if exc.status == 429:
                 self.rate_limited(provider, exc.retry_after_s)
-            elif exc.status in (401, 403):
+            elif exc.status in (401, 402, 403):  # wrong key or no credit left: ask hourly
                 self.quota.cooldown(provider.quota_group, 3600)
             elif exc.status == 404:
                 unavailable_models.add(model_key)
             elif exc.retryable:  # timeout, network error, 5xx: the provider is unwell
                 outage_counts[model_key] = outage_counts.get(model_key, 0) + 1
-                self._outage(provider)
+                await self._outage(provider, exc)
             return None
         if not response.text.strip():
             empty_err = ProviderError(provider.name, "empty text", retryable=False)
@@ -304,7 +337,20 @@ class AIRouter:
         self.quota.success(f"provider:{provider.name}")
         return response
 
-    def _outage(self, provider: Provider) -> None:
+    def _probe_internet(self) -> bool:
+        from nexus.orchestrator.conditions import internet_available
+
+        return internet_available(self.settings, 3.0)
+
+    async def _outage(self, provider: Provider, exc: ProviderError) -> None:
+        # No answer at all from a cloud provider: if the PC is offline, skip every cloud provider
+        # for a minute, so the local model answers at once and nobody's outage is counted.
+        if exc.status is None and provider.name in CLOUD and \
+                not await asyncio.to_thread(self._online):
+            log.info("offline: using the local model for the next %.0f s", OFFLINE_PAUSE_S)
+            for name in CLOUD:
+                self.quota.cooldown(f"provider:{name}", OFFLINE_PAUSE_S)
+            return
         if self.quota.failure(provider.quota_group):
             log.warning("circuit opened for %s (%s): repeated timeouts/5xx/network errors",
                         provider.name, provider.quota_group)
