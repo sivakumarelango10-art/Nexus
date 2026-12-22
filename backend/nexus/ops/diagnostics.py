@@ -179,7 +179,8 @@ def check_docker(settings: Settings, db: Database, probe: bool) -> Check:
 def check_ai(settings: Settings, probe: bool) -> Check:
     from nexus.ai.keys import load_slots
 
-    slots = load_slots(settings.env, use_keyring=False)
+    # the same lookup the router uses (.env, then Credential Manager); only counts leave here
+    slots = load_slots(settings.env)
     groups = Counter(s.provider for s in slots)
     data: dict[str, Any] = {"cloud_key_slots": dict(groups),
                             "quota_scope": (settings.env.get("NEXUS_AI_QUOTA_SCOPE")

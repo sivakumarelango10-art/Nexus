@@ -55,7 +55,7 @@ of them explicitly to the same values. Check the effective result with `uv run n
 | `NEXUS_VOICE_MODEL`, `NEXUS_VOICE_SPEAKER` | `bulbul:v4-flash`, `simran_en_customer` | The speaker must belong to the model. |
 | `GEMINI_QUOTA_GROUP_nn`, `GROQ_QUOTA_GROUP_nn` | — | Quota owner of a slot; slots with the same group share one budget |
 | `NEXUS_AI_QUOTA_SCOPE` | `provider` | A 429 pauses the whole provider. `group` only for verified separate entitlements. |
-| `NEXUS_CLOUD_AI_ALLOWED_REPOS` | empty | Repositories whose code may go to cloud models; all others stay on Ollama |
+| `NEXUS_CLOUD_AI_ALLOWED_REPOS` | empty | Repositories (`owner/name`, letter case ignored) whose code may go to cloud models; all others stay on Ollama |
 | `GEMINI_MODEL_FAST` / `GEMINI_MODEL_DEEP` | `gemini-2.5-flash` / `gemini-2.5-pro` | |
 | `GROQ_MODEL_FAST` / `GROQ_MODEL_DEEP` | `llama-3.1-8b-instant` / `llama-3.3-70b-versatile` | |
 | `OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | |
