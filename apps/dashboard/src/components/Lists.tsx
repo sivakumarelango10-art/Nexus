@@ -18,7 +18,7 @@ export function Empty({ children }: { children: string }) {
 }
 
 export function JobList({ jobs }: { jobs: JobRow[] }) {
-  if (jobs.length === 0) return <Empty>No jobs yet. They appear here when the 2:00 AM cycle runs, or run `nexus cycle` now.</Empty>;
+  if (jobs.length === 0) return <Empty>No jobs yet. They appear here when the nightly cycle runs, or run `nexus cycle` now.</Empty>;
   return (
     <ul className="rows">
       {jobs.map((j) => (

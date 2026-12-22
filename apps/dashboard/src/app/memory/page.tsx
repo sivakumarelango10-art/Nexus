@@ -127,7 +127,7 @@ function AddInstruction({ onDone }: { onDone: (msg: string) => void }) {
         placeholder="For example: keep the public API of calc backwards compatible"
         aria-label="Instruction text" value={content}
         onChange={(e) => setContent(e.target.value)} />
-      <button type="button" className="btn" disabled={busy || content.trim().length < 5}
+      <button type="button" className="btn btn-primary" disabled={busy || content.trim().length < 5}
         onClick={submit}>Remember</button>
       <p className="muted span-all">Agents read instructions first for that repository. They
         inform the agents; they never loosen the autonomy policy.</p>

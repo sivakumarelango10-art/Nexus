@@ -100,21 +100,22 @@ class Settings:
     notify_muted: tuple[str, ...] = ()
     notify_dedupe_minutes: int = 360
     notify_retention_days: int = 90
-    cycle_time: str = "02:00"  # IST, 24-hour "HH:MM" (NEXUS_CYCLE_TIME also accepts "2:00 AM")
+    cycle_time: str = "00:10"  # IST, 24-hour "HH:MM" (NEXUS_CYCLE_TIME also accepts "12:10 AM")
     cycle_grace_hours: float = 1.0
     cycle_stale_minutes: int = 20
     cycle_auto_recover: bool = True
-    cycle_catchup_hours: float = 18.0
+    cycle_catchup_hours: float = 23.0
     cycle_recovery_attempts: int = 3
     cycle_retry_minutes: int = 30
     cycle_recover_min_battery: int = 50
     cycle_recover_needs_internet: bool = True
-    # Daily GitHub commit guard (owner request 2026-12-12): from `daily_commit_after` (IST)
-    # until midnight, if the owner has no commit contribution that day, NEXUS commits that
-    # day's report to its own private log repository and mails/Telegrams what it did.
-    daily_commit: bool = True
-    daily_commit_repo: str = "nexus-daily-log"
-    daily_commit_after: str = "21:00"
+    # Daily contribution check at cycle_time (ops/daily_contribution.py): read-only, never
+    # makes a commit only to fill the day.
+    daily_check: bool = True
+    # Continuous monitoring by the API while NEXUS runs (orchestrator/monitor.py): an allowed
+    # repository is scanned again after this many hours; 0 turns it off.
+    monitor_hours: float = 6.0
+    monitor_daily_scans: int = 12
     # Public read-only status page on Cloudflare Pages (ops/snapshot.py, owner request
     # 2026-12-12). Off until the owner has logged wrangler in and named the project.
     snapshot_publish: bool = False
@@ -137,10 +138,6 @@ class Settings:
     @property
     def stop_file(self) -> Path:
         return self.data_dir / "STOP"
-
-    @property
-    def daily_commit_full_name(self) -> str:
-        return f"{self.github_owner}/{self.daily_commit_repo}"
 
     @property
     def fixture_full_name(self) -> str:
@@ -221,19 +218,19 @@ class Settings:
             notify_muted=tuple(c.lower() for c in _csv(merged.get("NEXUS_NOTIFY_MUTE"))),
             notify_dedupe_minutes=int(merged.get("NEXUS_NOTIFY_DEDUPE_MINUTES") or 360),
             notify_retention_days=int(merged.get("NEXUS_NOTIFY_RETENTION_DAYS") or 90),
-            cycle_time=_clock(merged.get("NEXUS_CYCLE_TIME") or "02:00"),
+            cycle_time=_clock(merged.get("NEXUS_CYCLE_TIME") or "00:10"),
             cycle_grace_hours=float(merged.get("NEXUS_CYCLE_GRACE_HOURS") or 1),
             cycle_stale_minutes=int(merged.get("NEXUS_CYCLE_STALE_MINUTES") or 20),
             cycle_auto_recover=_bool(merged.get("NEXUS_CYCLE_AUTO_RECOVER"), True),
-            cycle_catchup_hours=float(merged.get("NEXUS_CYCLE_CATCHUP_HOURS") or 18),
+            cycle_catchup_hours=float(merged.get("NEXUS_CYCLE_CATCHUP_HOURS") or 23),
             cycle_recovery_attempts=max(1, int(merged.get("NEXUS_CYCLE_RECOVERY_ATTEMPTS") or 3)),
             cycle_retry_minutes=max(5, int(merged.get("NEXUS_CYCLE_RETRY_MINUTES") or 30)),
             cycle_recover_min_battery=int(merged.get("NEXUS_CYCLE_RECOVER_MIN_BATTERY") or 50),
             cycle_recover_needs_internet=_bool(merged.get("NEXUS_CYCLE_RECOVER_NEEDS_INTERNET"),
                                                True),
-            daily_commit=_bool(merged.get("NEXUS_DAILY_COMMIT"), True),
-            daily_commit_repo=(merged.get("NEXUS_DAILY_COMMIT_REPO") or "nexus-daily-log").strip(),
-            daily_commit_after=_clock(merged.get("NEXUS_DAILY_COMMIT_AFTER") or "21:00"),
+            daily_check=_bool(merged.get("NEXUS_DAILY_CHECK"), True),
+            monitor_hours=max(0.0, float(merged.get("NEXUS_MONITOR_HOURS") or 6)),
+            monitor_daily_scans=max(0, int(merged.get("NEXUS_MONITOR_DAILY_SCANS") or 12)),
             snapshot_publish=_bool(merged.get("NEXUS_SNAPSHOT_PUBLISH"), False),
             snapshot_project=(merged.get("NEXUS_SNAPSHOT_PROJECT") or "").strip() or None,
             snapshot_detail=_detail(merged.get("NEXUS_SNAPSHOT_DETAIL")),

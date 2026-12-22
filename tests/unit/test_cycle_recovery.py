@@ -31,7 +31,9 @@ SLOT_DATE = "2026-12-09"
 
 
 def make(tmp_path: Path, **env: str) -> tuple[Settings, Database]:
-    settings = settings_for(tmp_path, **{"NEXUS_NOTIFY_DESKTOP": "true", **env})
+    settings = settings_for(tmp_path, **{
+        "NEXUS_NOTIFY_DESKTOP": "true", "NEXUS_CYCLE_TIME": "02:00",
+        "NEXUS_CYCLE_CATCHUP_HOURS": "18", **env})
     db = Database(settings.database_url)
     db.create_all()
     with db.session() as s:
@@ -485,7 +487,7 @@ def test_h01_scratch_isolation_for_spawn_recovery_and_cli_subprocesses(
         f"sqlite:///{(scratch_root / 'data' / 'database' / 'nexus.db').as_posix()}",
     )
     monkeypatch.setenv("NEXUS_SCAN_ALLOWLIST", "nexus-sandbox-fixture")
-    monkeypatch.setenv("NEXUS_DAILY_COMMIT", "false")
+    monkeypatch.setenv("NEXUS_DAILY_CHECK", "false")
     monkeypatch.setenv("NEXUS_CYCLE_AUTO_RECOVER", "false")
     monkeypatch.setenv("NEXUS_NOTIFY_DESKTOP", "false")
 
@@ -499,7 +501,7 @@ def test_h01_scratch_isolation_for_spawn_recovery_and_cli_subprocesses(
     monkeypatch.setenv("NEXUS_SCAN_ALLOWLIST", "restaurant,storeside,safeguard")
     monkeypatch.setenv("NEXUS_WRITE_ALLOWLIST", "restaurant")
     monkeypatch.setenv("NEXUS_BRANCH_PUSH_ENABLED", "true")
-    monkeypatch.setenv("NEXUS_DAILY_COMMIT", "true")
+    monkeypatch.setenv("NEXUS_DAILY_CHECK", "true")
     monkeypatch.setenv("NEXUS_AUTO_OPEN_PR", "true")
     monkeypatch.setenv("NEXUS_AUTO_MERGE", "true")
 
@@ -508,7 +510,7 @@ def test_h01_scratch_isolation_for_spawn_recovery_and_cli_subprocesses(
             "NEXUS_ROOT": str(scratch_root),
             "NEXUS_DATA_DIR": str(scratch_root / "data"),
             "NEXUS_SCAN_ALLOWLIST": "nexus-sandbox-fixture",
-            "NEXUS_DAILY_COMMIT": "false",
+            "NEXUS_DAILY_CHECK": "false",
         },
         root=scratch_root,
     )
@@ -529,7 +531,7 @@ def test_h01_scratch_isolation_for_spawn_recovery_and_cli_subprocesses(
     assert seen_env["NEXUS_SCAN_ALLOWLIST"] == "nexus-sandbox-fixture"
     assert seen_env["NEXUS_WRITE_ALLOWLIST"] == ""
     assert seen_env["NEXUS_BRANCH_PUSH_ENABLED"] == "false"
-    assert seen_env["NEXUS_DAILY_COMMIT"] == "false"
+    assert seen_env["NEXUS_DAILY_CHECK"] == "false"
     assert seen_env["NEXUS_AUTO_OPEN_PR"] == "false"
     assert seen_env["NEXUS_AUTO_MERGE"] == "false"
 

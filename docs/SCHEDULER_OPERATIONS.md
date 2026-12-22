@@ -13,7 +13,8 @@ reading its results, and recovering from missed or interrupted runs. Alerts are 
    before doing any work and raises a CRITICAL `db_integrity` alert. Restore from a backup
    ([BACKUP_AND_RECOVERY](BACKUP_AND_RECOVERY.md)).
 3. **Backup** of the database. A failed backup raises an alert but doesn't stop the cycle.
-4. Log rotation.
+4. Log rotation, then the **daily contribution check** (section 8), which is repeated after the
+   work in step 7.
 5. **Plan** the day's work: up to `NEXUS_DAILY_SCAN_LIMIT` scans (oldest first), merge checks for
    open NEXUS pull requests, and the weekly idea step. The weekly step only *requests* a new
    project; creating it waits for your approval.
@@ -44,7 +45,7 @@ and still record a failed scan, and the report says so.
 ## 2. Register the scheduled tasks
 
 ```powershell
-scripts\windows\register_daily_task.ps1 -At 02:00 -HealthCheckAtLogon -WakeToRun
+scripts\windows\register_daily_task.ps1 -At 00:10 -HealthCheckAtLogon -WakeToRun
 ```
 
 This registers two per-user tasks. Both run `scripts\windows\run_nexus_task.ps1`, which runs the
@@ -63,7 +64,7 @@ tree was stopped, `125` the wrapper could not start the command (NEXUS folder or
 | Task | Trigger | Power | Limits |
 |---|---|---|---|
 | **NEXUS AI daily cycle** | daily at `-At` (keep equal to `NEXUS_CYCLE_TIME`) | **mains only**: `DisallowStartIfOnBatteries`, `StopIfGoingOnBatteries` (Windows defaults, never changed by NEXUS); `WakeToRun` when registered with `-WakeToRun` | 6 h (`PT6H`), `StartWhenAvailable`, `MultipleInstances=IgnoreNew` |
-| **NEXUS AI health check** | at your sign-in, 60 s delay | battery allowed | 10 min |
+| **NEXUS AI health check** | at your sign-in (60 s delay) and when Windows wakes; no time-based trigger | battery allowed | 10 min |
 
 To change only the command of existing tasks and keep their triggers and power settings:
 ```powershell
@@ -114,11 +115,12 @@ On the dashboard, Notifications → *Nightly cycle runs* lists each run with its
 ## 5. Missed and interrupted runs
 
 All times are Indian Standard Time (UTC+05:30, no daylight saving), whatever the PC's own
-time-zone setting, and the dashboard and alerts show them on a 12-hour clock ("2:00 AM").
+time-zone setting, and the dashboard and alerts show them on a 12-hour clock ("12:10 AM").
 
-The health check runs at sign-in, every hour and when Windows wakes from sleep or hibernation
-(the `NEXUS AI health check` task), every 5 minutes while the API runs, and at the start of each
-cycle. It separates these cases:
+There is **one time-based schedule**: the daily cycle at 12:10 AM IST (owner request,
+2026-12-23; the hourly check was removed). The health check runs at sign-in and when Windows wakes
+from sleep or hibernation (the `NEXUS AI health check` task), every 5 minutes inside the running
+API, and at the start of each cycle. It separates these cases:
 - **Interrupted:** the process ended mid-run (restart, shutdown, crash). The row becomes
   `interrupted`, never `succeeded`. The lock is released, a `cycle_interrupted` alert is raised,
   and the run's leftover jobs are re-queued when their lease expires.
@@ -128,14 +130,14 @@ cycle. It separates these cases:
   per day, for at most the last 7 days and only after monitoring began. A gap between heartbeats
   (sleep) is recorded in the run summary.
 
-What Windows cannot do: a PC that is shut down or hibernated at 2:00 AM cannot run anything (wake
+What Windows cannot do: a PC that is shut down or hibernated at 12:10 AM cannot run anything (wake
 timers only wake from sleep), and the tasks run only while you are signed in. In those cases the
 day is caught up as soon as the PC is on and you are signed in.
 
 ### Catching up
 
 `NEXUS_CYCLE_AUTO_RECOVER` is **true** (since 2026-12-09, at the owner's request): a day whose
-2:00 AM cycle was missed, failed or was cut off is repeated automatically. The health check (task
+12:10 AM cycle was missed, failed or was cut off is repeated automatically. The health check (task
 or API) starts the catch-up in its own process (`nexus health-check --recover`), so it is not cut
 off by the health-check task's 10-minute limit. Its output goes to
 `data/logs/scheduler-recovery.log` (opened in system-level append mode, so the API and the task
@@ -145,7 +147,7 @@ wrapper's `start`/`end` lines. A catch-up runs only when all of these hold:
 - No cycle for that day has succeeded.
 - It is inside the catch-up window: after the grace period (missed) or at least
   `NEXUS_CYCLE_RETRY_MINUTES` after the day's last run ended (failed, interrupted), and no later
-  than `NEXUS_CYCLE_CATCHUP_HOURS` after 2:00 AM.
+  than `NEXUS_CYCLE_CATCHUP_HOURS` after 12:10 AM.
 - The day has used fewer than `NEXUS_CYCLE_RECOVERY_ATTEMPTS` catch-ups. Each attempt is claimed
   with an atomic `system_state` row (`cycle_recovery:<date>#<n>`) before it starts, so two
   processes can never run the same attempt.
@@ -153,7 +155,7 @@ wrapper's `start`/`end` lines. A catch-up runs only when all of these hold:
   `NEXUS_CYCLE_RECOVER_NEEDS_INTERNET`) can reach the GitHub API host. Otherwise it waits, says so
   once (`Catch-up cycle is waiting`) and the next check tries again.
 
-If Windows starts the 2:00 AM task late (after sleep) for a day a catch-up already completed, the
+If Windows starts the 12:10 AM task late (after sleep) for a day a catch-up already completed, the
 cycle is recorded as `skipped` and does nothing: a day's work never runs twice. A day that used
 every attempt raises `Catch-up cycle gave up`; a day that could not be caught up before the window
 closed raises `Missed cycle could not be caught up`. Every catch-up is audited
@@ -254,7 +256,7 @@ Plan for the next restart, with nothing running that matters
    Expect: database OK and the audit chain continuing from the noted count; the health-check task
    ran at sign-in with result 0, with a `health-check` `start` and `end` (`"exit":0`) line; API and dashboard up (`scripts\windows\start_nexus.ps1
    -CheckOnly`); no job `running` without a live worker after its lease; the daily task still
-   *Start only if on AC power*, next run 02:00.
+   *Start only if on AC power*, next run 00:10.
 4. Optional, for leftover work: restart while `uv run nexus worker` is processing a scan, then
    check after the reboot that the scan's job is re-queued once its lease expires and runs again,
    with no duplicate job.
@@ -263,9 +265,9 @@ Plan for the next restart, with nothing running that matters
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `NEXUS_CYCLE_TIME` | `02:00` | Scheduled slot in IST (keep in step with the task's `-At`) |
+| `NEXUS_CYCLE_TIME` | `00:10` | Scheduled slot in IST (keep in step with the task's `-At`) |
 | `NEXUS_CYCLE_GRACE_HOURS` | `1` | How late a start still counts as on time |
-| `NEXUS_CYCLE_CATCHUP_HOURS` | `18` | Last moment a catch-up may run (8:00 PM for 2:00 AM) |
+| `NEXUS_CYCLE_CATCHUP_HOURS` | `23` | Last moment a catch-up may run (11:10 PM for 12:10 AM) |
 | `NEXUS_CYCLE_STALE_MINUTES` | `20` | Heartbeat age that counts as unresponsive |
 | `NEXUS_CYCLE_AUTO_RECOVER` | `true` | Repeat a missed, failed or interrupted day automatically |
 | `NEXUS_CYCLE_RECOVERY_ATTEMPTS` | `3` | Catch-ups per day at most |
@@ -273,32 +275,64 @@ Plan for the next restart, with nothing running that matters
 | `NEXUS_CYCLE_RECOVER_MIN_BATTERY` | `50` | Battery % needed off mains (`101` = mains only) |
 | `NEXUS_CYCLE_RECOVER_NEEDS_INTERNET` | `true` | Wait for a connection before catching up |
 | `NEXUS_DAILY_SCAN_LIMIT` | `5` | Scans planned per cycle |
+| `NEXUS_DAILY_CHECK` | `true` | Daily contribution check (section 8) |
+| `NEXUS_MONITOR_HOURS` | `6` | Scan an allowed repository again after this long (section 9); `0` = off |
+| `NEXUS_MONITOR_DAILY_SCANS` | `12` | Monitoring scans per IST day at most |
 | `NEXUS_DOCKER_AUTOSTART` / `NEXUS_DOCKER_START_WAIT_S` | `true` / `240` | Docker preflight |
 
 All settings: [CONFIGURATION](CONFIGURATION.md).
 
-## 8. Daily GitHub commit guard
+## 8. Daily contribution check
 
-Owner request (2026-12-12): if a day would end with no GitHub commit, NEXUS makes one.
-- **When:** from `NEXUS_DAILY_COMMIT_AFTER` (9:00 PM IST) until midnight, at every health check
-  while the PC is on: the hourly task and the API's 5-minute loop (at most one GitHub query per 15
-  minutes). `uv run nexus daily-commit` checks at once; `--test` commits today's log even
-  if there are commits (still once per day) and the report says it was a test.
-- **Check:** one read-only GraphQL query for your commit contributions since midnight IST. A day
-  with any commit is left alone and not checked again.
-- **Commit:** otherwise NEXUS writes that day's report (cycle runs, jobs, scans, new findings,
-  repairs, alerts) to `logs/YYYY-MM-DD.md` in the private repository `NEXUS_DAILY_COMMIT_REPO`
-  (`nexus-daily-log`, created on first use) on its default branch. The writer allows only new
-  files of that form in that repository; one commit per day at most (atomic claim). Private
-  commits show on your public contribution graph only if *Include private contributions* is on
-  in your GitHub profile settings.
-- **Report:** a `daily_commit` notification goes to email and Telegram, whatever their minimum
-  severity: what was checked, what was created, the file, commit and link, and what the file
-  says. A failure is reported the same way and retried at the next check before midnight.
-- **Never backdated:** if no check runs between 9:00 PM and midnight (PC off, asleep or offline),
-  the next check reports the day as missed instead of faking a commit.
-- **First real run:** 2026-12-12 21:10 IST (`--test`, owner request): private repository created,
-  `logs/2026-12-12.md` committed (940ce28), email and Telegram delivered, counted on GitHub.
-- **Off switch:** `NEXUS_DAILY_COMMIT=false`. The emergency stop also blocks it. Audit entries:
-  `daily_commit.made`, `daily_commit.failed`, `daily_commit.missed`, plus the writer's own
-  `github.daily_log_created` and `github.commit`.
+Owner request (2026-12-23): at 12:10 AM IST, check that there is a real GitHub contribution every
+day. It replaces the evening commit guard, which wrote a log file to a private repository only to
+have a commit.
+
+- **When:** the daily cycle asks GitHub before it plans its work and again when the work is done.
+  While the day is still open, the API's loop asks again at most every 30 minutes.
+  `uv run nexus contribution` asks now, `uv run nexus contribution history` shows the record.
+- **What counts:** commits GitHub counts for you (on a default branch) and pull requests you
+  opened, in that IST day. One fixed, read-only GraphQL query.
+- **If there is none yet:** the cycle does its normal work: scan, find a real problem or a useful
+  improvement, fix it, run the checks, push it. There are no empty commits, no filler and no
+  backdating. If nothing worth changing exists, or NEXUS may not publish it, the day ends as
+  missed and you are told once.
+- **A pushed `nexus/*` branch does not count by itself.** GitHub counts it once a pull request is
+  opened or it reaches the default branch. In mode 3 (Assist) opening the pull request waits for
+  you, so unattended contributions need mode 4 or 5 for that repository ([AUTONOMY](AUTONOMY.md)).
+- **Record:** one row per day in `system_state` (`contribution:YYYY-MM-DD`): `fulfilled`,
+  `pending` (with the reason), `waiting` (GitHub not reachable) or `missed`. Every change of state
+  is audited (`contribution.*`).
+- **PC off or offline:** the day stays open. The catch-up runs the cycle once the PC is back
+  (section 5), and it checks first, so nothing is done twice. Days that ended while the PC was off
+  get their final answer from GitHub, up to a week back.
+- **Emergency stop:** the check keeps reading and recording; NEXUS changes nothing.
+
+A PC that is off cannot work. For contributions on such days NEXUS would have to run on an
+always-on machine; the setup is the same there ([DEPLOYMENT](DEPLOYMENT.md)).
+
+## 9. Monitoring between the checks
+
+While the API runs, its 5-minute loop does at most one of these, and only when no cycle or worker
+is active, the emergency stop is off and the battery is not low:
+
+1. start a worker for queued work that is due (after a restart, or once the internet is back);
+2. publish verified fixes that were finished offline (section 10);
+3. start one repair per repository and day where the newest scan found something and the
+   repository's mode lets NEXUS prepare patches;
+4. scan again the allowed repository that changed, or that waited longest, once its last scan is
+   older than `NEXUS_MONITOR_HOURS`.
+
+It adds no permissions: `NEXUS_SCAN_ALLOWLIST`, the autonomy mode and all limits apply as always.
+
+## 10. Working offline
+
+| Part | Offline | Back online |
+|---|---|---|
+| AI | After one failed call every cloud provider is skipped for a minute, and Ollama answers. An offline PC is not counted as the provider's outage | Cloud providers are used again where the privacy rules allow them |
+| Scans, fixes, tests | Go on with the managed local copy (Docker images and cached dependencies must already be there). A repository without a local copy waits | The copy is brought up to date before the next scan |
+| Discovery, merges, approved actions | Go back to the queue without using up a retry | Run within about 10 minutes |
+| Verified fixes | Kept as proposals: `waiting for the internet: …` | Published after every check runs again. If the default branch moved, the fix is dropped and the finding reopened; nothing is ever forced |
+
+A cloud provider that answers "no credit left" (402) is asked again after an hour, and one that
+answers "too many requests" (429) after the pause it asks for, also across restarts.

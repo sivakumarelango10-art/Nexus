@@ -46,6 +46,7 @@ from nexus.intelligence.scanners import (
     validate_step_output,
 )
 from nexus.intelligence.secrets_scan import load_fingerprint_key, scan_secrets
+from nexus.orchestrator import conditions
 from nexus.workspace.clones import CloneError, ensure_clone
 
 log = logging.getLogger(__name__)
@@ -477,7 +478,8 @@ def scan_repository(settings: Settings, db: Database, full_name: str, *, deep: b
     try:
         phase("cloning")
         clone = ensure_clone(settings.workspace_dir, full_name, branch, size_kb,
-                             settings.max_repo_size_mb, auth_mode=settings.github_auth_mode)
+                             settings.max_repo_size_mb, auth_mode=settings.github_auth_mode,
+                             online=lambda: conditions.internet_available(settings))
         head_sha = clone.head_sha
         phase("scanning")
         # the shared cache only on the real Docker path (tests inject fake sandboxes)

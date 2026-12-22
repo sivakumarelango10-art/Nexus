@@ -189,6 +189,13 @@ export interface CycleRow {
   summary: { jobs?: Record<string, number>; paused_minutes?: number[] };
 }
 
+/** One IST day of the 12:10 AM contribution check. `error` never reaches the stored record. */
+export interface ContributionDay {
+  day: string; state: "fulfilled" | "pending" | "waiting" | "missed"; commits?: number;
+  pull_requests?: number; by_nexus?: boolean; reason?: string | null;
+}
+export interface Contributions { enabled: boolean; time: string; days: ContributionDay[] }
+
 export interface MissedSlot {
   slot_date: string;
   /** missed: never started; failed / interrupted: every run for the day ended badly */

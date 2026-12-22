@@ -62,7 +62,7 @@ Then check *Notifications* and *Autonomy & approvals* → *Waiting for you*.
 
 ## 5. Power, scheduling and the PC
 
-The daily cycle runs at 02:00 **on mains power only**; keep the laptop plugged in overnight.
+The daily cycle runs at 12:10 AM IST **on mains power only**; keep the laptop plugged in overnight.
 NEXUS never changes the task's power settings or Windows power plans. If a run is missed, the
 health check reports it and the next run catches up. Details:
 [SCHEDULER_OPERATIONS](SCHEDULER_OPERATIONS.md).

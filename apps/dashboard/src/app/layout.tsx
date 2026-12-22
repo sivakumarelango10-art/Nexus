@@ -11,7 +11,7 @@ export const metadata: Metadata = {
   description: "Local-first autonomous software engineering agent",
 };
 
-export const viewport: Viewport = { themeColor: "#05080f", colorScheme: "dark" };
+export const viewport: Viewport = { themeColor: "#ffffff", colorScheme: "light" };
 
 /** The rigged avatar (built by assets-src/avatar/build_avatar.py) and its low-tier LOD are
  *  detected on the server so the browser never requests a missing file (no 404 errors). */

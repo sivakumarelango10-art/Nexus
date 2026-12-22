@@ -58,18 +58,20 @@ def test_sign_in_check_starts_without_a_closable_window() -> None:
     assert "wscript" not in cycle
 
 
-def test_health_check_runs_at_sign_in_hourly_and_on_wake() -> None:
+def test_health_check_runs_at_sign_in_and_on_wake() -> None:
     # 2026-12-09: the PC was shut down (hibernated) before 02:00 and opened at 09:33; the only
-    # check was at sign-in. The check now also runs hourly and when Windows wakes, and both the
-    # setup script and the live-update script take the triggers from one definition.
+    # check was at sign-in. The check now also runs when Windows wakes, and both the setup
+    # script and the live-update script take the triggers from one definition. 2026-12-23, owner
+    # request: one time-based schedule only (the daily check at 00:10), so no hourly trigger.
     scripts = WRAPPER.parent
     triggers = (scripts / "health_check_triggers.ps1").read_bytes().decode("ascii")
     assert "New-ScheduledTaskTrigger -AtLogOn" in triggers
-    assert "-RepetitionInterval (New-TimeSpan -Hours 1)" in triggers
+    assert "RepetitionInterval" not in triggers and "-Once" not in triggers
     assert "Microsoft-Windows-Power-Troubleshooter'] and EventID=1" in triggers
     register = (scripts / "register_daily_task.ps1").read_text(encoding="utf-8")
     assert "-Trigger $checkTriggers" in register
-    assert "New-ScheduledTaskTrigger -Daily -At $At" in register  # the 02:00 cycle: unchanged
+    assert "New-ScheduledTaskTrigger -Daily -At $At" in register
+    assert '$At = "00:10"' in register
     update = (scripts / "update_health_check_triggers.ps1").read_bytes().decode("ascii")
     assert 'Get-ScheduledTask -TaskName $name' in update and '"NEXUS AI health check"' in update
     assert "Export-ScheduledTask" in update  # backup before the change

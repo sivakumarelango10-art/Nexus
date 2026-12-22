@@ -32,7 +32,7 @@ _ISOLATED_HOST_ENV_VARS = (
     "NEXUS_WRITE_ALLOWLIST",
     "NEXUS_BRANCH_PUSH_ENABLED",
     "NEXUS_BRANCH_PUSH_ALLOWLIST",
-    "NEXUS_DAILY_COMMIT",
+    "NEXUS_DAILY_CHECK",
 )
 
 
@@ -81,10 +81,14 @@ def _no_real_alerts(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, str]]:
     monkeypatch.setattr(
         "nexus.orchestrator.conditions.recovery_conditions",
         lambda s: conditions_mod.evaluate(s, conditions_mod.Power(True, 100), True))
-    # the daily GitHub commit guard never calls the real GitHub from the health check or the
-    # API loop in tests; its own tests call check_daily_commit with a fake transport
-    monkeypatch.setattr("nexus.ops.daily_commit.check_daily_commit_sync",
-                        lambda _db, _s: {"action": "stubbed in tests"})
+    monkeypatch.setattr("nexus.orchestrator.conditions.internet_available",
+                        lambda _s, _timeout_s=5.0: True)
+    # the daily contribution check never asks the real GitHub in tests; its own tests pass a
+    # fake `fetch` or transport
+    async def no_github(*_a: Any, **_k: Any) -> Any:
+        raise RuntimeError("GitHub is not asked in tests")
+
+    monkeypatch.setattr("nexus.ops.daily_contribution.fetch_counts", no_github)
     # no test ever deploys the public status page; publish tests pass their own runner
     def refuse_deploy(*_a: Any, **_k: Any) -> Any:
         raise OSError("deploying the status page is disabled in tests")

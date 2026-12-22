@@ -62,7 +62,7 @@ function buildStream(count: number) {
   const m = new THREE.ShaderMaterial({
     vertexShader: STREAM_VERT, fragmentShader: STREAM_FRAG, transparent: true,
     depthWrite: false, blending: THREE.AdditiveBlending,
-    uniforms: { uTime: { value: 0 }, uColor: { value: new THREE.Color("#5eead4") } },
+    uniforms: { uTime: { value: 0 }, uColor: { value: new THREE.Color("#ffffff") } },
   });
   return { geometry: g, material: m };
 }
@@ -407,7 +407,7 @@ export default function Scene({ agent, agentStation, routeStation, state, reduce
 
   const proceduralAvatar = <ProceduralAvatar state={agent} target={avatarTarget}
     facing={facing} reduced={reduced} />;
-  const accent = agent === "stopped" ? "#ef4444" : STATIONS[agentStation].color;
+  const accent = agent === "stopped" ? "#ff4d4d" : STATIONS[agentStation].color;
 
   return (
     <Canvas
@@ -432,16 +432,16 @@ export default function Scene({ agent, agentStation, routeStation, state, reduce
         canvas.addEventListener("webglcontextrestored", () => onContextRestored());
       }}
     >
-      <color attach="background" args={["#04070d"]} />
-      <fog attach="fog" args={["#04070d", 11, 26]} />
-      <hemisphereLight args={["#9ecbff", "#0b1220", 0.55]} />
+      <color attach="background" args={["#000000"]} />
+      <fog attach="fog" args={["#000000", 11, 26]} />
+      <hemisphereLight args={["#ffffff", "#0a0a0a", 0.55]} />
       <directionalLight ref={keyLight} position={[4, 8, 6]} intensity={1.6} castShadow={tier.shadows}
         shadow-mapSize={[2048, 2048]} shadow-camera-left={-7} shadow-camera-right={7}
         shadow-camera-top={7} shadow-camera-bottom={-7} shadow-bias={-0.0004} />
-      <directionalLight position={[-5, 4, -7]} intensity={0.9} color="#6d8cff" />
+      <directionalLight position={[-5, 4, -7]} intensity={0.9} color="#ffffff" />
       <pointLight position={[0, 2.6, 0]} intensity={5} distance={9} color={accent} />
       <spotLight position={[avatarTarget.x, 4.4, avatarTarget.z + 2.4]} angle={0.42}
-        penumbra={0.85} intensity={26} distance={10} color="#e3f1ff"
+        penumbra={0.85} intensity={26} distance={10} color="#ffffff"
         target-position={[avatarTarget.x, 1, avatarTarget.z]} />
       <Room accent={accent} busy={busy ? 1 : 0} reduced={reduced} activity={activity}
         repositories={state?.portfolio.repositories ?? 0}

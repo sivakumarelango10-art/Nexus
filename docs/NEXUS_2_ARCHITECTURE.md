@@ -20,7 +20,7 @@
 | **Execution** | `execution/{sandbox,process,docker_host,depcache}.py` | Docker-isolated scan/verify with env stripping, cancellation cleanup, dep cache | Host computer-control capability missing (intentionally separate from Docker sandbox) |
 | **API** | `api/app.py` (1,069 lines) | 50 HTTP routes (30 GET incl. SSE `/api/events`, 20 POST; 0 WS); `X-Nexus-Token` on POST only | Zero auth on GET/SSE; no chat/stream/upload/WS proxy endpoints |
 | **DB** | `db/{models,session,validators,backup}.py` | 22 SQLAlchemy tables, WAL + FK, `UTCDateTime`, online backup + restore drill | No Alembic/versioned migration engine (additive nullable columns only) |
-| **Ops & Windows** | `ops/*`, `notify/*`, `orchestrator/*`, `scripts/windows/*` | Task Scheduler (`run_hidden.vbs`, mutex, catch-up), WinRT/SMTP/Telegram alerts, `daily_commit`, `snapshot`, `doctor` | `diagnostics.py:182` disables keyring check; `integrations.py:29` wrong env name hint; `services.py:30-31` hardcoded host/port; no self-updater |
+| **Ops & Windows** | `ops/*`, `notify/*`, `orchestrator/*`, `scripts/windows/*` | Task Scheduler (`run_hidden.vbs`, mutex, catch-up), WinRT/SMTP/Telegram alerts, `daily_contribution`, `snapshot`, `doctor` | `diagnostics.py:182` disables keyring check; `integrations.py:29` wrong env name hint; `services.py:30-31` hardcoded host/port; no self-updater |
 
 ### 1.2 Dashboard (`apps/dashboard/`)
 

@@ -45,7 +45,7 @@ describe("IST, 12-hour", () => {
     expect(duration(16 * 3600_000 + 4 * 60_000)).toBe("16 h 4 min");
     expect(relative(now + 90 * 60_000, now)).toBe("in 1 h 30 min");
     expect(relative(now - 3 * 60_000, now)).toBe("3 min ago");
-    expect(parseCycleTime("bad")).toEqual({ hour: 2, minute: 0 });
+    expect(parseCycleTime("bad")).toEqual({ hour: 0, minute: 10 });
     expect(istMinuteOfDay(at("2026-12-08T20:30:00Z"))).toBe(120);
   });
 });

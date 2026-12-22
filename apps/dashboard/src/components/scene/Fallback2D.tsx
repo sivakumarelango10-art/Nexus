@@ -2,7 +2,7 @@ import { STATIONS, type Station } from "@/lib/scene-map";
 
 const W = 640;
 const H = 240;
-const toSvg = (x: number, z: number): [number, number] => [W / 2 + x * 56, 150 + z * 30];
+const toSvg = (x: number, z: number): [number, number] => [W / 2 + x * 48, 150 + z * 30];
 
 /** Same information as the 3D scene, as an SVG map. Used for no-WebGL, software renderers,
  *  context loss and scene errors. */
@@ -19,8 +19,8 @@ export function Fallback2D({ agentStation, routeStation, reason, reduced }: {
         aria-label={`Agent is at the ${STATIONS[agentStation].label} station`}>
         <defs>
           <radialGradient id="glow">
-            <stop offset="0%" stopColor="#5eead4" stopOpacity="0.9" />
-            <stop offset="100%" stopColor="#5eead4" stopOpacity="0" />
+            <stop offset="0%" stopColor="#ffffff" stopOpacity="0.9" />
+            <stop offset="100%" stopColor="#ffffff" stopOpacity="0" />
           </radialGradient>
         </defs>
         {(Object.keys(STATIONS) as Station[]).map((key) => {
@@ -39,7 +39,7 @@ export function Fallback2D({ agentStation, routeStation, reason, reduced }: {
         <g className="fallback-agent" style={{ transform: `translate(${ax}px, ${ay}px)`,
           transition: reduced ? "none" : "transform 280ms cubic-bezier(0.3, 0, 0, 1)" }}>
           <circle r={26} fill="url(#glow)" />
-          <circle r={7} fill="#e2fffb" />
+          <circle r={7} fill="#ffffff" />
         </g>
       </svg>
       <span className="fallback-reason">{reason}</span>

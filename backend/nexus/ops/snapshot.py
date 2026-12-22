@@ -78,14 +78,14 @@ def _status(stop: bool, alerts: dict[str, Any], missed: int) -> dict[str, str]:
     return {"tone": "good", "sentence": "All systems normal"}
 
 
-def _daily_commit(settings: Settings, db: Database, now: datetime) -> dict[str, Any]:
+def _contribution(settings: Settings, db: Database, now: datetime) -> dict[str, Any]:
+    from nexus.ops.daily_contribution import history
+
     today = now.astimezone(IST).date().isoformat()
-    with db.session() as s:
-        made = s.get(SystemState, f"daily_commit:{today}")
-        ok = s.get(SystemState, f"daily_commit:ok:{today}")
-    state = "committed_by_nexus" if made else "has_commits" if ok else "pending"
-    return {"enabled": settings.daily_commit,
-            "after": fmt_clock(parse_clock(settings.daily_commit_after)), "today": state}
+    record = next((r for r in history(db, limit=1) if r["day"] == today), None)
+    return {"enabled": settings.daily_check,
+            "after": fmt_clock(parse_clock(settings.cycle_time)),
+            "today": record["state"] if record else "pending"}
 
 
 def build_snapshot(settings: Settings, db: Database, *, detail: str = "summary",
@@ -164,7 +164,7 @@ def build_snapshot(settings: Settings, db: Database, *, detail: str = "summary",
                   "next_run": _iso(_next_run(settings, now)),
                   "auto_recover": settings.cycle_auto_recover,
                   "recent": cycle_runs, "needs_catch_up": missed},
-        "daily_commit": _daily_commit(settings, db, now),
+        "contribution": _contribution(settings, db, now),
         "fleet": {"repositories": len(repos), "public": len(public_names),
                   "private": len(repos) - len(public_names), "scanned": len(scored),
                   "average_health": round(sum(scored) / len(scored), 1) if scored else None,

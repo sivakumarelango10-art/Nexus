@@ -3,15 +3,18 @@ import type { AgentState, NexusState } from "./types";
 /** Workstations in the command center; routes and agent states both map onto them. */
 export type Station = "core" | "scanner" | "forge" | "review" | "lab" | "vault";
 
+const LIGHT = "#f4f4f4";
+
 export const STATIONS: Record<Station, { position: [number, number, number]; color: string;
   label: string }> = {
+  // White light on black: a station only takes a colour when something is wrong there.
   // A horseshoe that opens toward the camera: every station is visible in the wide stage.
-  core: { position: [0, 0, 0], color: "#5eead4", label: "Core" },
-  scanner: { position: [-3.3, 0, -2.3], color: "#38bdf8", label: "Scanner" },
-  forge: { position: [3.3, 0, -2.3], color: "#f59e0b", label: "Repair forge" },
-  review: { position: [5.0, 0, 0.5], color: "#a78bfa", label: "Merge gate" },
-  lab: { position: [-5.0, 0, 0.5], color: "#f472b6", label: "Project lab" },
-  vault: { position: [0, 0, -3.9], color: "#94a3b8", label: "Audit vault" },
+  core: { position: [0, 0, 0], color: LIGHT, label: "Core" },
+  scanner: { position: [-3.3, 0, -2.3], color: LIGHT, label: "Scanner" },
+  forge: { position: [3.3, 0, -2.3], color: LIGHT, label: "Repair forge" },
+  review: { position: [5.0, 0, 0.5], color: LIGHT, label: "Merge gate" },
+  lab: { position: [-5.0, 0, 0.5], color: LIGHT, label: "Project lab" },
+  vault: { position: [0, 0, -3.9], color: LIGHT, label: "Audit vault" },
 };
 
 export const STATE_STATION: Record<AgentState, Station> = {

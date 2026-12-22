@@ -147,6 +147,13 @@ Recent nightly cycle runs with their summaries.
 - Query:
   - `limit`: integer (optional)
 
+### `GET /api/contributions`
+
+The daily contribution check: one record per IST day, newest first.
+
+- Query:
+  - `limit`: integer (optional)
+
 ### `GET /api/cycles/recovery`
 
 Interrupted runs and missed scheduled slots, with whether each can be caught up.

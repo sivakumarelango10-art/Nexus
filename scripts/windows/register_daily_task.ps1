@@ -5,7 +5,7 @@
   Runs `uv run nexus cycle --scheduled` from the NEXUS folder every day at the given time. The task
   only runs while you are logged on, so it uses your existing `gh` login and Docker Desktop.
   With -HealthCheckAtLogon it also registers 'NEXUS AI health check', which runs
-  `uv run nexus health-check` at sign-in, every hour and on wake from sleep or hibernation
+  `uv run nexus health-check` at sign-in and on wake from sleep or hibernation
   (health_check_triggers.ps1): it reports a cycle that was cut off (interrupted), failed or never
   started (missed), and starts the automatic catch-up in its own process.
   With -WakeToRun the task may wake the PC from sleep (not from shutdown or hibernate on most
@@ -41,7 +41,7 @@ if ($Scratch) {
         throw "Scratch task registration must not overwrite production scheduled task names."
     }
 } else {
-    if (-not $At) { $At = "02:00" }
+    if (-not $At) { $At = "00:10" }
     if (-not $TaskName) { $TaskName = "NEXUS AI daily cycle" }
     if (-not $HealthCheckTaskName) { $HealthCheckTaskName = "NEXUS AI health check" }
 }
@@ -85,6 +85,6 @@ if ($HealthCheckAtLogon) {
     Register-ScheduledTask -TaskName $HealthCheckTaskName -Action $checkAction `
         -Trigger $checkTriggers -Settings $checkSettings -Force `
         -Description ("NEXUS AI: detect missed, failed or interrupted $At IST cycles and " +
-            "start the catch-up (sign-in, hourly, wake)") | Out-Null
-    Write-Output "Registered '$HealthCheckTaskName' at sign-in, hourly and on wake"
+            "start the catch-up (sign-in, wake)") | Out-Null
+    Write-Output "Registered '$HealthCheckTaskName' at sign-in and on wake"
 }

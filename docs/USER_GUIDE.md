@@ -6,7 +6,7 @@ troubleshooting are in [OPERATIONS](OPERATIONS.md); the rules on what NEXUS may 
 
 ## 1. What NEXUS does for you
 
-Every night (02:00, when the PC is plugged in, awake or allowed to wake, and you are signed in)
+Every night (12:10 AM, when the PC is plugged in, awake or allowed to wake, and you are signed in)
 NEXUS:
 
 1. refreshes the list of your GitHub repositories (read-only);
