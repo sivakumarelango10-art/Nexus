@@ -59,7 +59,7 @@ class Category(StrEnum):
     PR_OPENED = "pr_opened"
     PR_MERGED = "pr_merged"
     DELIVERY_FAILED = "delivery_failed"
-    DAILY_COMMIT = "daily_commit"
+    DAILY_CHECK = "daily_check"
     SELF_UPDATE = "self_update"
     SELF_PROBLEM = "self_problem"
     TEST = "test"

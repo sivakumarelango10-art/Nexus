@@ -541,6 +541,13 @@ async def _ops(settings: Settings, db: Database, args: argparse.Namespace) -> in
         from nexus.orchestrator.cycle import run_cycle
 
         trigger = "scheduled" if getattr(args, "scheduled", False) else "manual"
+        if trigger == "scheduled" and settings.project_root.resolve() == PROJECT_ROOT.resolve():
+            from nexus.ops.services import ensure_services
+
+            try:  # an API or dashboard that stopped is started again before the work
+                await asyncio.to_thread(ensure_services, settings, db)
+            except Exception as exc:  # noqa: BLE001 - never blocks the cycle
+                print(f"service check failed: {exc.__class__.__name__}", file=sys.stderr)
         code = await run_cycle(settings, db, trigger=trigger,
                                max_jobs=getattr(args, "max_jobs", None))
         print(json.dumps({"cycle_exit": code}))
@@ -592,11 +599,10 @@ def _notify_cmd(settings: Settings, db: Database, args: argparse.Namespace) -> i
         published: dict[str, Any] | None = None
         services: dict[str, Any] | None = None
         if not allow_recover:
-            # owner request 2026-12-12: no GitHub commit by the evening -> NEXUS makes one
-            from nexus.ops import daily_commit
+            from nexus.ops import daily_contribution
 
-            daily = daily_commit.check_daily_commit_sync(db, settings)
-            # public read-only status page (Cloudflare Pages), hourly while the PC is on
+            daily = daily_contribution.check_sync(db, settings)
+            # public read-only status page (Cloudflare Pages)
             from nexus.ops import snapshot
 
             published = snapshot.publish(settings, db).to_dict()
@@ -610,7 +616,7 @@ def _notify_cmd(settings: Settings, db: Database, args: argparse.Namespace) -> i
                 services = {"action": "skipped_scratch_root"}
         # Zero counts are only a clean bill of health when every check actually ran.
         print(json.dumps({"status": "check_failed" if errors else "ok", "health": health,
-                          "errors": errors, "recovery": recovery, "daily_commit": daily,
+                          "errors": errors, "recovery": recovery, "contribution": daily,
                           "status_page": published, "services": services,
                           "delivery": deliver_pending(db, settings)}))
         return HEALTH_NOT_CHECKED if errors else 0
@@ -1356,11 +1362,9 @@ def main(argv: list[str] | None = None) -> int:
     sn.add_argument("action", choices=["export", "publish"])
     sn.add_argument("--detail", choices=["summary", "full"], default=None,
                     help="export only: override NEXUS_SNAPSHOT_DETAIL")
-    dcm = sub.add_parser("daily-commit", help="check now for today's GitHub commit; after "
-                                               "NEXUS_DAILY_COMMIT_AFTER (IST) make one if missing")
-    dcm.add_argument("--test", action="store_true",
-                     help="commit today's log even if there are commits (once per day), "
-                          "to prove the path works; the report says it was a test")
+    dcm = sub.add_parser("contribution", help="daily contribution check: ask GitHub now, or "
+                                              "show the record per day (read-only)")
+    dcm.add_argument("action", nargs="?", choices=["check", "history"], default="check")
     dr = sub.add_parser("doctor", help="read-only health report of the whole platform")
     dr.add_argument("--json", action="store_true")
     dr.add_argument("--no-probe", action="store_true",
@@ -1486,13 +1490,15 @@ def main(argv: list[str] | None = None) -> int:
             res = snapshot.publish(settings, db, force=True)
             print(json.dumps(res.to_dict()))
             return 0 if res.action == "published" else 1
-        if args.command == "daily-commit":
-            from nexus.ops import daily_commit
+        if args.command == "contribution":
+            from nexus.ops import daily_contribution
 
-            result = asyncio.run(daily_commit.check_daily_commit(
-                db, settings, force=True, test=bool(args.test)))
+            if args.action == "history":
+                print(json.dumps(daily_contribution.history(db), indent=2))
+                return 0
+            result = daily_contribution.check_sync(db, settings, force=True)
             print(json.dumps(result, default=str))
-            return 1 if result.get("action") in ("failed", "error") else 0
+            return 1 if result["state"] in ("error", "waiting") else 0
         if args.command == "update":
             return _update_cmd(settings, db, args)
         if args.command == "problems":

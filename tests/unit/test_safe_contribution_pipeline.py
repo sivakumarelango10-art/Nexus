@@ -22,12 +22,11 @@ from nexus.config import Settings
 from nexus.core.policy import AutonomyPolicy, PolicyViolation, WritePolicy
 from nexus.db.models import Approval, OperationIntent, RepairJob, Repository
 from nexus.db.session import Database
-from nexus.github.auth import AuthMode, GitHubCredential
 from nexus.github.client import GitHubError
 from nexus.github.protection import ProtectionError, verify_live_protection
 from nexus.intelligence.profile import PythonProject
 from nexus.intelligence.scanners import python_steps, validate_step_output
-from nexus.ops import daily_commit, snapshot
+from nexus.ops import snapshot
 from nexus.repair import fixture as fixture_mod
 from nexus.repair import service as repair_service
 from nexus.repair.verification import (
@@ -36,7 +35,7 @@ from nexus.repair.verification import (
     validate_verification_evidence,
 )
 from nexus.workspace import clones
-from tests.conftest import FAKE_TOKEN, OWNER
+from tests.conftest import OWNER
 from tests.fake_remote import FakeRemote
 from tests.unit.test_repair import (
     BUGGY,
@@ -534,7 +533,7 @@ def test_21_raw_git_cannot_bypass_write_policy() -> None:
 
 
 @pytest.mark.anyio
-async def test_22_daily_commit_and_fixture_isolation(tmp_path: Path, db: Database) -> None:
+async def test_22_fixture_isolation(tmp_path: Path, db: Database) -> None:
     remote = FakeRemote()
     settings = settings_for(tmp_path)  # fixture_mode_enabled=False
     async with reader_for(remote) as r, writer_for(remote, settings, db) as w:
@@ -543,16 +542,13 @@ async def test_22_daily_commit_and_fixture_isolation(tmp_path: Path, db: Databas
         with pytest.raises(PolicyViolation, match="fixture writes are disabled"):
             await fixture_mod.seed_defect(w, settings)
 
-    # Public nexus-daily-log is rejected by daily_commit
-    daily_repo = settings.daily_commit_full_name
-    remote.add_repo(daily_repo, {"README.md": "log"})
-    remote.repos[daily_repo].private = False
+    # the former daily log repository has no special path past the write policy any more
+    log_repo = f"{OWNER}/nexus-daily-log"
+    remote.add_repo(log_repo, {"README.md": "log"})
     async with writer_for(remote, settings, db) as w:
-        with pytest.raises(RuntimeError, match="private"):
-            await daily_commit._commit_day(
-                db, settings, datetime.now(UTC).date(), datetime.now(UTC),
-                GitHubCredential(AuthMode.ENV_TOKEN, FAKE_TOKEN, purpose="write"), w,
-            )
+        with pytest.raises(PolicyViolation):
+            await w.commit_files(log_repo, "main", "main", "c0", {"logs/2026-12-23.md": "x"},
+                                 "log")
 
     # Single-worker lock rejects concurrent second worker
     assert acquire_worker_lock(settings) is True

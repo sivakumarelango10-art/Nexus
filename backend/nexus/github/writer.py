@@ -5,9 +5,7 @@ Design rules (SECURITY_MODEL §2):
 - Commits are built with the Git Data API (blobs → tree → commit → ref). The token never reaches a
   git process, a remote URL or a command line.
 - Ref updates are always `force: false`. The default branch is never written, except for the initial
-  content of a repository this writer created itself, for the dedicated sandbox fixture, and for
-  the owner's daily log repository (`NEXUS_DAILY_COMMIT_REPO`, private): there only new
-  `logs/YYYY-MM-DD.md` files are added, never a change or deletion (owner request 2026-12-12).
+  content of a repository this writer created itself and for the dedicated sandbox fixture.
 - Branch deletion is limited to `nexus/*` branches (rollback / post-merge cleanup).
 - Opening a PR, merging and creating a repository also pass the autonomy policy
   (core/policy/autonomy.py): where it asks for a person, an approval pinned to exactly this
@@ -22,7 +20,6 @@ import base64
 import binascii
 import difflib
 import logging
-import re
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote
@@ -44,7 +41,6 @@ from nexus.github.client import (
 log = logging.getLogger(__name__)
 ACTOR = "github-writer"
 MAX_FILE_BYTES = 1_000_000
-DAILY_LOG_PATH = re.compile(r"^logs/\d{4}-\d{2}-\d{2}\.md$")
 
 
 def _rate_limited(resp: httpx.Response, message: str) -> bool:
@@ -167,10 +163,9 @@ class GitHubWriter:
         self.policy.require_audit_intact()
         self.policy.check_new_repo(name, private=True)
         full_name = f"{self.policy.settings.github_owner}/{name}"
-        daily_log = name.lower() == self.policy.settings.daily_commit_repo.lower()
         fixture_active = (self.policy.settings.fixture_mode_enabled
                           and name.lower() == self.policy.settings.fixture_repo.lower())
-        if not fixture_active and not daily_log:
+        if not fixture_active:
             # a new repository always needs a claimed approval pinned to this exact name
             if claimed_approval_id is None:
                 raise PolicyViolation(
@@ -190,8 +185,7 @@ class GitHubWriter:
                 self.policy.settings.github_owner.lower():
             raise PolicyViolation("repository was created under an unexpected owner")
         self._created.add(full_name.lower())
-        action = "github.fixture_created" if fixture_active \
-            else "github.daily_log_created" if daily_log else "github.repo_created"
+        action = "github.fixture_created" if fixture_active else "github.repo_created"
         self._audit(action, full_name, {"private": True, "approval_id": claimed_approval_id})
         return data
 
@@ -204,8 +198,6 @@ class GitHubWriter:
         if (self.policy.settings.fixture_mode_enabled and branch == default_branch
                 and full_name.lower() == self.policy.settings.fixture_full_name.lower()):
             return  # opt-in sandbox fixture: seeding test defects is its purpose
-        if branch == default_branch and self._is_daily_log(full_name):
-            return  # the daily log; paths are checked in commit_files
         self.policy.check_branch(branch, default_branch)
         if not fresh:
             self.policy.check_branch_push_repo(full_name)
@@ -296,26 +288,11 @@ class GitHubWriter:
             and branch == default_branch
             and full_name.lower() == self.policy.settings.fixture_full_name.lower()
         )
-        daily = branch == default_branch and self._is_daily_log(full_name)
-        if daily:
-            for path, content in files.items():
-                if content is None or not DAILY_LOG_PATH.match(path):
-                    raise PolicyViolation(
-                        f"the daily log only takes new logs/YYYY-MM-DD.md files, not {path!r}")
         repo = self._repo(full_name)
-        if daily:
-            for path in files:  # add only: an existing day's log is never rewritten
-                try:
-                    await self._call("GET", f"{repo}/contents/{quote(path)}?ref={quote(branch)}")
-                except GitHubError as exc:
-                    if exc.status == 404:
-                        continue
-                    raise
-                raise PolicyViolation(f"{path} already exists in the daily log")
         current = await self.ref_sha(full_name, branch)
         if current != expected_head:
             raise PolicyViolation(f"{branch} moved ({current} != {expected_head}); not committing")
-        if not fresh and not daily and not fixture_default:
+        if not fresh and not fixture_default:
             changes: list[FileChange] = []
             for path, content in sorted(files.items()):
                 exists = True
@@ -441,9 +418,6 @@ class GitHubWriter:
                                                  "parent": expected_head,
                                                  "files": sorted(files)})
         return CommitResult(str(commit["sha"]), str(tree["sha"]), len(files))
-
-    def _is_daily_log(self, full_name: str) -> bool:
-        return full_name.lower() == self.policy.settings.daily_commit_full_name.lower()
 
     async def delete_branch(self, full_name: str, branch: str, default_branch: str, *,
                             authorized: bool = False) -> None:

@@ -5,6 +5,7 @@ the old installation must be running, unchanged, afterwards."""
 # ruff: noqa: S603, S607 - the tests start their own small programs
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import shutil
@@ -28,6 +29,8 @@ from nexus.db.models import CycleRun, Notification, SelfUpdate
 from nexus.db.session import Database
 from nexus.github.auth import AuthMode, GitHubCredential
 from nexus.github.client import GitHubClient
+from nexus.orchestrator import monitor
+from nexus.orchestrator.queue import JobQueue
 from nexus.updater import UpdateError, Updater, service, switch
 from nexus.updater.recipe import Command, Recipe, Service, staged_env, windows_recipe
 
@@ -556,6 +559,37 @@ async def test_the_switch_waits_for_work_that_started_meanwhile(
     updater.settle()
     assert "still busy: the nightly cycle" in (row(nexus, update_id).error or "")
     nexus.assert_old()
+
+
+def test_no_new_work_starts_while_an_update_is_switching(
+        nexus: Installation, updater: Updater) -> None:
+    update_id = staged(nexus, updater)
+    queue = JobQueue(nexus.db)
+    queue.enqueue("scan", "me/Other")
+    assert queue.claim() is None
+    started: list[int] = []
+
+    def worker(_s: Settings, _db: Database) -> int:
+        started.append(1)
+        return 1
+
+    settings = dataclasses.replace(nexus.settings, monitor_hours=6)
+    assert monitor.tick(settings, nexus.db, launcher=worker) == {"action": "updating"}
+    assert not started
+
+    # The switcher was ended while it was still waiting: work goes on.
+    work = updater.work_dir(update_id)
+    dead = subprocess.Popen([sys.executable, "-c", ""])
+    dead.wait()
+    with nexus.db.session() as s:
+        s.get_one(SelfUpdate, update_id).pid = dead.pid
+    journal = {"status": "running", "changed": True, "pid": dead.pid}
+    (work / "result.json").write_text(json.dumps(journal))
+    assert updater.settle() == []  # half-way: the start script goes back first
+    (work / "result.json").write_text(json.dumps({**journal, "changed": False}))
+    assert updater.settle() == [update_id]
+    assert row(nexus, update_id).status == "failed"
+    assert queue.claim() is not None
 
 
 async def test_a_changed_copy_or_moved_installation_is_not_installed(

@@ -33,6 +33,7 @@ from nexus.core.policy import (
 )
 from nexus.core.policy.write_policy import BRANCH_NAMESPACES
 from nexus.db.models import (
+    AgentMessage,
     Approval,
     OperationIntent,
     ProjectIdea,
@@ -48,6 +49,7 @@ from nexus.github.protection import verify_live_protection
 from nexus.github.writer import GitHubWriter
 from nexus.intelligence.scan_service import analyze_tree
 from nexus.notify import Category, Event, Severity, notify
+from nexus.orchestrator import conditions
 from nexus.repair.edits import (
     EditError,
     PatchResult,
@@ -77,6 +79,9 @@ _COPY_IGNORE = shutil.ignore_patterns(".git", "node_modules", ".nexus", ".venv",
 
 class RepairError(RuntimeError):
     pass
+
+
+HELD_NOTE = "waiting for the internet: "  # start of RepairJob.error while its push is held
 
 
 @dataclass
@@ -637,7 +642,8 @@ async def checked_clone(settings: Settings, ctx: _Context) -> Path:
     """The managed clone, at exactly the commit the finding was found on."""
     clone = await asyncio.to_thread(ensure_clone, settings.workspace_dir, ctx.full_name,
                                     ctx.default_branch, ctx.size_kb, settings.max_repo_size_mb,
-                                    auth_mode=settings.github_auth_mode)
+                                    auth_mode=settings.github_auth_mode,
+                                    online=lambda: conditions.internet_available(settings))
     if clone.head_sha != ctx.scan_head:
         raise RepairError("repository moved since the scan; rescan before repairing")
     return clone.path
@@ -1087,6 +1093,73 @@ async def route_proposal(settings: Settings, db: Database, ctx: _Context, findin
         ]
         return outcome
     return await open_approved_pr(settings, db, job_id, writer=writer, reader=reader)
+
+
+def hold_push(db: Database, full_name: str, job_id: int, exc: GitHubError) -> str | None:
+    """GitHub could not be reached before anything was sent: keep the verified patch as a
+    proposal and publish it later (`publish_held`). None when it is not that kind of failure."""
+    if exc.status != 0:
+        return None
+    note = f"{HELD_NOTE}{exc}"[:500]
+    with db.session() as s:
+        job = s.get(RepairJob, job_id)
+        if job is None or job.status != "proposed":
+            return None
+        job.error = note
+        audit.append(s, ACTOR, "repair.push_held", full_name, {"job_id": job_id})
+    return note
+
+
+async def publish_held(settings: Settings, db: Database, services: Any) -> dict[str, Any]:
+    """Publish verified patches whose push had to wait for the internet, oldest first.
+
+    Goes through `route_proposal`, so every policy, protection and "did the default branch move"
+    check runs again now. A patch that no longer fits is closed and its finding reopened, so the
+    next scan starts from the current code; nothing is ever forced onto the remote."""
+    with db.session() as s:
+        rows = s.execute(select(RepairJob.id, RepairJob.finding_id).where(
+            RepairJob.status == "proposed", RepairJob.error.like(f"{HELD_NOTE}%"))
+            .order_by(RepairJob.id)).all()
+        contexts = {int(m.payload["repair_job_id"]): dict(m.payload["context"])
+                    for m in s.scalars(select(AgentMessage).where(
+                        AgentMessage.type == "RepairStarted"))
+                    if int(m.payload.get("repair_job_id") or 0) in {r[0] for r in rows}}
+    results: dict[str, str] = {}
+    for job_id, finding_id in rows:
+        if settings.stop_file.exists():
+            break
+        if job_id not in contexts:
+            _update(db, job_id, status="failed", error="its repair context is gone; repair again")
+            _set_finding(db, finding_id, "open")
+            results[str(job_id)] = "failed"
+            continue
+        ctx = context_from_dict(contexts[job_id])
+        outcome = RepairOutcome(job_id, "proposed")
+        try:
+            with db.session() as s:
+                job = s.get_one(RepairJob, job_id)
+                stats = dict(job.change_stats or {})
+                risk = RiskAssessment(job.risk_tier or "critical", list(job.risk_reasons or []))
+            eff = WritePolicy(settings, db).autonomy.effective(ctx.full_name)
+            allowed = eff.write_authorized or eff.branch_push_authorized
+            writer = await services.writer() if allowed else None
+            reader = await services.reader() if allowed else None
+            outcome = await route_proposal(
+                settings, db, ctx, finding_id, job_id, outcome, risk=risk,
+                files=int(stats.get("files", 0)), lines=int(stats.get("lines", 0)),
+                writer=writer, reader=reader)
+            with db.session() as s:  # settled: never picked up again
+                job = s.get(RepairJob, job_id)
+                if job is not None and (job.error or "").startswith(HELD_NOTE):
+                    job.error = None
+        except REPAIR_ERRORS as exc:
+            if isinstance(exc, GitHubError) and hold_push(db, ctx.full_name, job_id, exc):
+                results[str(job_id)] = "waiting"
+                break  # offline again: the rest would fail the same way
+            outcome = record_failure(db, ctx, finding_id, job_id, exc, outcome,
+                                     settings=settings)
+        results[str(job_id)] = outcome.status
+    return {"published": results}
 
 
 def record_failure(db: Database, ctx: _Context, finding_id: int | None, job_id: int,

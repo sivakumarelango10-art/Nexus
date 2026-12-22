@@ -148,8 +148,6 @@ def is_branch_push_allowed(settings: Settings, full_name: str,
         return False, f"not owned by {settings.github_owner}"
     if not settings.branch_push_enabled:
         return False, "NEXUS_BRANCH_PUSH_ENABLED=false: branch pushing is disabled"
-    if key == settings.daily_commit_full_name.lower():
-        return False, "daily log repository uses an isolated append-only path"
     deny = {_normalize_repo(entry, settings.github_owner)
             for entry in settings.branch_push_denylist}
     if key in deny:

@@ -311,10 +311,12 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
                 plan = assess_recovery(database, settings)
                 request_automatic_recovery(database, settings, plan, actor="api",
                                            launcher=recovery_launcher)
-            from nexus.ops import daily_commit
+            from nexus.ops import daily_contribution
+            from nexus.orchestrator import monitor
 
-            daily_commit.check_daily_commit_sync(database, settings)  # 15-min cooldown inside
             updater.settle()  # the result of an update that restarted NEXUS
+            daily_contribution.check_sync(database, settings)  # 30-min cooldown inside
+            monitor.tick(settings, database, launcher=worker_launcher)
             deliver_pending(database, settings)
             cleanup(database, settings)
 
@@ -1226,6 +1228,14 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
                      "finished_at": r.finished_at.isoformat() if r.finished_at else None,
                      "heartbeat_at": r.heartbeat_at.isoformat(), "summary": r.summary,
                      "error": (r.error or "")[:300]} for r in rows]
+
+    @app.get("/api/contributions")
+    def contributions(limit: int = Query(default=30, ge=1, le=366)) -> dict[str, Any]:
+        """The daily contribution check: one record per IST day, newest first."""
+        from nexus.ops.daily_contribution import history
+
+        return {"enabled": settings.daily_check, "time": settings.cycle_time,
+                "days": history(database, limit)}
 
     @app.get("/api/cycles/recovery")
     def cycle_recovery() -> dict[str, Any]:

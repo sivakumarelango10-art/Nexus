@@ -32,7 +32,8 @@ from nexus.github.auth import resolve_read_credential, resolve_write_credential
 from nexus.github.client import GitHubClient, RateLimitExhausted
 from nexus.github.writer import GitHubWriter
 from nexus.notify.service import Category, Event, Severity, notify
-from nexus.orchestrator.queue import ClaimedJob, JobQueue
+from nexus.orchestrator.queue import NEEDS_INTERNET, ClaimedJob, JobQueue
+from nexus.workspace.clones import clone_exists
 
 log = logging.getLogger(__name__)
 ACTOR = "orchestrator"
@@ -48,6 +49,7 @@ class Services:
         self._writer: GitHubWriter | None = None
         self._router: Any = None
         self._docker_checked: tuple[float, bool] | None = None
+        self._online_checked: tuple[float, bool] | None = None
 
     async def reader(self) -> GitHubClient:
         if self._reader is None:
@@ -72,6 +74,15 @@ class Services:
 
             self._router = AIRouter(self.settings, self.db)
         return self._router
+
+    def online(self) -> bool:
+        """Is GitHub reachable? Cached for a minute, like `docker_ok`."""
+        from nexus.orchestrator import conditions
+
+        now = time.monotonic()
+        if self._online_checked is None or now - self._online_checked[0] > 60:
+            self._online_checked = (now, conditions.internet_available(self.settings))
+        return self._online_checked[1]
 
     def docker_ok(self, *, refresh: bool = False) -> bool:
         """Is the Docker engine reachable? Cached for a minute so a queue of scans does not
@@ -162,6 +173,9 @@ async def h_scan(sv: Services, job: ClaimedJob, *,
     )
     if not one_time:
         WritePolicy(sv.settings, sv.db).check_scan_repo(job.target)
+    if not clone_exists(sv.settings.workspace_dir, job.target) and \
+            not await asyncio.to_thread(sv.online):
+        raise WaitingForInternet("no local copy of this repository yet")
     if not sv.docker_ok():  # wait for the sandbox; do not record a scan that never ran
         raise SandboxUnavailable(DOCKER_DOWN)
     queue = JobQueue(sv.db, settings=sv.settings)
@@ -372,6 +386,13 @@ async def h_approval(sv: Services, job: ClaimedJob) -> dict[str, Any]:
     return {"approval_id": approval_id, "kind": row["kind"], "ok": ok, **result}
 
 
+async def h_publish_pending(sv: Services, _job: ClaimedJob) -> dict[str, Any]:
+    """Push verified fixes that were finished while the PC was offline."""
+    from nexus.repair.service import publish_held
+
+    return await publish_held(sv.settings, sv.db, sv)
+
+
 async def h_agents(sv: Services, job: ClaimedJob) -> dict[str, Any]:
     """Run every active agent goal until there is nothing left to do now."""
     from nexus.agents.workflows import build_runtime
@@ -385,8 +406,13 @@ HANDLERS: dict[str, Handler] = {
     "discover": h_discover, "scan": h_scan, "repair": h_repair,
     "merge_pending": h_merge_pending, "create_project": h_create_project,
     "approval": h_approval, "agents": h_agents,
+    "publish_pending": h_publish_pending,
 }
 NON_RETRYABLE = (PolicyViolation, ValueError)
+
+
+class WaitingForInternet(Exception):  # noqa: N818 - the job is fine, the connection is not
+    """The PC is offline: the job goes back to the queue without spending an attempt."""
 
 
 class JobCancelled(Exception):  # noqa: N818 - a control signal, not an error
@@ -484,6 +510,9 @@ async def run_worker(settings: Settings, db: Database, *, max_jobs: int | None =
             try:
                 if handler is None:
                     raise ValueError(f"unknown job kind {job.kind}")
+                if using_default_handlers and job.kind in NEEDS_INTERNET \
+                        and not await asyncio.to_thread(sv.online):
+                    raise WaitingForInternet(f"{job.kind} needs GitHub")
                 coro = (handler(sv, job, cancel_event=cancel_event)  # type: ignore[call-arg]
                         if _accepts_cancel_event(handler) else handler(sv, job))
                 result = await _with_heartbeat(
@@ -499,6 +528,10 @@ async def run_worker(settings: Settings, db: Database, *, max_jobs: int | None =
                 queue.defer(job.id, str(exc))
                 stats["deferred"] = stats.get("deferred", 0) + 1
                 log.warning("job %s (%s %s) deferred: %s", job.id, job.kind, job.target, exc)
+            except WaitingForInternet as exc:
+                queue.defer(job.id, f"offline: {exc}", minutes=10)
+                stats["deferred"] = stats.get("deferred", 0) + 1
+                log.info("job %s (%s %s) waits for the internet", job.id, job.kind, job.target)
             except JobCancelled as cancelled:
                 queue.mark_cancelled(job.id, cancelled.result)
                 stats["cancelled"] = stats.get("cancelled", 0) + 1

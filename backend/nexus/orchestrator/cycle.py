@@ -662,12 +662,17 @@ async def run_cycle(settings: Settings, db: Database, *, trigger: str = "manual"
             summary["logs"] = rotate_logs(settings.log_dir)
         except Exception as exc:  # noqa: BLE001 - housekeeping never blocks the cycle
             summary["logs"] = {"error": exc.__class__.__name__}
+        from nexus.ops import daily_contribution
+
+        await daily_contribution.check(db, settings, force=True)
         summary["planned"] = len(worker_mod.plan_daily_cycle(settings, db))
         summary["docker"] = await asyncio.to_thread(_docker_preflight, settings, db)
         stats = await worker_mod.run_worker(settings, db, max_jobs=max_jobs)
         summary["jobs"] = stats
         if summary["docker"].get("available"):
             summary["dep_cache"] = await asyncio.to_thread(_cache_housekeeping, settings, db)
+        found = await daily_contribution.check(db, settings, force=True)  # after the work
+        summary["contribution"] = {k: found.get(k) for k in ("state", "reason")}
         status = "succeeded"
         code = 1 if stats.get("failed") else (2 if stats.get("deferred") else 0)
     except (asyncio.CancelledError, KeyboardInterrupt, SystemExit) as exc:

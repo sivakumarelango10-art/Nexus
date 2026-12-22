@@ -11,11 +11,11 @@ Code: `backend/nexus/updater/`, `backend/nexus/maintenance/`. Tests: `tests/unit
 
 | Setting | Values | Default |
 |---|---|---|
-| `NEXUS_SELF_UPDATE` | `off`; `notify`: check after the nightly cycle and tell you; `install`: also install | `notify` |
+| `NEXUS_SELF_UPDATE` | `off`; `notify`: check after the daily cycle and tell you; `install`: also install | `notify` |
 | `NEXUS_SELF_REPAIR` | `off`; `notify`: list crashes and tell you; `prepare`: also prepare one fix a night | `notify` |
 | `NEXUS_SELF_REPO` | The repository NEXUS comes from | `Nexus` |
 
-An unknown value counts as `off`. During emergency STOP the nightly part does nothing, and no update
+An unknown value counts as `off`. During emergency STOP the daily part does nothing, and no update
 or fix can start. The button **Check for updates** still works, because it only reads.
 
 ## 2. Which version may be installed
@@ -45,15 +45,15 @@ The tested copy does not get your settings, tokens or keys.
 
 **Switching.** A small separate program does this, because NEXUS itself has to stop:
 
-1. Wait for running work to finish (up to 10 minutes), then check everything again, including a
-   SHA-256 of the tested files.
+1. Start no new work and wait for running work to finish (up to 10 minutes). Then check everything
+   again, including a SHA-256 of the tested files.
 2. Stop the API and dashboard, and copy the database.
 3. Set the old packages and dashboard aside, move the code forward and install.
 4. Start NEXUS and wait until the API and dashboard answer.
 
 If any step fails, or you press STOP before the new version starts, it goes back: old code, old
 packages, old dashboard. The database is restored only if the new version had already started. After
-a power cut, `start_nexus.ps1` (also run at sign-in) and the nightly task finish going back first.
+a power cut, `start_nexus.ps1` (also run at sign-in) and the daily task finish going back first.
 
 A version that failed once is not tried again by itself. You can still start it by hand.
 

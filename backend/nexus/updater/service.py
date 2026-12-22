@@ -460,9 +460,11 @@ class Updater:
                 self._end(update_id, "failed", "the update process ended unexpectedly; the "
                                                "installation was not changed")
                 done.append(update_id)
-            elif status == "switching" and journal is None and not alive:
-                self._end(update_id, "failed", "the switcher did not start; the installation "
-                                               "was not changed")
+            elif status == "switching" and not alive and (journal is None or not (
+                    journal.get("changed") or self.marker.exists()
+                    or switch.pid_running(int(journal.get("pid") or 0)))):
+                self._end(update_id, "failed", "the switcher did not start or was ended before "
+                                               "it began; the installation was not changed")
                 done.append(update_id)
         return done
 

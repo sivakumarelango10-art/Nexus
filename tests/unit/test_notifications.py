@@ -622,7 +622,8 @@ def test_recovery_respects_catchup_window_stop_and_prevents_duplicates(tmp_path:
     assert too_late["action"] == "none" and calls == []
     assert too_late["plan"]["missed_slots"][0]["blocked_reason"] == "outside_catchup_window"
 
-    closed_cfg, _ = make(tmp_path / "closed", NEXUS_CYCLE_GRACE_HOURS="6",
+    closed_cfg, _ = make(tmp_path / "closed", NEXUS_CYCLE_TIME="02:00",
+                         NEXUS_CYCLE_GRACE_HOURS="6",
                          NEXUS_CYCLE_CATCHUP_HOURS="6", NEXUS_CYCLE_AUTO_RECOVER="true")
     with _.session() as s:
         s.add(SystemState(key=cycle_mod.MONITOR_KEY, value=(slot - timedelta(hours=1)).isoformat()))

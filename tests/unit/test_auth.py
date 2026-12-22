@@ -346,7 +346,6 @@ def test_missing_or_conflicting_write_token_prevents_autonomous_writes(
     from nexus import cli
     from nexus.core.policy.autonomy import AutonomyPolicy
     from nexus.db.session import Database
-    from nexus.ops import daily_commit
     from nexus.orchestrator.worker import Services
     from tests.conftest import OWNER
     from tests.unit.test_repair import settings_for
@@ -391,10 +390,5 @@ def test_missing_or_conflicting_write_token_prevents_autonomous_writes(
             f"{OWNER}/clean-app", "owner", "permit repair for credential check", fields={"mode": 3}
         )
         assert cli.main(["repair", "clean-app"]) == 4
-
-        # Autonomous daily commit also fails closed cleanly without GH_TOKEN/gh fallback
-        res = asyncio.run(daily_commit.check_daily_commit(db, settings, force=True, test=True))
-        assert res["action"] == "error"
-        assert "NEXUS_GITHUB_TOKEN" in res["error"]
     finally:
         db.dispose()
