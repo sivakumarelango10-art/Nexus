@@ -70,9 +70,9 @@ function Waiting({ message, local, onStop }: { message: ChatMessageRow; local: b
   );
 }
 
-export function Answer({ message, local, stopped, asked, onStop, onRetry }: {
+export function Answer({ message, local, stopped, asked, onStop, onRetry, speaking, onSpeak }: {
   message: ChatMessageRow; local: boolean; stopped: boolean; asked: string; onStop: () => void;
-  onRetry: (() => void) | null }) {
+  onRetry: (() => void) | null; speaking: boolean; onSpeak: () => void }) {
   const { route, status } = message;
   const by = answeredBy(message);
   return (
@@ -90,8 +90,10 @@ export function Answer({ message, local, stopped, asked, onStop, onRetry }: {
         {route.note.href?.startsWith("/") ? <> <Link href={route.note.href}>
           {`Open ${route.note.label}`}</Link></> : null}</p> : null}
       {message.proposal ? <Proposal proposal={message.proposal} stopped={stopped} asked={asked} /> : null}
-      {by || message.sources.length ? (
+      {status === "done" ? (
         <footer>
+          <button type="button" className="link-btn chat-speak" onClick={onSpeak}>
+            {speaking ? "Stop reading" : "Read aloud"}</button>
           {by ? <span>{by}</span> : null}
           {message.sources.length ? <span className="chat-sources">Used:{" "}
             {message.sources.filter((s) => s.href.startsWith("/")).map((s, i) => (

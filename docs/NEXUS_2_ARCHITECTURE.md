@@ -121,6 +121,10 @@ To prevent conflating internal workflow artifacts with user-facing conversations
 
 ### 2.3 Sarvam Voice Architecture (M6)
 
+*Built 2026-12-22, first part ([VOICE](VOICE.md)):* one REST request per recording and per spoken
+part, in `backend/nexus/voice/`. The WebSocket streaming, speaker and language selectors and Sarvam
+chat models described below are not built.
+
 Dedicated adapter module `backend/nexus/ai/providers/sarvam.py` + backend proxy `backend/nexus/api/routes/voice.py`:
 
 - **Credential**: `SARVAM_API_KEY` loaded via existing `backend/nexus/ai/keys.py` (`env` → Windows Credential Manager `nexus-ai`). Never returned to browsers, logged, stored in chat history, or forwarded to child sandboxes.

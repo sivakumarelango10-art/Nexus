@@ -357,6 +357,30 @@ class FakeChatAI:
         return AIResponse(text, "ollama" if local else "groq", "e2e-model", "e2e", 1400)
 
 
+class FakeSpeech:
+    """E2E never calls Sarvam: every recording says the same sentence, and every spoken part is
+    one second of silence as a WAV file."""
+
+    async def transcribe(self, audio: bytes, mime: str, keyterms: list[str]) -> Any:
+        from nexus.voice import Transcript
+
+        return Transcript("How do I write a good regression test?", "en-IN")
+
+    async def speak(self, text: str, language: str, *, speaker: str, model: str) -> Any:
+        import io
+        import wave
+
+        from nexus.voice import Speech
+
+        out = io.BytesIO()
+        with wave.open(out, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(8000)
+            w.writeframes(bytes(16000))
+        return Speech(out.getvalue(), "audio/wav")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8799)
@@ -415,7 +439,7 @@ def main() -> None:
 
     uvicorn.run(create_app(settings, db, health_interval_s=0, recovery_launcher=fake_recovery,
                            worker_launcher=fake_worker, client_factory=fake_github,
-                           chat_ai_factory=FakeChatAI),
+                           chat_ai_factory=FakeChatAI, voice_client_factory=FakeSpeech),
                 host="127.0.0.1", port=args.port, log_level="warning")
 
 

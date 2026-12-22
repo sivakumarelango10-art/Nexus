@@ -116,7 +116,8 @@ class ChatService:
 
     # ------------------------------------------------------------------ asking
     def ask(self, text: str, *, conversation_id: int | None = None, agent: str | None = None,
-            repository: str | None = None, keep_local: bool = False) -> dict[str, Any]:
+            repository: str | None = None, keep_local: bool = False,
+            spoken: bool = False) -> dict[str, Any]:
         """Store the question and an unfinished answer. → {conversation_id, reply_id}."""
         text = text.strip()
         if not text:
@@ -163,7 +164,8 @@ class ChatService:
                     named = [by_name[n] for n in last.route.get("repositories", []) if n in by_name]
                 named = named[:ctxmod.MAX_REPOSITORIES]
                 if (keep_local or any(r.private for r in named)
-                        or ctxmod.must_stay_local(repos, text)):
+                        or ctxmod.must_stay_local(repos, text)
+                        or (spoken and ctxmod.sounds_private(repos, text))):
                     conv.is_private = True
 
                 route = routing.route_by_rules(text, chosen=agent,
@@ -403,7 +405,7 @@ def build_request(role: str, text: str, ctx: ctxmod.Context, earlier: list[tuple
         f"You are the {ROLE_TITLES[role]} agent of NEXUS, a local software engineering assistant "
         f"that looks after its owner's GitHub repositories. Your job: {AGENTS[role].description}\n"
         "You are chatting with the owner. Answer the question directly, in plain language and "
-        "short paragraphs. Use a list only for real lists.\n"
+        "short paragraphs, in the language the owner writes in. Use a list only for real lists.\n"
         "Rules:\n"
         "- You can only answer. You cannot start, change, approve, publish or stop anything, so "
         "never say or imply that you did or will. If the owner asks for a review or repair, "

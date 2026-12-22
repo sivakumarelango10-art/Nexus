@@ -50,6 +50,8 @@ of them explicitly to the same values. Check the effective result with `uv run n
 | Setting | Default | Notes |
 |---|---|---|
 | `GEMINI_API_KEY_01…10`, `GROQ_API_KEY_01…05` | — | Credential Manager. All optional. |
+| `SARVAM_API_KEY` | — | Credential Manager. Optional, for voice ([VOICE](VOICE.md)). |
+| `NEXUS_VOICE_MODEL`, `NEXUS_VOICE_SPEAKER` | `bulbul:v4-flash`, `simran_en_customer` | The speaker must belong to the model. |
 | `GEMINI_QUOTA_GROUP_nn`, `GROQ_QUOTA_GROUP_nn` | — | Quota owner of a slot; slots with the same group share one budget |
 | `NEXUS_AI_QUOTA_SCOPE` | `provider` | A 429 pauses the whole provider. `group` only for verified separate entitlements. |
 | `NEXUS_CLOUD_AI_ALLOWED_REPOS` | empty | Repositories whose code may go to cloud models; all others stay on Ollama |

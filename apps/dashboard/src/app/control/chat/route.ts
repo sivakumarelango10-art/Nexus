@@ -20,14 +20,16 @@ function route(body: Body): Forward | null {
     return isId(id) ? { path: `/conversations/${id}/delete`, payload: {} } : null;
   }
   if (action !== "ask") return null;
-  const { text, conversation_id: conversation, agent, repository, keep_local: local } = body;
+  const { text, conversation_id: conversation, agent, repository, keep_local: local,
+    spoken } = body;
   if (typeof text !== "string" || text.length > MAX_TEXT) return null;
   if (conversation !== undefined && !isId(conversation)) return null;
   if (agent !== undefined && !(typeof agent === "string" && AGENT.test(agent))) return null;
   if (repository !== undefined && !(typeof repository === "string" && REPO.test(repository))) return null;
   if (local !== undefined && typeof local !== "boolean") return null;
+  if (spoken !== undefined && typeof spoken !== "boolean") return null;
   return { path: "/messages", payload: { text, conversation_id: conversation, agent, repository,
-    keep_local: local === true } };
+    keep_local: local === true, ...(spoken ? { spoken } : {}) } };
 }
 
 async function forward(path: string, init: RequestInit = {}): Promise<Response> {

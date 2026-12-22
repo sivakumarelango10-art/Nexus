@@ -74,6 +74,10 @@ STOP pauses actions, not answers: agent chat may still answer while it is on (ow
 ever displayed, private repositories are discussed only with the local model, and work proposed in
 chat starts through the normal, checked endpoint (`docs/AGENT_CHAT.md`).
 
+Voice sends recordings and general answers to Sarvam, a cloud service. The server refuses both for
+private conversations, whose answers are read by a voice installed on this PC. The key stays in
+Windows Credential Manager and is added on the server (`docs/VOICE.md`).
+
 ### Kill switch and autonomy modes
 
 `nexus autonomy kill` (or the Autonomy page) engages the stop, drops the global autonomy limit to

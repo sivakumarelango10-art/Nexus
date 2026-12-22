@@ -21,6 +21,7 @@ class AskIn(BaseModel):
     agent: str | None = Field(default=None, max_length=24)
     repository: str | None = Field(default=None, max_length=255)
     keep_local: bool = False
+    spoken: bool = False  # dictated: names in it may be misheard
 
 
 async def _call(work: Awaitable[dict[str, Any]]) -> dict[str, Any]:
@@ -50,7 +51,7 @@ def chat_router(service: ChatService, require_token: Callable[[str | None], None
         require_token(x_nexus_token)
         out = await _call(asyncio.to_thread(
             service.ask, body.text, conversation_id=body.conversation_id, agent=body.agent,
-            repository=body.repository, keep_local=body.keep_local))
+            repository=body.repository, keep_local=body.keep_local, spoken=body.spoken))
         service.launch(out["reply_id"])
         return out
 

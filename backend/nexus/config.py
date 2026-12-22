@@ -74,6 +74,9 @@ class Settings:
     max_new_repos_per_week: int = 1
     max_prs_per_day: int = 3
     cloud_ai_allowed_repos: tuple[str, ...] = ()
+    # --- voice (docs/VOICE.md); a speaker belongs to one model ---
+    voice_model: str = "bulbul:v4-flash"
+    voice_speaker: str = "simran_en_customer"
     # --- scheduler (Phase 9) ---
     daily_scan_limit: int = 5
     agent_concurrency: int = 3
@@ -191,6 +194,8 @@ class Settings:
             max_new_repos_per_week=int(merged.get("NEXUS_MAX_NEW_REPOS_PER_WEEK") or 1),
             max_prs_per_day=int(merged.get("NEXUS_MAX_PRS_PER_DAY") or 3),
             cloud_ai_allowed_repos=_csv(merged.get("NEXUS_CLOUD_AI_ALLOWED_REPOS")),
+            voice_model=(merged.get("NEXUS_VOICE_MODEL") or "bulbul:v4-flash").strip(),
+            voice_speaker=(merged.get("NEXUS_VOICE_SPEAKER") or "simran_en_customer").strip(),
             daily_scan_limit=int(merged.get("NEXUS_DAILY_SCAN_LIMIT") or 5),
             agent_concurrency=max(1, int(merged.get("NEXUS_AGENT_CONCURRENCY") or 3)),
             auto_create_projects=_bool(merged.get("NEXUS_AUTO_CREATE_PROJECTS"), True),

@@ -10,6 +10,8 @@ through the same checks as the Agents page.
 Code: `backend/nexus/chat/`, `backend/nexus/api/routes/chat.py`, `apps/dashboard/src/app/chat/`.
 Tests: `tests/unit/test_chat.py`, `apps/dashboard/tests/chat.test.ts`, `apps/dashboard/e2e/chat.spec.ts`.
 
+You can also speak your message and have answers read aloud: [VOICE](VOICE.md).
+
 ## 1. Who answers
 
 | Order | Rule | Shown as |

@@ -25,7 +25,7 @@ The local API is served by `uv run nexus serve` on `http://127.0.0.1:8765` (`NEX
 the token.
 
 - **Read endpoints (`GET`)** are open on loopback and return JSON, except those marked **token**
-  (chat conversations).
+  (chat conversations, voice status).
 - **Every `POST` changes state** and needs `X-Nexus-Token: <NEXUS_API_TOKEN>`. Without a
   configured token these endpoints answer 503; with a wrong one, 401
   ([APPROVAL_AND_SECURITY §6](APPROVAL_AND_SECURITY.md)).
@@ -79,6 +79,13 @@ NOTES = {
     "POST /api/chat/messages/{reply_id}/cancel": "Stop an answer that is being written.",
     "POST /api/chat/conversations/{conversation_id}/delete": ("Delete a conversation and its "
                                                               "messages."),
+    "GET /api/voice/status": "Whether voice is set up, and how to set it up. Never the key.",
+    "POST /api/voice/transcribe": ("Speech to text. The body is the recording itself (WebM, Ogg, "
+                                   "MP4 or WAV, up to 30 seconds, 3 MB). 409 for a private "
+                                   "conversation or repository, 503 without a key."),
+    "POST /api/voice/speech/plan": ("How to read an answer aloud: its parts, its language and "
+                                    "whether Sarvam or a voice on this PC reads it."),
+    "POST /api/voice/speech": "One part of an answer as sound. 409 when the answer is private.",
     "GET /api/fleet": "Scan freshness of every repository over the last `days`.",
     "GET /api/memory": "Search or list long-term memory.",
     "POST /api/memory": "Add an instruction or note. Text containing a secret is refused.",
@@ -103,7 +110,7 @@ GROUPS = [
                                           "/api/findings", "/api/fleet")),
     ("Jobs, repairs and cycles", ("/api/jobs", "/api/repairs", "/api/cycles", "/api/control")),
     ("Autonomy and approvals", ("/api/autonomy", "/api/approvals", "/api/policy")),
-    ("Agents and memory", ("/api/agents", "/api/chat", "/api/memory")),
+    ("Agents and memory", ("/api/agents", "/api/chat", "/api/voice", "/api/memory")),
     ("AI, projects and notifications", ("/api/ai", "/api/ideas", "/api/integrations",
                                        "/api/notifications")),
     ("Audit", ("/api/audit",)),
