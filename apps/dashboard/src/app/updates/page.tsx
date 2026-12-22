@@ -56,7 +56,7 @@ function Install({ sha, disabled, act }: {
 }) {
   const [asking, setAsking] = useState(false);
   if (!asking) {
-    return <button type="button" className="btn" disabled={disabled}
+    return <button type="button" className="btn btn-primary" disabled={disabled}
       onClick={() => setAsking(true)}>Install this version…</button>;
   }
   return (
@@ -64,7 +64,7 @@ function Install({ sha, disabled, act }: {
       <p className="span-all">NEXUS first tests the new version in a separate copy, which takes a
         while. Then it saves the database and restarts, so this page is away for a few minutes. If
         anything fails, NEXUS goes back to the version you have now.</p>
-      <button type="button" className="btn" disabled={disabled} onClick={() => act(async () => {
+      <button type="button" className="btn btn-primary" disabled={disabled} onClick={() => act(async () => {
         const out = await selfCareAction<{ update_id: number }>(
           { action: "install", sha, confirm: true });
         setAsking(false);

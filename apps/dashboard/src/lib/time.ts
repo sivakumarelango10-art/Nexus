@@ -91,10 +91,10 @@ export function duration(ms: number): string {
   return `${total} s`;
 }
 
-/** Parse the API's "HH:MM" (24-hour IST) cycle time; defaults to 02:00. */
+/** Parse the API's "HH:MM" (24-hour IST) cycle time; defaults to 00:10. */
 export function parseCycleTime(text: string | null | undefined): { hour: number; minute: number } {
   const m = /^(\d{1,2}):(\d{2})$/.exec(text ?? "");
-  if (!m) return { hour: 2, minute: 0 };
+  if (!m) return { hour: 0, minute: 10 };
   return { hour: Number(m[1]) % 24, minute: Number(m[2]) % 60 };
 }
 
@@ -104,6 +104,11 @@ export function nextIstTime(now: number, at: { hour: number; minute: number }): 
   let t = Date.UTC(n.year, n.month, n.day, at.hour, at.minute) - IST_OFFSET_MS;
   if (t <= now) t += 86_400_000;
   return t;
+}
+
+/** The IST calendar day as "2026-12-23". */
+export function istDay(ms: number): string {
+  return new Date(ms + IST_OFFSET_MS).toISOString().slice(0, 10);
 }
 
 /** Minutes since IST midnight (0–1439.99) for placing a time on the day dial. */

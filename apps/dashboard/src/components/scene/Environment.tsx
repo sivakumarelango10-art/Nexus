@@ -34,7 +34,7 @@ void main() {
   float near = smoothstep(10.0, 1.5, r);
   // A slow outward wave only while the agent is working (uBusy 0 = at rest, floor is still).
   float wave = uBusy * smoothstep(0.6, 1.0, sin(r * 1.6 - uTime * 1.4)) * near;
-  vec3 col = vec3(0.012, 0.018, 0.032) + vec3(0.015, 0.024, 0.04) * smoothstep(7.0, 0.0, r);
+  vec3 col = vec3(0.006) + vec3(0.02) * smoothstep(7.0, 0.0, r);
   col += uAccent * edge * (0.035 + 0.11 * near + 0.12 * wave);
   col += uAccent * 0.06 * smoothstep(2.4, 0.0, r);
   float rim = smoothstep(0.06, 0.0, abs(r - 5.6));
@@ -82,11 +82,11 @@ function Dais() {
     <group>
       <mesh position={[0, 0.04, 0]} receiveShadow>
         <cylinderGeometry args={[1.75, 1.85, 0.08, 6]} />
-        <meshStandardMaterial color="#0b1220" metalness={0.75} roughness={0.35} />
+        <meshStandardMaterial color="#111111" metalness={0.75} roughness={0.35} />
       </mesh>
       <mesh position={[0, 0.082, 0]} rotation={[-Math.PI / 2, 0, Math.PI / 6]}>
         <ringGeometry args={[1.62, 1.68, 6]} />
-        <meshBasicMaterial color="#5eead4" toneMapped={false} transparent opacity={0.55} />
+        <meshBasicMaterial color="#ffffff" toneMapped={false} transparent opacity={0.55} />
       </mesh>
     </group>
   );
@@ -168,15 +168,15 @@ function Perimeter() {
     <group>
       <instancedMesh ref={pillars} args={[undefined, undefined, PILLARS]}>
         <boxGeometry args={[0.6, 5.2, 0.7]} />
-        <meshStandardMaterial color="#0d1524" metalness={0.8} roughness={0.4} />
+        <meshStandardMaterial color="#151515" metalness={0.8} roughness={0.4} />
       </instancedMesh>
       <instancedMesh ref={strips} args={[undefined, undefined, PILLARS]}>
         <boxGeometry args={[0.04, 4.2, 0.04]} />
-        <meshBasicMaterial color="#2dd4bf" toneMapped={false} transparent opacity={0.55} />
+        <meshBasicMaterial color="#ffffff" toneMapped={false} transparent opacity={0.55} />
       </instancedMesh>
       <mesh position={[0, 3, 0]}>
         <cylinderGeometry args={[12.5, 12.5, 8, 48, 1, true]} />
-        <meshStandardMaterial color="#060a13" metalness={0.3} roughness={0.9}
+        <meshStandardMaterial color="#070707" metalness={0.3} roughness={0.9}
           side={THREE.BackSide} />
       </mesh>
     </group>
@@ -194,8 +194,8 @@ function FleetWall({ repositories, scanned }: { repositories: number; scanned: n
     if (!mesh) return;
     const m = new THREE.Matrix4();
     const q = new THREE.Quaternion();
-    const lit = new THREE.Color("#5eead4");
-    const dim = new THREE.Color("#1e293b");
+    const lit = new THREE.Color("#ffffff");
+    const dim = new THREE.Color("#2a2a2a");
     for (let i = 0; i < count; i++) {
       const col = i % cols;
       const row = Math.floor(i / cols);
@@ -223,13 +223,13 @@ function FleetWall({ repositories, scanned }: { repositories: number; scanned: n
 function Studio() {
   return (
     <EnvLighting resolution={256} frames={1} environmentIntensity={0.9}>
-      <Lightformer form="rect" intensity={2.2} color="#cfe8ff" position={[0, 6, 2]}
+      <Lightformer form="rect" intensity={2.2} color="#ffffff" position={[0, 6, 2]}
         rotation-x={Math.PI / 2} scale={[8, 3, 1]} />
-      <Lightformer form="rect" intensity={1.4} color="#5eead4" position={[-6, 2, 0]}
+      <Lightformer form="rect" intensity={1.4} color="#ffffff" position={[-6, 2, 0]}
         rotation-y={Math.PI / 2} scale={[6, 2, 1]} />
-      <Lightformer form="rect" intensity={1.1} color="#818cf8" position={[6, 2, -2]}
+      <Lightformer form="rect" intensity={1.1} color="#ffffff" position={[6, 2, -2]}
         rotation-y={-Math.PI / 2} scale={[6, 2, 1]} />
-      <Lightformer form="ring" intensity={0.8} color="#38bdf8" position={[0, 2, -8]}
+      <Lightformer form="ring" intensity={0.8} color="#ffffff" position={[0, 2, -8]}
         scale={4} />
     </EnvLighting>
   );

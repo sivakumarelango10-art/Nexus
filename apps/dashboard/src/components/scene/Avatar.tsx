@@ -6,11 +6,8 @@ import { useEffect, useMemo, useRef } from "react";
 import * as THREE from "three";
 import type { AgentState } from "@/lib/types";
 
-const STATE_COLOR: Record<AgentState, string> = {
-  idle: "#5eead4", working: "#5eead4", discovering: "#38bdf8", scanning: "#38bdf8",
-  repairing: "#f59e0b", reviewing: "#a78bfa", creating: "#f472b6", stopped: "#ef4444",
-  coordinating: "#5eead4",
-};
+/** White while NEXUS is running, red once the emergency stop is on. */
+const stateColor = (state: AgentState) => state === "stopped" ? "#ff4d4d" : "#ffffff";
 const BUSY = new Set<AgentState>(["discovering", "scanning", "repairing", "reviewing",
   "creating", "working", "coordinating"]);
 
@@ -59,7 +56,7 @@ export function ProceduralAvatar({ state, target, facing, reduced }: {
   const halo = useRef<THREE.Mesh>(null);
   const armL = useRef<THREE.Mesh>(null);
   const armR = useRef<THREE.Mesh>(null);
-  const accent = useMemo(() => new THREE.Color(STATE_COLOR[state]), [state]);
+  const accent = useMemo(() => new THREE.Color(stateColor(state)), [state]);
   const visor = useRef<THREE.MeshStandardMaterial>(null);
 
   useFrame(({ clock }, delta) => {
@@ -79,7 +76,7 @@ export function ProceduralAvatar({ state, target, facing, reduced }: {
       <group ref={body}>
         <mesh position={[0, 0.95, 0]} castShadow>
           <capsuleGeometry args={[0.26, 0.62, 8, 24]} />
-          <meshStandardMaterial color="#9fb3cf" metalness={0.55} roughness={0.28} />
+          <meshStandardMaterial color="#c4c4c4" metalness={0.55} roughness={0.28} />
         </mesh>
         <mesh position={[0, 1.02, 0]} rotation={[Math.PI / 2, 0, 0]}>
           <torusGeometry args={[0.265, 0.012, 8, 48]} />
@@ -87,18 +84,18 @@ export function ProceduralAvatar({ state, target, facing, reduced }: {
         </mesh>
         <mesh position={[0, 1.62, 0]} castShadow>
           <sphereGeometry args={[0.21, 32, 24]} />
-          <meshStandardMaterial color="#c3d2e6" metalness={0.5} roughness={0.22} />
+          <meshStandardMaterial color="#e2e2e2" metalness={0.5} roughness={0.22} />
         </mesh>
         <mesh position={[0, 1.64, 0.15]}>
           <boxGeometry args={[0.26, 0.07, 0.1]} />
-          <meshStandardMaterial ref={visor} color="#0b1220" emissive={accent}
+          <meshStandardMaterial ref={visor} color="#0c0c0c" emissive={accent}
             emissiveIntensity={2.2} toneMapped={false} />
         </mesh>
         <mesh ref={armL} position={[-0.36, 1.15, 0]} geometry={ARM}>
-          <meshStandardMaterial color="#8ea3c1" metalness={0.55} roughness={0.3} />
+          <meshStandardMaterial color="#a6a6a6" metalness={0.55} roughness={0.3} />
         </mesh>
         <mesh ref={armR} position={[0.36, 1.15, 0]} geometry={ARM}>
-          <meshStandardMaterial color="#8ea3c1" metalness={0.55} roughness={0.3} />
+          <meshStandardMaterial color="#a6a6a6" metalness={0.55} roughness={0.3} />
         </mesh>
         <mesh ref={halo} position={[0, 2.0, 0]} rotation={[Math.PI / 2, 0, 0]}>
           <torusGeometry args={[0.26, 0.012, 8, 64]} />
@@ -167,7 +164,7 @@ export function GlbAvatar({ url, state, target, facing, reduced }: {
     }
     // reduced motion: hold the pose
     next?.setEffectiveTimeScale(walking ? 0.55 + moving.current * 0.55 : reduced ? 0 : 1);
-    goal.set(STATE_COLOR[state]);
+    goal.set(stateColor(state));
     for (const m of accent.current) m.emissive.lerp(goal, 1 - Math.exp(-delta * 4));
   });
 

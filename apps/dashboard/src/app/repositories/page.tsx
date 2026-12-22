@@ -84,7 +84,7 @@ function TriageForm({ finding, onDone }: { finding: Finding; onDone: (msg: strin
         <option value="accepted_risk">Accepted risk</option>
       </select>
       <ReasonField label="Reason" value={reason} onChange={setReason} />
-      <button type="button" className="btn btn-sm" disabled={busy || !hasReason(reason)}
+      <button type="button" className="btn btn-primary btn-sm" disabled={busy || !hasReason(reason)}
         onClick={submit}>Confirm</button>
       <button type="button" className="btn btn-sm" disabled={busy}
         onClick={() => { setOpen(false); setError(null); }}>Cancel</button>

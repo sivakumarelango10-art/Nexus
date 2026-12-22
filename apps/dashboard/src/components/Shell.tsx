@@ -283,7 +283,7 @@ export function Shell({ children, avatarUrl, avatarLiteUrl }: { children: ReactN
             <span className={`conn conn-${live.connection}`} data-connection={live.connection}>
               {CONNECTION_LABEL[live.connection]}
               {now && live.receivedAt ? <span className="conn-detail">
-                {`, updated ${relative(live.receivedAt, now)}`}</span> : null}
+                {`, updated ${relative(Math.min(live.receivedAt, now), now)}`}</span> : null}
             </span>
             <IstClock />
             <button type="button" className={stopped ? "btn btn-resume" : "btn btn-stop"}

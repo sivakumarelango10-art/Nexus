@@ -23,6 +23,15 @@ release is in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 - The weekly GitHub Actions run of `public-snapshot` is gone; it can still be started by hand.
 - Fixed: a database address with escaped characters created a stray `C%3A` folder.
 
+## Unreleased: white and black dashboard (2026-12-23)
+
+- New look on every page: white paper, black ink. Green, amber and red appear only for status:
+  passed, waiting for someone, failed or stopped. The 3D command centre is the one black area.
+- All text meets WCAG AA contrast (4.5:1), and input and button borders 3:1.
+- The nightly cycle card shows today's GitHub contribution and why there is none yet.
+- Fixed: station names under the chips in the 2D view, cramped rows in the mode table, "updated
+  in 1 s" when the server clock is ahead, and texts that still named 2:00 AM.
+
 ## Unreleased: approvals you can answer (2026-12-23)
 
 - Fixed: a request nobody answered within 7 days stayed "pending" for good, and Approve always
