@@ -375,7 +375,7 @@ test("finding triage is refused from another origin and validated", async ({ req
   expect(direct.status()).toBe(401);
 });
 
-test("autonomy: approve a pending pull request with a reason; badge and list update", async ({
+test("autonomy: approve a pending pull request with a note; badge and list update", async ({
   page, request, consoleErrors }) => {
   void consoleErrors;
   await page.goto("/autonomy");
@@ -388,9 +388,10 @@ test("autonomy: approve a pending pull request with a reason; badge and list upd
   await expect(card).toContainText("risk medium");
   await card.getByText("Diff (pinned: this exact change)").click();
   await expect(card.locator(".diff")).toContainText("15.0.4");
-  const group = card.getByRole("group");
-  await expect(group.getByRole("button", { name: "Approve" })).toBeDisabled(); // reason first
-  await group.getByLabel("Reason (kept in the audit log)").fill("patched version, CI will run");
+  const group = card.getByRole("group", { name: /Decide approval/ });
+  await expect(group.getByRole("button", { name: "Approve" })).toBeEnabled(); // the note is optional
+  await expect(group).toContainText("Answer by");
+  await group.getByLabel("Note for the audit log (optional)").fill("patched version, CI will run");
   await group.getByRole("button", { name: "Approve" }).click();
   await expect(page.locator("[data-autonomy-message]")).toContainText("Approved #");
   await expect(panel.locator("[data-approval-status='pending']")).toHaveCount(1);

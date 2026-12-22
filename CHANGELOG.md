@@ -3,6 +3,19 @@
 All notable changes to NEXUS AI. Dates are commit dates (UTC). A readable summary for each
 release is in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## Unreleased: approvals you can answer (2026-12-23)
+
+- Fixed: a request nobody answered within 7 days stayed "pending" for good, and Approve always
+  failed. It now counts as expired at once, and NEXUS can ask again. Expired requests for a new
+  repository have an **Ask me again** button.
+- Fixed: approving during an emergency stop marked the request approved without queuing it, so it
+  never ran. Approve now waits until the stop is cleared; rejecting always works.
+- Approve and Reject no longer need a typed reason on the dashboard. Each request says what
+  approving does and until when it can be answered. The mode table explains every mode.
+- Fixed: following a menu link to the Repositories page you are on left the old filter active; a
+  malformed `?repo=` address crashed the page.
+- Logs and memory also mask Sarvam-style keys (`sk_…`).
+
 ## Unreleased: web research in chat (2026-12-22)
 
 - Tick **Search the web**, or write "search the web for …": the answer cites numbered sources you

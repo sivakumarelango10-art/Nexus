@@ -78,6 +78,11 @@ function route(body: Body): Forward | null {
       || (decision !== "approve" && decision !== "reject")) return null;
     return { path: `/api/approvals/${id}/decide`, payload: { decision, reason } };
   }
+  if (action === "renew") {
+    const { id } = body;
+    if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0) return null;
+    return { path: `/api/approvals/${id}/renew`, payload: { reason } };
+  }
   return null;
 }
 

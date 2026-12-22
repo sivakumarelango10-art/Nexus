@@ -823,6 +823,10 @@ def _autonomy_cmd(settings: Settings, db: Database, args: argparse.Namespace) ->
                 if args.id is None:
                     print("error: give the approval id", file=sys.stderr)
                     return 2
+                if args.action == "approve" and settings.stop_file.exists():
+                    print("error: the emergency stop is on, so an approved action could not run; "
+                          "clear the stop first, then approve", file=sys.stderr)
+                    return 2
                 row = approvals.decide(db, args.id, args.action, "cli", args.reason)
                 print(f"approval #{row['id']} {row['status']}: {row['title']}")
                 if row["status"] == "approved":
