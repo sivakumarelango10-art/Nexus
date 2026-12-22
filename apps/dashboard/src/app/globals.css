@@ -411,7 +411,10 @@ a.bar-row:hover .bar-label { color: var(--accent); }
 .approval .diff { max-height: 220px; margin-top: 6px; }
 .approval-title { overflow-wrap: anywhere; }
 .matrix td, .matrix th { text-align: left; }
-.matrix th:first-child { width: 150px; }
+.matrix th:first-child { width: 34%; }
+.table.matrix td.mode-cell { white-space: normal; overflow-wrap: break-word; }
+.mode-cell strong { font-weight: 500; margin-right: 6px; }
+.mode-summary { display: block; margin-top: 2px; font-size: 12px; color: var(--muted); }
 .history-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 120px; }
 .reason { flex: 1 1 200px; min-width: 0; display: grid; gap: 2px; align-content: start; }
 .reason .search { width: 100%; }
@@ -467,7 +470,7 @@ a.bar-row:hover .bar-label { color: var(--accent); }
 }
 
 @media (max-width: 700px) {
-  .matrix { min-width: 620px; }
+  .matrix { min-width: 760px; }
   /* Each row becomes a small card with its column names inside, so nothing scrolls sideways. */
   .table.stack, .table.stack tbody { display: block; }
   .table.stack thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }

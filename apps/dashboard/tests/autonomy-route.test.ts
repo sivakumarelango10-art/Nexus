@@ -27,6 +27,24 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe("control/autonomy route: asking again", () => {
+  it("maps an expired approval onto its renew path and refuses anything but an id", async () => {
+    process.env.NEXUS_API_TOKEN = "test-token";
+    const seen: string[] = [];
+    globalThis.fetch = vi.fn(async (url: RequestInfo | URL) => {
+      seen.push(String(url));
+      return Response.json({ approval: { id: 5 } });
+    }) as typeof fetch;
+    expect((await POST(req({ action: "renew", id: 4, reason: "Asked again" }))).status).toBe(200);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatch(/\/api\/approvals\/4\/renew$/);
+    for (const id of ["4", "../4", 0, -1, 1.5, null]) {
+      expect((await POST(req({ action: "renew", id, reason: "Asked again" }))).status).toBe(400);
+    }
+    expect(seen).toHaveLength(1);
+  });
+});
+
 describe("control/autonomy route (UI-001 branch_push allowlist)", () => {
   it("allows saving global branch_push operation overrides", async () => {
     process.env.NEXUS_API_TOKEN = "test-token";

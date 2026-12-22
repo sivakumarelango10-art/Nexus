@@ -17,6 +17,7 @@ from nexus.ai.models import Privacy
 from nexus.config import Settings
 from nexus.core.policy import AutonomyPolicy
 from nexus.db.models import Approval, CycleRun, Job, RepairJob, Repository, RepositoryScan
+from nexus.db.queries import approval_waiting
 from nexus.db.session import Database
 
 MAX_REPOSITORIES = 3
@@ -201,7 +202,7 @@ def add_system_state(ctx: Context, settings: Settings, db: Database,
     ctx.add(f"Global autonomy mode {policy['mode']} ({policy['mode_name']}).", private=False)
     ctx.add(f"Repositories in the inventory: {len(repos)}.", private=False)
     with db.session() as s:
-        approvals = list(s.scalars(select(Approval).where(Approval.status == "pending")
+        approvals = list(s.scalars(select(Approval).where(*approval_waiting())
                                    .order_by(Approval.id)))
         ctx.add(f"Approvals waiting for the owner: {len(approvals)}.", private=False)
         for a in approvals[:5]:

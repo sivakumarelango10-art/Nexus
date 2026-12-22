@@ -123,7 +123,8 @@ export type AutonomyAction =
   | { action: "repo"; repo: string; reason: string; fields: Record<string, unknown> }
   | { action: "reset"; repo: string; reason: string }
   | { action: "kill"; reason: string }
-  | { action: "decide"; id: number; decision: "approve" | "reject"; reason: string };
+  | { action: "decide"; id: number; decision: "approve" | "reject"; reason: string }
+  | { action: "renew"; id: number; reason: string };
 
 /** Autonomy changes and approval decisions go through the dashboard server (token stays
  *  server-side). Errors carry the API's message so the page can say why. */

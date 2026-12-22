@@ -131,7 +131,7 @@ export interface AutonomyOverview {
 }
 
 export interface ApprovalRow {
-  id: number; kind: "open_pr" | "merge" | "create_repo"; repository: string;
+  id: number; kind: "branch_push" | "open_pr" | "merge" | "create_repo"; repository: string;
   subject_id: number | null; pin: string; risk_tier: string | null; title: string;
   details: Record<string, unknown>; status: string; requested_by: string; created_at: string;
   expires_at: string; decided_by: string | null; decided_at: string | null; reason: string | null;

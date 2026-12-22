@@ -28,7 +28,6 @@ from nexus.api.routes.voice import voice_router
 from nexus.chat import ChatService
 from nexus.config import Settings
 from nexus.db.models import (
-    Approval,
     AuditLog,
     DiscoveryRun,
     Job,
@@ -257,13 +256,12 @@ def build_state(settings: Settings, database: Database) -> dict[str, Any]:
 
 
 def _autonomy_brief(settings: Settings, database: Database) -> dict[str, Any]:
+    from nexus.autonomy.approvals import pending_count
     from nexus.core.policy import AutonomyPolicy
 
     g = AutonomyPolicy(settings, database).global_settings()
-    with database.session() as s:
-        pending = len(list(s.scalars(select(Approval.id).where(Approval.status == "pending"))))
     return {"mode": g["mode"], "mode_name": g["mode_name"], "default_mode": g["default_mode"],
-            "pending_approvals": pending}
+            "pending_approvals": pending_count(database)}
 
 
 log = logging.getLogger(__name__)
@@ -299,11 +297,13 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
     async def health_loop() -> None:
         """Startup + periodic: detect missed/interrupted cycles and stalled jobs, retry
         pending alert deliveries. Runs in a thread; any error is logged, never raised."""
+        from nexus.autonomy.approvals import expire_stale
         from nexus.notify.service import cleanup, deliver_pending
         from nexus.orchestrator.cycle import check_cycle_health
 
         def once() -> None:
             check_cycle_health(database, settings)
+            expire_stale(database)  # also while no cycle runs, e.g. during an emergency stop
             if settings.cycle_auto_recover:
                 from nexus.orchestrator.cycle import assess_recovery
                 from nexus.orchestrator.launch import request_automatic_recovery
@@ -711,6 +711,10 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         from nexus.orchestrator.queue import JobQueue
 
         require_token(x_nexus_token)
+        if body.decision == "approve" and settings.stop_file.exists():
+            # approved now, it could not be queued and would never be carried out
+            raise HTTPException(409, "the emergency stop is on, so an approved action could not "
+                                     "run; clear the stop first, then approve")
         try:
             row = approval_store.decide(database, approval_id, body.decision, "dashboard",
                                         body.reason)
@@ -729,6 +733,30 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
                 raise HTTPException(409, str(exc)) from None
             worker_pid = (worker_launcher or spawn_worker)(settings, database)
         return {"approval": row, "job_id": job_id, "worker_started": worker_pid is not None}
+
+    @app.post("/api/approvals/{approval_id}/renew")
+    def renew_approval(approval_id: int, body: ReasonIn,
+                       x_nexus_token: str | None = Header(default=None)) -> dict[str, Any]:
+        """Ask again for a new repository whose request expired unanswered. Other kinds are
+        pinned to a diff or commit, so NEXUS has to prepare those again itself."""
+        from nexus.creator.service import CreatorError, request_creation
+
+        require_token(x_nexus_token)
+        old = approval_store.get(database, approval_id)
+        if old is None:
+            raise HTTPException(404, f"approval {approval_id} does not exist")
+        if old["kind"] != "create_repo" or old["status"] != "expired" or not old["subject_id"]:
+            raise HTTPException(409, "only an expired request for a new repository can be asked "
+                                     "again; NEXUS asks again itself for other changes")
+        try:
+            new_id = request_creation(database, settings, int(old["subject_id"]))
+        except (CreatorError, approval_store.ApprovalError) as exc:
+            raise HTTPException(409, str(exc)) from None
+        with database.session() as s:
+            audit.append(s, "dashboard", "approval.renewed", old["repository"],
+                         {"approval_id": new_id, "replaces": approval_id,
+                          "reason": body.reason.strip()[:300]})
+        return {"approval": approval_store.get(database, new_id)}
 
     @app.get("/api/agents")
     def agents() -> dict[str, Any]:

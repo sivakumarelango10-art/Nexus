@@ -21,12 +21,12 @@ from typing import Any
 
 from sqlalchemy import func, select
 
+from nexus.autonomy.approvals import pending_count
 from nexus.config import Settings
 from nexus.db.models import (
     AgentGoal,
     AgentLock,
     AgentTask,
-    Approval,
     CycleRun,
     Job,
     Notification,
@@ -226,7 +226,7 @@ def check_agents(db: Database, now: datetime) -> Check:
         tasks = dict(Counter(s.scalars(select(AgentTask.status))))
         expired = int(s.scalar(select(func.count()).select_from(AgentLock).where(
             AgentLock.expires_at < now)) or 0)
-        pending = int(s.scalar(select(func.count()).where(Approval.status == "pending")) or 0)
+    pending = pending_count(db)
     data = {"goals": goals, "tasks": tasks, "expired_locks": expired,
             "pending_approvals": pending}
     summary = f"goals {goals or '{}'}; {pending} approval(s) waiting for you"
