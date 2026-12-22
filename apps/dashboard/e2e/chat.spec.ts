@@ -77,7 +77,8 @@ test("chat: asking for work starts nothing until the owner presses the button; S
     await expect(answers(page)).toHaveCount(2);
     await expect(answers(page).last()).toHaveAttribute("data-status", "done");
   } finally {
-    expect((await request.post(`${API}/api/control/resume`, TOKEN)).status()).toBe(200);
+    expect((await request.post(`${API}/api/control/resume`, {
+      ...TOKEN, data: { reason: "chat test finished", confirm: true } })).status()).toBe(200);
   }
   await card.getByRole("button", { name: "Start review" }).click();
   await expect(card).toContainText(/Started as goal #\d+\./);
