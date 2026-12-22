@@ -2,11 +2,16 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useState, type ReactNode } from "react";
-import { control } from "@/lib/api";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { control, fetchStopState } from "@/lib/api";
 import { useNow } from "@/lib/client-stores";
 import { useLive, type LiveSnapshot } from "@/lib/live";
 import { badgeText } from "@/lib/notifications";
+import {
+  MAX_RESUME_REASON,
+  executeResumeFlow,
+  validateResumeReason,
+} from "@/lib/resume-control";
 import { relative } from "@/lib/time";
 import { IstClock } from "./IstClock";
 import { Stage } from "./scene/Stage";
@@ -78,24 +83,98 @@ export function Shell({ children, avatarUrl, avatarLiteUrl }: { children: ReactN
   const live = useLive();
   const now = useNow();
   const [busy, setBusy] = useState(false);
-  const [controlError, setControlError] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ tone: "error" | "success"; text: string } | null>(null);
+  const [resumeOpen, setResumeOpen] = useState(false);
+  const [resumeReason, setResumeReason] = useState("");
+  const [dialogError, setDialogError] = useState<string | null>(null);
+  const [liveStopOverride, setLiveStopOverride] = useState<{
+    value: boolean;
+    receivedAt: number | null;
+  } | null>(null);
+  const reasonRef = useRef<HTMLTextAreaElement | null>(null);
   const agent = live.state?.agent.state ?? "idle";
-  const stopped = live.state?.stop ?? false;
+  const stopped = liveStopOverride && liveStopOverride.receivedAt === live.receivedAt
+    ? liveStopOverride.value
+    : (live.state?.stop ?? false);
   const alerts = live.state?.notifications;
   const unread = alerts?.unread ?? 0;
   const pending = live.state?.autonomy?.pending_approvals ?? 0;
   const working = live.state?.agents?.running_tasks ?? 0;
   const summary = systemSummary(live);
+  const reasonCheck = validateResumeReason(resumeReason);
 
-  async function toggleStop() {
+  useEffect(() => {
+    if (!resumeOpen) return;
+    reasonRef.current?.focus();
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !busy) {
+        setResumeOpen(false);
+        setDialogError(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [resumeOpen, busy]);
+
+  function onTopbarControl() {
+    if (stopped) {
+      setDialogError(null);
+      setFeedback(null);
+      setResumeOpen(true);
+      return;
+    }
+    void engageStop();
+  }
+
+  async function engageStop() {
     setBusy(true);
-    setControlError(null);
+    setFeedback(null);
     try {
-      await control(stopped ? "resume" : "stop");
-    } catch {
-      setControlError("Stop or resume did not go through: the NEXUS API did not answer.");
+      await control("stop");
+      const actualStop = await fetchStopState().catch(() => null);
+      if (actualStop === false) {
+        setLiveStopOverride({ value: false, receivedAt: live.receivedAt });
+        setFeedback({ tone: "error", text: "Emergency stop failed: backend reports STOP inactive." });
+        return;
+      }
+      setLiveStopOverride({ value: true, receivedAt: live.receivedAt });
+      setFeedback({ tone: "success", text: "Emergency stop engaged." });
+    } catch (err) {
+      const detail = err instanceof Error && err.message ? err.message : "NEXUS API did not answer";
+      setFeedback({ tone: "error", text: `Emergency stop did not go through: ${detail}` });
     } finally {
       setBusy(false);
+    }
+  }
+
+  function cancelResume() {
+    if (busy) return;
+    setResumeOpen(false);
+    setResumeReason("");
+    setDialogError(null);
+  }
+
+  async function confirmResume() {
+    setDialogError(null);
+    setFeedback(null);
+    const result = await executeResumeFlow({
+      reason: resumeReason,
+      confirm: true,
+      submitResume: (payload) => control("resume", payload),
+      fetchActualStop: fetchStopState,
+      onLoading: setBusy,
+    });
+    if (result.stop !== null) {
+      setLiveStopOverride({ value: result.stop, receivedAt: live.receivedAt });
+    }
+    if (result.ok) {
+      setResumeOpen(false);
+      setResumeReason("");
+      setDialogError(null);
+      setFeedback({ tone: "success", text: result.message });
+    } else {
+      setDialogError(result.message);
+      setFeedback({ tone: "error", text: result.message });
     }
   }
 
@@ -169,12 +248,65 @@ export function Shell({ children, avatarUrl, avatarLiteUrl }: { children: ReactN
             </span>
             <IstClock />
             <button type="button" className={stopped ? "btn btn-resume" : "btn btn-stop"}
-              onClick={toggleStop} disabled={busy || !live.state} aria-pressed={stopped}>
-              {stopped ? "Resume agent" : "Emergency stop"}
+              onClick={onTopbarControl} disabled={busy || !live.state} aria-pressed={stopped}>
+              {busy ? (stopped ? "Resuming…" : "Stopping…")
+                : (stopped ? "Resume agent" : "Emergency stop")}
             </button>
-            <span className="control-error" role="status">{controlError ?? ""}</span>
           </div>
         </header>
+        {feedback ? (
+          <div className="control-banner" data-tone={feedback.tone}
+            role={feedback.tone === "error" ? "alert" : "status"}>
+            <span>{feedback.text}</span>
+            <button type="button" className="btn btn-sm" onClick={() => setFeedback(null)}
+              aria-label="Dismiss control status message">Dismiss</button>
+          </div>
+        ) : null}
+        {resumeOpen ? (
+          <div className="modal-backdrop" role="presentation"
+            onClick={(event) => { if (event.target === event.currentTarget) cancelResume(); }}>
+            <div className="modal-dialog" role="dialog" aria-modal="true"
+              aria-labelledby="resume-dialog-title" aria-describedby="resume-dialog-warning">
+              <h2 id="resume-dialog-title">Confirm Resume Agent</h2>
+              <p className="modal-status">
+                Current state: <strong>{stopped ? "STOP active" : "STOP inactive"}</strong>
+              </p>
+              <p id="resume-dialog-warning" className="modal-warning">
+                Resuming clears the emergency STOP. Autonomous scans, repairs, and eligible
+                actions allowed by your autonomy policy may become possible.
+              </p>
+              <label className="modal-field" htmlFor="resume-reason">
+                <span>Reason (required, recorded in the audit log)</span>
+                <textarea
+                  ref={reasonRef}
+                  id="resume-reason"
+                  rows={3}
+                  maxLength={MAX_RESUME_REASON}
+                  value={resumeReason}
+                  disabled={busy}
+                  onChange={(event) => setResumeReason(event.target.value)}
+                  placeholder="Explain why autonomous operations are being resumed…"
+                />
+                <span className="modal-hint num">
+                  {`${resumeReason.trim().length}/${MAX_RESUME_REASON} characters`}
+                  {!reasonCheck.ok ? ` — ${reasonCheck.error}` : ""}
+                </span>
+              </label>
+              {dialogError ? (
+                <p className="modal-error" role="alert">{dialogError}</p>
+              ) : null}
+              <div className="modal-actions">
+                <button type="button" className="btn" onClick={cancelResume} disabled={busy}>
+                  Cancel
+                </button>
+                <button type="button" className="btn btn-resume" onClick={() => void confirmResume()}
+                  disabled={busy || !reasonCheck.ok}>
+                  {busy ? "Resuming…" : "Confirm resume"}
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : null}
         <Stage avatarUrl={avatarUrl} avatarLiteUrl={avatarLiteUrl} agent={agent} pathname={pathname} state={live.state} />
         <main id="main" className="content">{children}</main>
       </div>

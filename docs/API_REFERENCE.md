@@ -137,7 +137,7 @@ Emergency stop: no new side effects.
 
 ### `POST /api/control/resume` — **token**
 
-Clear the emergency stop.
+Clear the emergency stop. Requires a JSON object `{"reason": "...", "confirm": true}` (`reason`: non-empty, 1–500 characters after trimming Unicode whitespace, redacted before audit storage; `confirm`: strict boolean `true`; unexpected/forged fields such as `actor`, `source`, or `principal` are rejected with HTTP 400). Optionally accepts server-side header `X-Nexus-Proxy-Token: <NEXUS_DASHBOARD_PROXY_TOKEN>` to cryptographically verify dashboard-proxy attribution (`source_verified: true`). Verifies `STOP` is actually absent after unlinking and records `emergency.resume_requested`, `emergency.resume`, `emergency.resume_noop`, `emergency.resume_rejected`, or `emergency.resume_failed` in the audit chain.
 
 
 ### `GET /api/cycles`

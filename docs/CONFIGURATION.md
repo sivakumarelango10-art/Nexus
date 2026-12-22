@@ -44,6 +44,7 @@ of them explicitly to the same values. Check the effective result with `uv run n
 | `NEXUS_AUTO_CREATE_PROJECTS` | `true` | The weekly step *requests* a project; creating it still needs approval |
 | `NEXUS_MIN_IDEA_SCORE` | `3.0` | |
 | `NEXUS_API_TOKEN` | — | Required for every state-changing API call; without it they are disabled (503) |
+| `NEXUS_DASHBOARD_PROXY_TOKEN` | — | Optional separate secret shared only by the FastAPI backend and Next.js server to cryptographically verify `dashboard_proxy` attribution on `POST /api/control/resume` (`source_verified=true`). Never expose to browser JavaScript or reuse `NEXUS_API_TOKEN`. |
 
 ## AI ([AI_PROVIDER_ROUTING](AI_PROVIDER_ROUTING.md))
 

@@ -102,7 +102,7 @@ or a cycle stopped with a `db_integrity` alert.
    ```
 4. Resume and restart:
    ```powershell
-   uv run nexus resume
+   uv run nexus resume --reason "verified recovery" --confirm
    ```
    ```powershell
    scripts\windows\start_nexus.ps1
@@ -123,7 +123,7 @@ Keep the `pre-restore-*` folder until you are sure the restore is good.
 | Docker down during a cycle | Scans are postponed without spending retries; they run on the next cycle or worker run |
 | Dependency cache corrupted | Detected on install, the cache volume is wiped and the step retried without it; `uv run nexus cache clear` does it by hand |
 | Audit chain broken | `nexus audit-verify` names the first bad entry. Restore from the last backup whose chain verifies |
-| Emergency stop left on | `uv run nexus resume` |
+| Emergency stop left on | `uv run nexus resume --reason "…" --confirm` |
 
 ## 6. Settings
 

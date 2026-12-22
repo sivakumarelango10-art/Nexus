@@ -2,6 +2,9 @@
 
 usage: python -m nexus.devtools.e2e_server --port 8799 [--data-dir DIR]
 The data is synthetic but every response comes from the real API code paths.
+
+The data directory must be a new or empty directory inside the OS temporary directory; anything
+else (above all a real NEXUS data directory) is refused before a file is created.
 """
 
 from __future__ import annotations
@@ -28,7 +31,7 @@ from nexus.agents.messages import (
     encode,
 )
 from nexus.api.app import create_app
-from nexus.config import Settings
+from nexus.config import PROJECT_ROOT, Settings
 from nexus.db.models import (
     AgentGoal,
     AgentMessage,
@@ -63,6 +66,60 @@ REPOS = [
 
 # Test-only token shared with playwright.config.ts; never a real credential.
 E2E_TOKEN = "nexus-e2e-token"  # noqa: S105
+
+# The owner's production and development checkouts. Named explicitly because a git worktree's
+# own PROJECT_ROOT is neither of them.
+KNOWN_NEXUS_ROOTS = (Path("F:/Nexus"), Path("F:/Nexus-E2E"))
+
+
+class E2EIsolationError(RuntimeError):
+    """The E2E data directory is not provably isolated from real NEXUS data."""
+
+
+def protected_roots() -> tuple[Path, ...]:
+    """Directory trees the E2E server must never use: every known checkout, this checkout and
+    whatever data directory the ambient environment or .env configures."""
+    configured = Settings.load()
+    return (*KNOWN_NEXUS_ROOTS, PROJECT_ROOT, configured.project_root, configured.data_dir)
+
+
+def isolated_data_dir(requested: str | None = None) -> Path:
+    """Return a resolved data directory that is safe for E2E, or raise ``E2EIsolationError``.
+
+    Links and junctions are resolved before anything is compared, and callers must use the
+    returned path. Nothing is created unless the default directory is used and is allowed.
+    """
+    try:
+        temp_root = Path(tempfile.gettempdir()).resolve()
+        protected = [root.resolve() for root in protected_roots()]
+        # A TEMP variable pointing into a real checkout must not make that checkout "temporary".
+        for root in protected:
+            if temp_root.is_relative_to(root):
+                raise E2EIsolationError(
+                    f"the temporary directory {temp_root} is inside the protected NEXUS "
+                    f"directory {root}")
+        if requested is None:
+            return Path(tempfile.mkdtemp(prefix="nexus-e2e-", dir=temp_root)).resolve()
+
+        raw = Path(requested)
+        if ".." in raw.parts:
+            raise E2EIsolationError(f"path traversal is not allowed in --data-dir: {requested}")
+        data_dir = raw.resolve()
+        for root in protected:
+            if data_dir.is_relative_to(root) or root.is_relative_to(data_dir):
+                raise E2EIsolationError(
+                    f"{requested} resolves to {data_dir}, which overlaps the protected NEXUS "
+                    f"directory {root}")
+        if data_dir == temp_root or not data_dir.is_relative_to(temp_root):
+            raise E2EIsolationError(
+                f"{requested} resolves to {data_dir}, which is not inside the temporary "
+                f"directory {temp_root}")
+        # Existing content could be a link or hard link to a real STOP file or database.
+        if data_dir.exists() and (not data_dir.is_dir() or any(data_dir.iterdir())):
+            raise E2EIsolationError(f"{data_dir} must be a new or empty directory")
+        return data_dir
+    except (OSError, ValueError) as exc:
+        raise E2EIsolationError(f"cannot verify the E2E data directory: {exc}") from exc
 
 
 def _scan_summary(health: int, partial: bool) -> dict[str, object]:
@@ -362,7 +419,10 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8799)
     parser.add_argument("--data-dir", default=None)
     args = parser.parse_args()
-    data_dir = Path(args.data_dir or tempfile.mkdtemp(prefix="nexus-e2e-"))
+    try:
+        data_dir = isolated_data_dir(args.data_dir)
+    except E2EIsolationError as exc:
+        parser.error(f"E2E isolation not guaranteed: {exc}")
     # A scheduled slot 8 h ago that never ran: past the 6 h grace, inside the 18 h catch-up.
     from nexus.orchestrator import conditions as conditions_mod
     from nexus.timeutil import now_ist
@@ -371,7 +431,10 @@ def main() -> None:
     # Deterministic catch-up conditions: never the CI machine's battery or network.
     conditions_mod.recovery_conditions = lambda s: conditions_mod.evaluate(  # type: ignore[assignment]
         s, conditions_mod.Power(True, 100), True)
-    settings = Settings.load(env={"NEXUS_DATA_DIR": str(data_dir), "NEXUS_GITHUB_OWNER": OWNER,
+    db_url = f"sqlite:///{(data_dir / 'database' / 'nexus.db').as_posix()}"
+    settings = Settings.load(env={"NEXUS_DATA_DIR": str(data_dir),
+                                  "NEXUS_DATABASE_URL": db_url,
+                                  "NEXUS_GITHUB_OWNER": OWNER,
                                   "OLLAMA_BASE_URL": "http://127.0.0.1:9",
                                   "NEXUS_MEMORY_EMBEDDINGS": "off",
                                   "NEXUS_API_TOKEN": E2E_TOKEN,
@@ -380,6 +443,10 @@ def main() -> None:
                                   "NEXUS_CYCLE_GRACE_HOURS": "6",
                                   "NEXUS_CYCLE_CATCHUP_HOURS": "18"},
                              root=data_dir)
+    if settings.stop_file.resolve().parent != data_dir.resolve():
+        raise RuntimeError(
+            f"E2E STOP file must stay isolated inside {data_dir}, got {settings.stop_file}"
+        )
     db = Database(settings.database_url)
     db.create_all()
     seed(settings, db)

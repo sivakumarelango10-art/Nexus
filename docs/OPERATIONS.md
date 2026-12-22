@@ -26,7 +26,7 @@ Administrators should start with the [ADMIN_GUIDE](ADMIN_GUIDE.md).
 | Inspect queue / run it | `uv run nexus jobs`, `uv run nexus worker` |
 | Scan state of every repository | `uv run nexus fleet` |
 | Emergency stop (also cancels queued) | `uv run nexus stop --cancel` |
-| Resume | `uv run nexus resume` |
+| Resume | `uv run nexus resume --reason "…" --confirm` |
 | Repair one finding (no writes) | `uv run nexus repair REPO --finding N --dry-run` |
 | Merge PRs whose checks finished | `uv run nexus merge-pending` |
 | Ideas / create a project | `uv run nexus ideas generate`, `uv run nexus create` (asks for approval first) |

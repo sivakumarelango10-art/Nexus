@@ -97,5 +97,5 @@ scan is partial: rerun it later rather than treating it as a code defect.
 uv run nexus scan OWNER/REPO            # one repository, foreground
 uv run nexus worker                     # drain queued scan jobs
 uv run nexus jobs                       # queue state
-uv run nexus stop; uv run nexus resume  # emergency stop: worker exits before its next job
+uv run nexus stop; uv run nexus resume --reason "scan test done" --confirm  # emergency stop
 ```
