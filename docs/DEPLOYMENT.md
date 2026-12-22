@@ -9,7 +9,7 @@ install: [INSTALLATION](INSTALLATION.md).
 | Local (`F:\Nexus`, this PC) | GitHub Actions (cloud, free) |
 |---|---|
 | API (`nexus serve`, 127.0.0.1:8765) | CI for NEXUS itself (`ci.yml`: ruff, pyright, pytest, ESLint, tsc, vitest, production build) |
-| Dashboard (`next start`, localhost:3000) | `public-snapshot.yml`: a weekly anonymous inventory of **public** repository metadata, uploaded as an artifact (no secrets, private repositories invisible) |
+| Dashboard (`next start`, localhost:3000) | `public-snapshot.yml`: started by hand: an anonymous inventory of **public** repository metadata, uploaded as an artifact (no secrets, private repositories invisible) |
 | Daily cycle and health check (Task Scheduler) | |
 | Docker sandbox, dependency cache | |
 | Ollama (local AI, embeddings) | |

@@ -11,7 +11,7 @@ work. The code lives in `backend/nexus/core/policy/autonomy.py`, a protected pat
 |---|---|---|
 | 1 | observe | Scans and reports. Nothing else. |
 | 2 | analyze | Also uses AI for diagnosis and recommendations. Nothing is changed. |
-| 3 | assist | Also prepares patches and verifies them in the sandbox. Every pull request and every merge waits for your approval. |
+| 3 | assist | Also prepares patches, verifies them in the sandbox and pushes them to `nexus/*` branches where branch pushes are allowed. Every pull request and every merge waits for your approval. |
 | 4 | controlled | Also opens pull requests on its own, but only for approved finding categories within the change limits. Merges wait for your approval. |
 | 5 | full | Runs the whole pipeline, merging through the merge gate only where the hard rules allow it (today: the private fixture). |
 
@@ -22,12 +22,17 @@ Each mode maps every operation to `allow`, `approval` (ask a person first) or `d
 | `scan` | allow | allow | allow | allow | allow |
 | `ai_analysis` | deny | allow | allow | allow | allow |
 | `propose_patch` | deny | deny | allow | allow | allow |
+| `branch_push` | deny | deny | allow** | allow** | allow** |
 | `open_pr` | deny | deny | approval | allow* | allow* |
 | `merge` | deny | deny | approval | approval | allow* |
 | `create_repo` | deny | deny | approval | approval | approval |
 
 \* Automatic only when the repository policy's conditions hold (section 3). Otherwise the action
 becomes an approval request.
+
+\*\* Only to `nexus/*` branches of repositories allowed by `NEXUS_BRANCH_PUSH_ENABLED`, its scope and
+its allowlist. A change above the automatic risk, file or line limit asks first. A branch alone is
+not a contribution on GitHub.
 
 ## 2. How the effective permission is decided
 
@@ -40,7 +45,7 @@ For each repository and operation NEXUS takes the **strictest** of the following
 4. **Hard rules**, which no setting can loosen:
    - The emergency stop denies every operation except read-only scanning. Chat answers are not an
      operation and continue; they follow `ai_analysis` with STOP left out ([AGENT_CHAT §4](AGENT_CHAT.md)).
-   - Only the private fixture and repositories in `NEXUS_WRITE_ALLOWLIST` are ever written to. For any other repository, `open_pr` and `merge` are `deny`.
+   - `open_pr` and `merge` are `deny` for every repository except the private fixture and those in `NEXUS_WRITE_ALLOWLIST`. `branch_push` has its own switch and allowlist.
    - A real repository is never merged without a person's approval, so `merge` is at most `approval` for anything except the fixture.
    - A new repository is never created without a person's approval, except the fixture.
    - Archived, disabled or inaccessible repositories are never written to.

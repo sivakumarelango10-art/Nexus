@@ -25,6 +25,7 @@ untrusted input and can never change policy.
 | Clone repositories | Automatic | Phase 2 clone manager |
 | Run scanners / tests | Automatic, sandboxed | Phase 2 `execution.sandbox` |
 | Create feature branches, commit, open PR | By autonomy mode: automatic in modes 4–5 for approved categories within limits, otherwise a person's approval pinned to the diff hash; only for the fixture and `NEXUS_WRITE_ALLOWLIST` | `core/policy/autonomy.py`, checked again in `github/writer.py` |
+| Push a verified patch to a `nexus/*` branch | Automatic in modes 3–5 within the risk and size limits, only where `NEXUS_BRANCH_PUSH_ENABLED` and its allowlist permit it; otherwise a person's approval or refused | `core/policy/autonomy.py`, `github/writer.py` |
 | Create new repositories (private) | Always a person's approval (pinned to the name), except the fixture | `core/policy/autonomy.py`, `github/writer.py` |
 | Merge eligible PR | Automatic only for the fixture in mode 5 (low risk); every real repository needs a person's approval pinned to the head SHA | merge gate + `github/writer.py` |
 | Modify production secrets | Blocked | policy |
@@ -96,7 +97,8 @@ Those changes always require human review regardless of risk tier.
 - **Separate writer.** `github/client.py` stays read-only. All writes go through
   `github/writer.py`, and `WritePolicy` approves every call *before* any request is sent.
   Tests show refused calls send zero requests.
-- **Write scope.** Only the private fixture and `NEXUS_WRITE_ALLOWLIST`. The owner must match, and
+- **Write scope.** Only the private fixture and `NEXUS_WRITE_ALLOWLIST`, plus `nexus/*` branches in
+  `NEXUS_BRANCH_PUSH_ALLOWLIST`. The owner must match, and
   other repositories get local proposals only.
 - **No git transport.** Commits use the Git Data API. The token never reaches a git process, a
   remote URL or a command line.

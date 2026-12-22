@@ -16,6 +16,13 @@ release is in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
   the local copy, and verified fixes are pushed once the PC is online again.
 - A cloud provider without credit is asked once an hour instead of on every request.
 
+## Unreleased: license, README and policies (2026-12-23)
+
+- NEXUS is released under the **MIT License**. New `SECURITY.md` and `CONTRIBUTING.md`; the README
+  is rewritten and explains the autonomy modes, approvals, the daily check and offline work.
+- The weekly GitHub Actions run of `public-snapshot` is gone; it can still be started by hand.
+- Fixed: a database address with escaped characters created a stray `C%3A` folder.
+
 ## Unreleased: approvals you can answer (2026-12-23)
 
 - Fixed: a request nobody answered within 7 days stayed "pending" for good, and Approve always
