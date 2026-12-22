@@ -181,8 +181,11 @@ class AIRouter:
     def cloud_allowed(self, request: AIRequest, repo: str | None) -> bool:
         if request.privacy == "public":
             return True
-        return bool(repo) and (repo in self.settings.cloud_ai_allowed_repos
-                               or "*" in self.settings.cloud_ai_allowed_repos)
+        if not repo:
+            return False
+        # GitHub names ignore letter case, so "Owner/Repo" and "owner/repo" are one repository
+        allowed = {entry.lower() for entry in self.settings.cloud_ai_allowed_repos}
+        return "*" in allowed or repo.lower() in allowed
 
     def candidates(self, request: AIRequest, repo: str | None = None) -> list[Candidate]:
         allow_cloud = self.cloud_allowed(request, repo)
