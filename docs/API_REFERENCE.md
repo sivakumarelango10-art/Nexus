@@ -231,6 +231,13 @@ Approve or reject (reason required).
   - `decision`: string
   - `reason`: string (optional)
 
+### `POST /api/approvals/{approval_id}/renew` — **token**
+
+Ask again for a new repository whose request expired unanswered. Other kinds are pinned to a diff or commit, so NEXUS has to prepare those again itself.
+
+- Body (JSON):
+  - `reason`: string (optional)
+
 ### `GET /api/autonomy/history`
 
 Audit entries for policy changes and approval decisions.

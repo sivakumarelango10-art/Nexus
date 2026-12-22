@@ -19,6 +19,9 @@ _PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b"),
     # Groq keys
     re.compile(r"\bgsk_[A-Za-z0-9]{20,}\b"),
+    # Sarvam AI and similar keys (sk_<id>_<secret>): a long last part and a digit somewhere, so
+    # ordinary names such as sk_learn_model are left alone
+    re.compile(r"\bsk_(?=[A-Za-z0-9_]*[0-9])(?:[A-Za-z0-9]+_)*[A-Za-z0-9]{16,}\b"),
     # Anthropic / OpenAI style keys
     re.compile(r"\bsk-(?:ant-)?[A-Za-z0-9_\-]{20,}\b"),
     # Telegram bot tokens (<bot id>:<secret>)

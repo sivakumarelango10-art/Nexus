@@ -12,13 +12,14 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
-from sqlalchemy import func, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
 from nexus import audit
 from nexus.core.policy.autonomy import APPROVAL_KINDS, MIN_REASON
 from nexus.db.models import Approval, OperationIntent, RepairJob, ScanFinding
+from nexus.db.queries import approval_waiting
 from nexus.db.session import Database
 from nexus.db.validators import (
     UNICODE_WHITESPACE_STR,
@@ -54,13 +55,19 @@ class ApprovalRequest:
     diff_hash: str | None = None
 
 
+def is_overdue(row: Approval, now: datetime | None = None) -> bool:
+    """Still stored as pending, but too late to answer: shown and counted as expired."""
+    return row.status == "pending" and row.expires_at < (now or datetime.now(UTC))
+
+
 def to_dict(row: Approval) -> dict[str, Any]:
     return {"id": row.id, "kind": row.kind, "repository": row.repository,
             "subject_id": row.subject_id, "pin": row.pin,
             "branch": row.branch, "commit_sha": row.commit_sha,
             "parent_sha": row.parent_sha, "base_sha": row.base_sha,
             "diff_hash": row.diff_hash, "risk_tier": row.risk_tier,
-            "title": row.title, "details": row.details, "status": row.status,
+            "title": row.title, "details": row.details,
+            "status": "expired" if is_overdue(row) else row.status,
             "requested_by": row.requested_by, "created_at": row.created_at,
             "expires_at": row.expires_at, "decided_by": row.decided_by,
             "decided_at": row.decided_at, "reason": row.reason,
@@ -105,6 +112,9 @@ def request(db: Database, req: ApprovalRequest, requested_by: str,
         existing = s.scalars(select(Approval).where(
             Approval.kind == req.kind, Approval.repository == repo, Approval.pin == req.pin,
             Approval.status.in_(("pending", "approved", "executing")))).first()
+        if existing is not None and is_overdue(existing):
+            _expire(s, existing)  # nobody answered in time: ask again with a new request
+            existing = None
         if existing is not None:
             if not _bindings_match(
                 existing,
@@ -170,19 +180,23 @@ def decide(db: Database, approval_id: int, decision: str, actor: str,
         row = s.get(Approval, approval_id)
         if row is None:
             raise ApprovalError(f"approval {approval_id} does not exist")
-        if row.status == "pending" and row.expires_at < now:
+        too_late = is_overdue(row, now)
+        if too_late:
             _expire(s, row)
-            raise ApprovalError(f"approval {approval_id} expired; NEXUS will ask again")
-        if row.status != "pending":
+        elif row.status != "pending":
             raise ApprovalError(f"approval {approval_id} is already {row.status}")
-        row.status = "approved" if decision == "approve" else "rejected"
-        row.decided_by, row.decided_at, row.reason = actor_clean[:32], now, why[:500]
-        if row.status == "rejected":
-            _release_subject(s, row)
-        audit.append(s, actor_clean, f"approval.{row.status}", row.repository,
-                     {"approval_id": row.id, "kind": row.kind, "pin": row.pin[:16],
-                      "reason": why[:300]})
-        return to_dict(row)
+        if not too_late:
+            row.status = "approved" if decision == "approve" else "rejected"
+            row.decided_by, row.decided_at, row.reason = actor_clean[:32], now, why[:500]
+            if row.status == "rejected":
+                _release_subject(s, row)
+            audit.append(s, actor_clean, f"approval.{row.status}", row.repository,
+                         {"approval_id": row.id, "kind": row.kind, "pin": row.pin[:16],
+                          "reason": why[:300]})
+        result = to_dict(row)
+    if too_late:  # raised after the commit: inside the session it would undo the expiry
+        raise ApprovalError(f"approval {approval_id} expired; NEXUS will ask again")
+    return result
 
 
 def _release_subject(s: Any, row: Approval) -> None:
@@ -662,9 +676,20 @@ def list_approvals(db: Database, status: str | None = None,
                    limit: int = 100) -> list[dict[str, Any]]:
     with db.session() as s:
         q = select(Approval).order_by(Approval.id.desc()).limit(limit)
-        if status:
+        now = datetime.now(UTC)
+        if status == "pending":
+            q = q.where(*approval_waiting(now))
+        elif status == "expired":
+            q = q.where(or_(Approval.status == "expired",
+                            and_(Approval.status == "pending", Approval.expires_at < now)))
+        elif status:
             q = q.where(Approval.status == status)
         return [to_dict(r) for r in s.scalars(q)]
+
+
+def pending_count(db: Database) -> int:
+    with db.session() as s:
+        return int(s.scalar(select(func.count(Approval.id)).where(*approval_waiting())) or 0)
 
 
 def get(db: Database, approval_id: int) -> dict[str, Any] | None:
