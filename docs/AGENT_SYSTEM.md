@@ -92,6 +92,9 @@ tasks. Nothing here needs a broker, and adding one would add a service to run an
 
 ## 5. Using it
 
+To ask an agent a question instead of giving it work, use the Chat page
+([AGENT_CHAT](AGENT_CHAT.md)). Chat creates no goal or task.
+
 ```powershell
 uv run nexus agents roles
 ```

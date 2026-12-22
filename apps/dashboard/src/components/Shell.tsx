@@ -16,12 +16,13 @@ import { relative } from "@/lib/time";
 import { IstClock } from "./IstClock";
 import { Stage } from "./scene/Stage";
 
-type Icon = "overview" | "alerts" | "repos" | "tasks" | "agents" | "memory" | "autonomy"
+type Icon = "overview" | "chat" | "alerts" | "repos" | "tasks" | "agents" | "memory" | "autonomy"
   | "projects" | "integrations" | "security";
 
 /** 18 px line glyphs, drawn on a 24-unit grid; decorative (the link text names the page). */
 const GLYPHS: Record<Icon, ReactNode> = {
   overview: <><circle cx="12" cy="12" r="8" /><path d="M12 12V7M12 12l3.5 2" /></>,
+  chat: <><path d="M5 5.5h14v10h-8l-4 3.5v-3.5H5z" /><path d="M8.5 9h7M8.5 12h4.5" /></>,
   alerts: <><path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15z" /><path d="M10 20.5h4" /></>,
   repos: <><path d="M5 5.5h9l5 5v8H5z" /><path d="M9 11h6M9 14.5h6" /></>,
   tasks: <><path d="M5 7h14M5 12h14M5 17h9" /><circle cx="18" cy="17" r="1.6" /></>,
@@ -38,6 +39,7 @@ const GLYPHS: Record<Icon, ReactNode> = {
 const NAV: { group: string; items: { href: string; label: string; icon: Icon }[] }[] = [
   { group: "Today", items: [
     { href: "/", label: "Overview", icon: "overview" },
+    { href: "/chat", label: "Chat", icon: "chat" },
     { href: "/notifications", label: "Notifications", icon: "alerts" },
   ] },
   { group: "Work", items: [

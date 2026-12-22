@@ -3,6 +3,14 @@
 All notable changes to NEXUS AI. Dates are commit dates (UTC). A readable summary for each
 release is in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## Unreleased: agent chat (2026-12-22)
+
+- New **Chat** page: ask the ten agents a question. NEXUS picks the agent and shows why, or you
+  choose one; conversations are stored and can be deleted ([AGENT_CHAT](docs/AGENT_CHAT.md)).
+- Chat only answers. A requested review or repair becomes a button that uses the normal, checked
+  way to start work. Answers continue during emergency STOP; actions stay blocked.
+- Anything about a private repository, and pasted code, is answered only by the local model.
+
 ## Unreleased: completion audit (2026-12-07)
 
 ### Added and fixed (2026-12-12)

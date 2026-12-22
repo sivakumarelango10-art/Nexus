@@ -76,6 +76,15 @@ See `docs/AGENT_SYSTEM.md`.
 
 See `docs/MEMORY_SYSTEM.md`.
 
+## 1d. Agent chat (implemented)
+
+| Table | Purpose |
+|---|---|
+| `chat_conversations` | title, `is_private` (once set, only the local model is used), created/updated |
+| `chat_messages` | conversation (deleted with it), role (`user`/`assistant`), agent, status (pending/done/cancelled/error), text (redacted), why that agent, linked records, model used, proposed work, question answered |
+
+Both are new tables created on start-up; no existing table changes. See `docs/AGENT_CHAT.md`.
+
 ## 2. Planned (by phase)
 
 | Phase | Tables |

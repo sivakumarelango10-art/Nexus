@@ -93,6 +93,9 @@ To prevent conflating internal workflow artifacts with user-facing conversations
   - `chat_messages` (`id`, `conversation_id`, `role` [`user`|`assistant`|`system`], `agent_role`, `status` [`streaming`|`done`|`cancelled`|`error`], `content`, `route_json`, `citations_json`, `model_info_json`, `reply_to_id`, `created_at`)
   - `chat_attachments` (`id`, `conversation_id`, `message_id`, `filename`, `safe_path`, `mime_type`, `size_bytes`, `sha256`, `scan_status`, `created_at`)
   - `chat_tool_executions` (`id`, `message_id`, `tool_name`, `status`, `summary`, `args_redacted_json`, `result_redacted_json`, `approval_id`, `started_at`, `finished_at`)
+  - *Built 2026-12-22, first part:* `chat_conversations` and `chat_messages`, with fewer columns
+    than sketched here ([DATA_MODEL §1d](DATA_MODEL.md)). Attachments, tool executions and token
+    streaming are not built. The tables are purely additive, so Alembic was not introduced for them.
 - **Research evidence (M5)**: `research_sources` & `research_claims` (URL, title, accessed_at, published_at, excerpt, claim, confidence, trust_tier, issue_link, conflict_group).
 - **Computer-control audit (M7)**: `computer_actions` (capability, target, confirmation_approval_id, status, stdout/stderr redacted refs, started_at, finished_at).
 - **Continuous learning (M8)**: `learning_episodes`, `learning_datasets`, `learning_eval_runs`, `model_registry` (see [CONTINUOUS_LEARNING.md](CONTINUOUS_LEARNING.md)).

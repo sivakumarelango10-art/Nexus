@@ -595,3 +595,44 @@ class MemoryEntry(Base):
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(default=utcnow)
     last_used_at: Mapped[datetime | None] = mapped_column(nullable=True)
+
+
+class ChatConversation(Base):
+    """One chat between the owner and the agents (docs/AGENT_CHAT.md). Kept until the owner
+    deletes it. `is_private` is sticky: once private repository details are part of the
+    conversation, every later answer in it comes from the local model."""
+
+    __tablename__ = "chat_conversations"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    title: Mapped[str] = mapped_column(String(120))
+    is_private: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow, index=True)
+
+
+class ChatMessage(Base):
+    """One question or answer. Text is redacted before storage; a question that contains a
+    credential is refused and never stored."""
+
+    __tablename__ = "chat_messages"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    conversation_id: Mapped[int] = mapped_column(
+        ForeignKey("chat_conversations.id", ondelete="CASCADE"), index=True)
+    role: Mapped[str] = mapped_column(String(16))  # user|assistant
+    agent_role: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    # pending|done|cancelled|error
+    status: Mapped[str] = mapped_column(String(16), default="done", index=True)
+    content: Mapped[str] = mapped_column(Text, default="")
+    # why this agent answers: {role, reason, confidence, method}
+    route: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    # stored records the answer was given: [{kind, label, href}]
+    sources: Mapped[list[Any]] = mapped_column(default=list)
+    # {provider, model, latency_ms, private} or {method: "facts"} when no model was used
+    model_info: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    # work the owner may start from this answer: {kind, repository}; never started by chat
+    proposal: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    reply_to_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    finished_at: Mapped[datetime | None] = mapped_column(nullable=True)

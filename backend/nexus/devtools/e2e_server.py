@@ -393,6 +393,27 @@ def _seed_agents(s: Any, now: datetime) -> None:
                     depends_on=[scan.id]))
 
 
+class FakeChatAI:
+    """E2E never calls a model: fixed answers, with a pause so the waiting state is visible. A
+    message containing "slowly" waits long enough to be stopped."""
+
+    async def generate(self, request: Any, repo: str | None = None) -> Any:
+        import asyncio
+
+        from nexus.ai.models import AIResponse
+
+        question = request.prompt.rsplit("Owner: ", 1)[-1]
+        if request.task == "chat_route":
+            return AIResponse('{"role": "research", "reason": "It asks for general facts."}',
+                              "groq", "e2e-model", "e2e", 5)
+        await asyncio.sleep(30 if "slowly" in question else 0.4)
+        text = ("Start with the failing case, then make it pass:\n\n- name what must not break\n"
+                "- keep it **small**\n\n```\nassert total == 3\n```\n"
+                "<img src=x onerror=alert(1)>")
+        local = request.privacy == "private"
+        return AIResponse(text, "ollama" if local else "groq", "e2e-model", "e2e", 1400)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8799)
@@ -460,7 +481,8 @@ def main() -> None:
             transport=httpx.MockTransport(handler))
 
     uvicorn.run(create_app(settings, db, health_interval_s=0, recovery_launcher=fake_recovery,
-                           worker_launcher=fake_worker, client_factory=fake_github),
+                           worker_launcher=fake_worker, client_factory=fake_github,
+                           chat_ai_factory=FakeChatAI),
                 host="127.0.0.1", port=args.port, log_level="warning")
 
 

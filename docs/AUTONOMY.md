@@ -38,7 +38,8 @@ For each repository and operation NEXUS takes the **strictest** of the following
 2. **Global operation overrides.** For example, "merge: always ask me".
 3. **Repository operation overrides.** These can only tighten; `allow` means "as the mode allows".
 4. **Hard rules**, which no setting can loosen:
-   - The emergency stop denies every operation except read-only scanning.
+   - The emergency stop denies every operation except read-only scanning. Chat answers are not an
+     operation and continue; they follow `ai_analysis` with STOP left out ([AGENT_CHAT §4](AGENT_CHAT.md)).
    - Only the private fixture and repositories in `NEXUS_WRITE_ALLOWLIST` are ever written to. For any other repository, `open_pr` and `merge` are `deny`.
    - A real repository is never merged without a person's approval, so `merge` is at most `approval` for anything except the fixture.
    - A new repository is never created without a person's approval, except the fixture.

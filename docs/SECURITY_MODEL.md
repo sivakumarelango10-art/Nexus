@@ -69,6 +69,11 @@ no Docker socket, no host credential mounts, wall-clock timeout, container remov
 Creating `F:\Nexus\data\STOP` halts the scheduler before the next side effect; running jobs roll back
 to their last checkpoint. A dashboard button (Phase 8) writes the same file.
 
+STOP pauses actions, not answers: agent chat may still answer while it is on (owner decision,
+2026-12-22). Chat has no way to act. Its text is untrusted input to a model whose output is only
+ever displayed, private repositories are discussed only with the local model, and work proposed in
+chat starts through the normal, checked endpoint (`docs/AGENT_CHAT.md`).
+
 ### Kill switch and autonomy modes
 
 `nexus autonomy kill` (or the Autonomy page) engages the stop, drops the global autonomy limit to

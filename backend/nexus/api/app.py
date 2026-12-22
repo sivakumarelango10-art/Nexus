@@ -22,6 +22,8 @@ from sqlalchemy import or_, select
 
 from nexus import __version__, audit
 from nexus.agents.workflows import agents_overview, goal_detail
+from nexus.api.routes.chat import chat_router
+from nexus.chat import ChatService
 from nexus.config import Settings
 from nexus.db.models import (
     Approval,
@@ -275,11 +277,12 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
                client_factory: ClientFactory = default_client_factory,
                health_interval_s: float = 300,
                recovery_launcher: Callable[[Settings], int] | None = None,
-               worker_launcher: Callable[[Settings, Database], int | None] | None = None
-               ) -> FastAPI:
+               worker_launcher: Callable[[Settings, Database], int | None] | None = None,
+               chat_ai_factory: Callable[[], Any] | None = None) -> FastAPI:
     settings = settings or Settings.load()
     database = db or Database(settings.database_url)
     discovery_lock = asyncio.Lock()
+    chat = ChatService(settings, database, chat_ai_factory)
 
     async def health_loop() -> None:
         """Startup + periodic: detect missed/interrupted cycles and stalled jobs, retry
@@ -314,6 +317,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
         database.create_all()
         task = asyncio.create_task(health_loop()) if health_interval_s > 0 else None
         yield
+        await chat.shutdown()
         if task is not None:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -461,6 +465,8 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
             raise HTTPException(503, "control endpoints are disabled: set NEXUS_API_TOKEN")
         if not token or not hmac.compare_digest(token.encode(), expected.encode()):
             raise HTTPException(401, "missing or invalid X-Nexus-Token")
+
+    app.include_router(chat_router(chat, require_token))
 
     @app.post("/api/findings/{finding_id}/triage")
     def triage(finding_id: int, body: TriageIn,

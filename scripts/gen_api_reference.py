@@ -24,7 +24,8 @@ The local API is served by `uv run nexus serve` on `http://127.0.0.1:8765` (`NEX
 `NEXUS_API_PORT`). The dashboard proxies to it from its own server, so the browser never holds
 the token.
 
-- **Read endpoints (`GET`)** are open on loopback and return JSON.
+- **Read endpoints (`GET`)** are open on loopback and return JSON, except those marked **token**
+  (chat conversations).
 - **Every `POST` changes state** and needs `X-Nexus-Token: <NEXUS_API_TOKEN>`. Without a
   configured token these endpoints answer 503; with a wrong one, 401
   ([APPROVAL_AND_SECURITY §6](APPROVAL_AND_SECURITY.md)).
@@ -69,6 +70,15 @@ NOTES = {
     "GET /api/agents/goals/{goal_id}": "One goal with its tasks and messages.",
     "POST /api/agents/goals": "Start a review or repair goal for a repository.",
     "POST /api/agents/goals/{goal_id}/cancel": "Cancel a goal (reason required).",
+    "GET /api/chat/conversations": "Chat conversations, most recently used first.",
+    "GET /api/chat/conversations/{conversation_id}": "One conversation with its messages.",
+    "POST /api/chat/messages": ("Ask a question; the answer is written in the background. 409 "
+                                "while the conversation still has an unfinished answer, 422 when "
+                                "the text looks like it contains a secret, 429 when three "
+                                "answers are being written. Never starts work."),
+    "POST /api/chat/messages/{reply_id}/cancel": "Stop an answer that is being written.",
+    "POST /api/chat/conversations/{conversation_id}/delete": ("Delete a conversation and its "
+                                                              "messages."),
     "GET /api/fleet": "Scan freshness of every repository over the last `days`.",
     "GET /api/memory": "Search or list long-term memory.",
     "POST /api/memory": "Add an instruction or note. Text containing a secret is refused.",
@@ -93,8 +103,9 @@ GROUPS = [
                                           "/api/findings", "/api/fleet")),
     ("Jobs, repairs and cycles", ("/api/jobs", "/api/repairs", "/api/cycles", "/api/control")),
     ("Autonomy and approvals", ("/api/autonomy", "/api/approvals", "/api/policy")),
-    ("Agents and memory", ("/api/agents", "/api/memory")),
-    ("AI, projects and notifications", ("/api/ai", "/api/ideas", "/api/notifications")),
+    ("Agents and memory", ("/api/agents", "/api/chat", "/api/memory")),
+    ("AI, projects and notifications", ("/api/ai", "/api/ideas", "/api/integrations",
+                                       "/api/notifications")),
     ("Audit", ("/api/audit",)),
 ]
 
@@ -139,7 +150,9 @@ def render(spec: dict[str, Any]) -> str:
         out.append(f"\n## {title}\n")
         for path, method, op in group:
             seen.add((path, method))
-            auth = " — **token**" if method == "post" else ""
+            token = method == "post" or any(
+                p["name"].lower() == "x-nexus-token" for p in op.get("parameters", []))
+            auth = " — **token**" if token else ""
             out.append(f"### `{method.upper()} {path}`{auth}\n")
             desc = (op.get("description") or NOTES.get(f"{method.upper()} {path}")
                     or op.get("summary") or "").strip()
