@@ -363,8 +363,9 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
 
     @app.get("/api/diagnostics")
     def diagnostics(probe: bool = Query(default=False)) -> dict[str, Any]:
-        """The `nexus doctor` report. Without `probe` it reads the database and files only;
-        with it, it also asks Docker, Ollama and Windows Task Scheduler (a few seconds)."""
+        """The `nexus doctor` report. Without `probe` it reads the database, files and the
+        number of stored AI keys; with it, it also asks Docker, Ollama and Windows Task
+        Scheduler (a few seconds)."""
         from nexus.ops.diagnostics import collect
 
         return collect(settings, database, probe=probe)
