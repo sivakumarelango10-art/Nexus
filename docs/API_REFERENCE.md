@@ -4,7 +4,8 @@ The local API is served by `uv run nexus serve` on `http://127.0.0.1:8765` (`NEX
 `NEXUS_API_PORT`). The dashboard proxies to it from its own server, so the browser never holds
 the token.
 
-- **Read endpoints (`GET`)** are open on loopback and return JSON.
+- **Read endpoints (`GET`)** are open on loopback and return JSON, except those marked **token**
+  (chat conversations).
 - **Every `POST` changes state** and needs `X-Nexus-Token: <NEXUS_API_TOKEN>`. Without a
   configured token these endpoints answer 503; with a wrong one, 401
   ([APPROVAL_AND_SECURITY §6](APPROVAL_AND_SECURITY.md)).
@@ -240,6 +241,39 @@ Audit entries for policy changes and approval decisions.
 
 ## Agents and memory
 
+### `GET /api/chat/conversations` — **token**
+
+Chat conversations, most recently used first.
+
+- Query:
+  - `limit`: integer (optional)
+
+### `GET /api/chat/conversations/{conversation_id}` — **token**
+
+One conversation with its messages.
+
+
+### `POST /api/chat/messages` — **token**
+
+Ask a question; the answer is written in the background. 409 while the conversation still has an unfinished answer, 422 when the text looks like it contains a secret, 429 when three answers are being written. Never starts work.
+
+- Body (JSON):
+  - `text`: string
+  - `conversation_id`: integer | null (optional)
+  - `agent`: string | null (optional)
+  - `repository`: string | null (optional)
+  - `keep_local`: boolean (optional)
+
+### `POST /api/chat/messages/{reply_id}/cancel` — **token**
+
+Stop an answer that is being written.
+
+
+### `POST /api/chat/conversations/{conversation_id}/delete` — **token**
+
+Delete a conversation and its messages.
+
+
 ### `GET /api/agents`
 
 Agent roles and goals overview.
@@ -350,6 +384,16 @@ Send a test alert through every enabled channel.
 
 - Query:
   - `severity`: string (optional)
+
+### `GET /api/integrations`
+
+Status of every integration from the database and files; never a secret value.
+
+
+### `POST /api/integrations/{target}/test` — **token**
+
+A real connection test with an audit receipt. GitHub: `/rate_limit` + `/user` (read-only, free). AI: a fresh provider health pass. Platform: live doctor probes.
+
 
 
 ## Audit

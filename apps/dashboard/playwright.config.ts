@@ -1,7 +1,8 @@
 import { defineConfig, devices } from "@playwright/test";
 
-const API_PORT = 8799;
-const WEB_PORT = 3100;
+// Two runs at once (another worktree, or spec files split up) each need their own pair of ports.
+const API_PORT = Number(process.env.NEXUS_E2E_API_PORT ?? 8799);
+const WEB_PORT = Number(process.env.NEXUS_E2E_WEB_PORT ?? 3100);
 
 export default defineConfig({
   testDir: "./e2e",

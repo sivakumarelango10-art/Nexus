@@ -41,7 +41,8 @@ scripts\windows\register_startup_task.ps1
 Remove it with `-Unregister`.
 
 The Playwright suite builds into `apps/dashboard/.next-e2e` and runs on its own ports (API 8799,
-web 3100), so it can run while the real dashboard serves `.next`.
+web 3100), so it can run while the real dashboard serves `.next`. `NEXUS_E2E_API_PORT` and
+`NEXUS_E2E_WEB_PORT` change the ports, for example to run two test files side by side.
 
 ## 3. Network exposure
 

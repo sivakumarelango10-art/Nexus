@@ -449,6 +449,20 @@ class AutonomyPolicy:
                 func.lower(Repository.full_name) == key)).first()
             return self._evaluate(key, g, row, repo)
 
+    def chat_analysis_allowed(self, full_name: str) -> bool:
+        """May a chat answer discuss this repository's records with an AI model?
+
+        The owner's `ai_analysis` setting decides, exactly as for the agents, with one difference:
+        emergency STOP does not count, because STOP pauses actions and an answer is not one.
+        Used for chat answers only; everything that acts goes through `require`."""
+        with self.db.session() as s:
+            g = {**self.global_settings(s), "stop": False}
+            key = full_name.strip().lower()
+            row = s.get(RepositoryPolicy, key)
+            repo = s.scalars(select(Repository).where(
+                func.lower(Repository.full_name) == key)).first()
+            return self._evaluate(key, g, row, repo).permission("ai_analysis") == "allow"
+
     def effective_all(self) -> list[EffectivePolicy]:
         with self.db.session() as s:
             g = self.global_settings(s)
