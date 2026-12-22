@@ -40,7 +40,7 @@ _PYTHON_SAYS = frozenset(word for line in (
     "few values expected at least most sequence empty value local variable referenced before",
     "assignment name defined module concatenate convert string float comparison supported",
     "between instances maximum recursion depth exceeded dictionary changed size during",
-    "iteration serializable codec decode encode byte position character input should valid",
+    "iteration s serializable codec decode encode byte position character input should valid",
 ) for word in line.split())
 
 

@@ -17,7 +17,7 @@ import { IstClock } from "./IstClock";
 import { Stage } from "./scene/Stage";
 
 type Icon = "overview" | "chat" | "alerts" | "repos" | "tasks" | "agents" | "memory" | "autonomy"
-  | "projects" | "integrations" | "security";
+  | "projects" | "integrations" | "updates" | "security";
 
 /** 18 px line glyphs, drawn on a 24-unit grid; decorative (the link text names the page). */
 const GLYPHS: Record<Icon, ReactNode> = {
@@ -33,6 +33,7 @@ const GLYPHS: Record<Icon, ReactNode> = {
     <path d="M9 12l2 2 4-4" /></>,
   projects: <><path d="M12 4v16M4 12h16" /><circle cx="12" cy="12" r="8" /></>,
   integrations: <><path d="M9 7V4M15 7V4M7 7h10v4a5 5 0 0 1-10 0z" /><path d="M12 16v4" /></>,
+  updates: <><path d="M19 12a7 7 0 1 1-2.2-5.1" /><path d="M19 4v4h-4" /></>,
   security: <><rect x="5.5" y="10.5" width="13" height="9" rx="2" /><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5" /></>,
 };
 
@@ -52,6 +53,7 @@ const NAV: { group: string; items: { href: string; label: string; icon: Icon }[]
     { href: "/autonomy", label: "Autonomy & approvals", icon: "autonomy" },
     { href: "/memory", label: "Memory", icon: "memory" },
     { href: "/integrations", label: "Integrations", icon: "integrations" },
+    { href: "/updates", label: "Updates & self-repair", icon: "updates" },
     { href: "/security", label: "Security & audit", icon: "security" },
   ] },
 ];

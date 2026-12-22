@@ -151,7 +151,7 @@ test("phone: every page can be reached from the menu without sideways scrolling"
   const menu = nav.getByRole("button", { name: /^Menu/ });
   await menu.click();
   const links = nav.getByRole("link");
-  await expect(links).toHaveCount(11);
+  await expect(links).toHaveCount(12);
   for (const box of await links.evaluateAll((els) => els.map((el) => {
     const r = el.getBoundingClientRect();
     return { name: el.textContent, left: r.left, right: r.right, height: Math.round(r.height * 10) / 10 };

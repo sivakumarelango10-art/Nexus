@@ -276,7 +276,7 @@ a.kpi:hover { text-decoration: none; background: rgba(143, 166, 255, 0.06); bord
 .pill-running, .pill-pr_opened, .pill-branch_pushed, .pill-verifying, .pill-generating, .pill-active_development,
 .pill-proposed, .pill-instruction, .pill-decision { color: var(--accent-2); border-color: rgba(56, 189, 248, 0.4); }
 .pill-failed, .pill-broken, .pill-unreachable, .pill-stopped, .pill-confirmed, .pill-blocked,
-.pill-failed_fix, .pill-fail {
+.pill-failed_fix, .pill-fail, .pill-rollback_failed, .pill-not_fixed {
   color: var(--bad); border-color: rgba(248, 113, 113, 0.4); }
 .pill-queued, .pill-probable, .pill-rolled_back, .pill-experimental, .pill-bug, .pill-warn { color: var(--warn);
   border-color: rgba(245, 158, 11, 0.4); }
@@ -338,6 +338,7 @@ a.kpi:hover { text-decoration: none; background: rgba(143, 166, 255, 0.06); bord
 .link-btn { font: inherit; color: var(--text); background: none; border: 0; padding: 0;
   cursor: pointer; text-align: left; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .link-btn:hover { color: var(--accent); }
+.link-btn:disabled { color: var(--muted); cursor: not-allowed; }
 .tag { margin-left: 8px; font-size: 11px; color: var(--muted); border: 1px solid var(--line);
   padding: 1px 6px; border-radius: 6px; }
 .search { font: inherit; background: var(--bg-2); color: var(--text); border: 1px solid var(--line-2);
@@ -385,7 +386,7 @@ a.bar-row:hover .bar-label { color: var(--accent); }
 .check-grid { list-style: none; margin: 8px 0 0; padding: 0; display: grid;
   grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 4px 12px; font-size: 12px; }
 .check-grid li { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-.pill-clean, .pill-passed { color: var(--good); border-color: rgba(52, 211, 153, 0.4); }
+.pill-clean, .pill-passed, .pill-installed, .pill-fixed { color: var(--good); border-color: rgba(52, 211, 153, 0.4); }
 .pill-partial, .pill-findings, .pill-timed_out, .pill-skipped, .pill-cloning, .pill-installing,
 .pill-scanning { color: var(--warn); border-color: rgba(245, 158, 11, 0.4); }
 .pill-not_applicable, .pill-empty { color: var(--muted); }
@@ -522,7 +523,8 @@ h3.sub { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; col
   margin: 12px 0 6px; }
 .span-all { grid-column: 1 / -1; font-size: 12px; margin: 0; }
 .btn.danger { border-color: rgba(248, 113, 113, 0.5); color: #fecaca; }
-.pill-working, .pill-planned, .pill-ready, .pill-waiting { color: var(--accent);
+.pill-working, .pill-planned, .pill-ready, .pill-waiting, .pill-preparing, .pill-switching,
+.pill-prepared { color: var(--accent);
   border-color: rgba(143, 166, 255, 0.4); }
 
 /* ------------------------------------------------------------------ memory */
@@ -531,6 +533,10 @@ h3.sub { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; col
 .memory-search select { font: inherit; font-size: 13px; color: var(--text); background: var(--bg-2);
   border: 1px solid var(--line-2); border-radius: 8px; padding: 6px 8px; }
 .memory-list { display: grid; gap: 0; }
+.disclosure { margin: 10px 0; font-size: 13px; }
+.disclosure summary { cursor: pointer; }
+.disclosure ul { margin: 8px 0 0; padding-left: 20px; }
+.disclosure .task-chain, .disclosure .diff { margin-top: 8px; }
 .memory-entry { border-bottom: 1px solid var(--line); padding: 10px 0; display: grid; gap: 4px;
   min-width: 0; }
 .memory-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 13px; }

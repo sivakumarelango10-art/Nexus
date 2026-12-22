@@ -2,7 +2,7 @@ import { test as base, expect, type Page } from "@playwright/test";
 
 export const API = `http://127.0.0.1:${process.env.NEXUS_E2E_API_PORT ?? 8799}`;
 export const ROUTES = ["/", "/repositories", "/tasks", "/agents", "/chat", "/memory", "/autonomy", "/projects", "/integrations",
-  "/security", "/notifications"];
+  "/updates",  "/security", "/notifications"];
 
 /** Gate 1: every console error / uncaught exception fails the test (unless explicitly allowed). */
 export const test = base.extend<{ consoleErrors: string[]; allowErrors: RegExp | null }>({
