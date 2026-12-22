@@ -82,7 +82,7 @@ function StartGoal({ onDone }: { onDone: (msg: string) => void }) {
       {repos.status === "error" ? <p className="field-error span-all" role="alert">
         {`Repositories did not load: ${repos.error}`}</p> : null}
       <ReasonField label="Reason for the goal" value={reason} onChange={setReason} />
-      <button type="button" className="btn" disabled={busy || !repository
+      <button type="button" className="btn btn-primary" disabled={busy || !repository
         || !hasReason(reason)} onClick={submit}>Start goal</button>
       <p className="muted span-all">Repairs follow the autonomy policy: real repositories get
         local proposals or approval requests, never unapproved writes.</p>

@@ -102,7 +102,7 @@ function GlobalForm({ data, onDone }: { data: AutonomyOverview; onDone: (msg: st
       </div>
       <div className="triage-form">
         <ReasonField value={reason} onChange={setReason} />
-        <button type="button" className="btn btn-sm" onClick={save}
+        <button type="button" className="btn btn-sm btn-primary" onClick={save}
           disabled={busy || !changed || !hasReason(reason)}>Save</button>
       </div>
       <Unsaved show={changed} onDiscard={discard} />
@@ -384,7 +384,7 @@ function PolicyEditor({ policy, data, onDone }: {
           ? "authorised" : "not authorised (not in NEXUS_WRITE_ALLOWLIST)"}.`}</p>
       <div className="triage-form">
         <ReasonField value={reason} onChange={setReason} />
-        <button type="button" className="btn btn-sm" onClick={save}
+        <button type="button" className="btn btn-sm btn-primary" onClick={save}
           disabled={busy || !limitsOk || !hasReason(reason)}>Save</button>
         <button type="button" className="btn btn-sm" onClick={reset}
           disabled={busy || !stored || !hasReason(reason)}>Reset to defaults</button>

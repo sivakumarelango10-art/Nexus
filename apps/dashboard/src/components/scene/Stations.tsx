@@ -9,8 +9,8 @@ import { STATIONS, type Station, type StationActivity } from "@/lib/scene-map";
 /* Every station animates only from real activity (MOTION_VFX_STANDARD §1): at rest it is still
  * and dim; with work running it moves, faster and brighter with the real count. */
 
-const ALERT = "#f59e0b";
-const STOP = "#ef4444";
+const ALERT = "#ffb020";
+const STOP = "#ff4d4d";
 const ease = (delta: number, rate: number) => 1 - Math.exp(-delta * rate);
 
 /* ------------------------------------------------------------------ holographic screen */
@@ -93,8 +93,8 @@ function StatusRing({ color, activity, highlight, radius = 0.95 }: {
   );
 }
 
-const DARK = { color: "#1a2436", metalness: 0.7, roughness: 0.34 } as const;
-const PANEL = { color: "#34465f", metalness: 0.6, roughness: 0.36 } as const;
+const DARK = { color: "#1f1f1f", metalness: 0.7, roughness: 0.34 } as const;
+const PANEL = { color: "#454545", metalness: 0.6, roughness: 0.36 } as const;
 
 function Glow({ color, activity, base = 1.2, boost = 2.4, children }: {
   color: string; activity: StationActivity; base?: number; boost?: number;
@@ -113,7 +113,7 @@ function Glow({ color, activity, base = 1.2, boost = 2.4, children }: {
   return (
     <mesh>
       {children}
-      <meshStandardMaterial ref={ref} color="#0a0f18" emissive={color} emissiveIntensity={base}
+      <meshStandardMaterial ref={ref} color="#0c0c0c" emissive={color} emissiveIntensity={base}
         toneMapped={false} metalness={0.2} roughness={0.4} />
     </mesh>
   );
@@ -151,7 +151,7 @@ function Core({ color, activity, reduced }: StationProps) {
         </Glow>
         <mesh ref={outer} rotation={[Math.PI / 2.4, 0, 0]}>
           <torusGeometry args={[0.52, 0.018, 12, 96]} />
-          <meshStandardMaterial color="#9fb3cf" metalness={1} roughness={0.2} />
+          <meshStandardMaterial color="#c4c4c4" metalness={1} roughness={0.2} />
         </mesh>
         <mesh ref={inner} rotation={[Math.PI / 1.7, 0.4, 0]}>
           <torusGeometry args={[0.4, 0.012, 12, 96]} />
@@ -216,7 +216,7 @@ function Scanner({ color, activity, reduced, highlight }: StationProps) {
         <group rotation={[0.55, 0, 0]}>
           <mesh position={[0, 0.42, 0]}>
             <sphereGeometry args={[0.5, 40, 12, 0, Math.PI * 2, Math.PI * 0.72, Math.PI * 0.28]} />
-            <meshStandardMaterial color="#b8c6d8" metalness={0.55} roughness={0.3}
+            <meshStandardMaterial color="#cfcfcf" metalness={0.55} roughness={0.3}
               side={THREE.DoubleSide} />
           </mesh>
           <mesh position={[0, 0.098, 0]} rotation={[Math.PI / 2, 0, 0]}>
@@ -300,24 +300,24 @@ function Forge({ color, activity, reduced, highlight }: StationProps) {
       <group position={[-0.5, 0.77, 0]}>
         <mesh castShadow>
           <cylinderGeometry args={[0.09, 0.11, 0.1, 16]} />
-          <meshStandardMaterial color="#9fb3cf" metalness={1} roughness={0.25} />
+          <meshStandardMaterial color="#c4c4c4" metalness={1} roughness={0.25} />
         </mesh>
         <group ref={shoulder} rotation={[0, 0, -0.2]}>
           <mesh position={[0.22, 0.05, 0]} castShadow>
             <boxGeometry args={[0.44, 0.07, 0.08]} />
-            <meshStandardMaterial color="#c7d2e2" metalness={0.7} roughness={0.3} />
+            <meshStandardMaterial color="#dadada" metalness={0.7} roughness={0.3} />
           </mesh>
           <group ref={elbow} position={[0.44, 0.05, 0]} rotation={[0, 0, 0.9]}>
             <mesh position={[0.17, 0, 0]} castShadow>
               <boxGeometry args={[0.34, 0.05, 0.06]} />
-              <meshStandardMaterial color="#c7d2e2" metalness={0.7} roughness={0.3} />
+              <meshStandardMaterial color="#dadada" metalness={0.7} roughness={0.3} />
             </mesh>
             <group position={[0.34, 0, 0]}>
               <Glow color={ALERT} activity={activity} base={1} boost={3}>
                 <coneGeometry args={[0.03, 0.08, 12]} />
               </Glow>
               <points ref={sparks} geometry={sparkGeo} visible={false}>
-                <pointsMaterial color="#fcd34d" size={0.025} toneMapped={false} transparent
+                <pointsMaterial color="#ffffff" size={0.025} toneMapped={false} transparent
                   depthWrite={false} blending={THREE.AdditiveBlending} />
               </points>
             </group>
@@ -384,7 +384,7 @@ function Gate({ color, activity, reduced, pending }: StationProps & { pending: n
       {[0, 1, 2, 3, 4].map((i) => (
         <mesh key={i} position={[-0.4 + i * 0.2, 2.38, 0.18]}>
           <sphereGeometry args={[0.035, 16, 12]} />
-          <meshBasicMaterial color={i < tokens ? ALERT : "#1e293b"} toneMapped={false} />
+          <meshBasicMaterial color={i < tokens ? ALERT : "#2a2a2a"} toneMapped={false} />
         </mesh>
       ))}
     </group>
