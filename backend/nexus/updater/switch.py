@@ -86,6 +86,8 @@ def answers(url: str, timeout_s: float = 5.0) -> bool:
 
 def _windows_process(pid: int) -> tuple[bool, int | None]:
     """(is it running, when it started as Windows counts time)."""
+    if sys.platform != "win32":
+        return False, None
     import ctypes
     from ctypes import wintypes
 
