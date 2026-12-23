@@ -82,7 +82,7 @@ See `docs/MEMORY_SYSTEM.md`.
 |---|---|
 | `chat_conversations` | title, `is_private` (once set, only the local model is used), created/updated |
 | `chat_messages` | conversation (deleted with it), role (`user`/`assistant`), agent, status (pending/done/cancelled/error), text (redacted), why that agent, linked records and web sources (number, title, address, kind, date, excerpt read, whether the answer cites it), model used, proposed work, question answered |
-| `self_updates` | one attempt to install a newer NEXUS: from and to commit, status, steps with times, error, who asked, process id |
+| `self_updates` | one attempt to install a newer NEXUS: from and to commit, status, steps with times, error, who asked, process id and its start time |
 | `self_problems` | one kind of crash in NEXUS's own code: exception, place, redacted message, count, first and last time, repair goal, dismissal with reason |
 
 Both are new tables created on start-up; no existing table changes. See `docs/AGENT_CHAT.md`.

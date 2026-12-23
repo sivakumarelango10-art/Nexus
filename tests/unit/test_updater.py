@@ -35,6 +35,7 @@ from nexus.updater import UpdateError, Updater, service, switch
 from nexus.updater.recipe import Command, Recipe, Service, staged_env, windows_recipe
 
 pytestmark = pytest.mark.anyio
+windows = pytest.mark.skipif(sys.platform != "win32", reason="needs Windows")
 
 # What the fake NEXUS consists of. `break.txt` in a version names the step it fails.
 TOOL = """
@@ -198,6 +199,7 @@ def nexus(tmp_path: Path) -> Iterator[Installation]:
 
 def github(it: Installation, *, status: str = "ahead", signed: bool = True,
            checks: list[tuple[str, str, str | None]] | None = None,
+           required: tuple[str, ...] = ("backend", "dashboard"),
            calls: list[str] | None = None) -> Callable[[Settings], GitHubClient]:
     runs = checks if checks is not None else [("backend", "completed", "success"),
                                               ("dashboard", "completed", "success")]
@@ -211,6 +213,8 @@ def github(it: Installation, *, status: str = "ahead", signed: bool = True,
         if path.endswith("/check-runs"):
             body = {"total_count": len(runs), "check_runs": [
                 {"name": n, "status": s, "conclusion": c} for n, s, c in runs]}
+        elif "/branches/" in path:
+            body = {"protection": {"required_status_checks": {"contexts": list(required)}}}
         elif "/compare/" in path:
             body = {"status": status, "ahead_by": 1, "commits": [
                 {"sha": it.new, "parents": [{}], "commit": {"message": "new version\n\nbody"}}]}
@@ -494,7 +498,14 @@ async def test_stop_during_the_switch_goes_back(nexus: Installation, updater: Up
     ({"signed": False}, "blocked", "no signature"),
     ({"status": "diverged"}, "blocked", "not on GitHub"),
     ({"checks": []}, "blocked", "no complete list"),
-    ({"checks": [("a", "completed", "skipped")]}, "blocked", "no test passed"),
+    ({"checks": [("backend", "completed", "skipped"), ("dashboard", "completed", "success")]},
+     "blocked", "required test did not run for it (backend)"),
+    # the moments after a merge: a quick check of another app is done, the tests are not there yet
+    ({"checks": [("GitGuardian", "completed", "success")]}, "waiting",
+     "not started all of its tests yet (backend, dashboard)"),
+    ({"checks": [("GitGuardian", "completed", "success"), ("backend", "completed", "success")]},
+     "waiting", "(dashboard)"),
+    ({"required": ()}, "blocked", "requires no tests"),
     ({"checks": [("a", "completed", "failure"), ("b", "queued", None)]}, "blocked", "failed"),
     ({"checks": [("a", "completed", "success"), ("b", "in_progress", None)]}, "waiting",
      "still running"),
@@ -617,6 +628,63 @@ async def test_an_update_process_that_died_is_closed(nexus: Installation, update
     assert row(nexus, update_id).status == "failed"
 
 
+@windows
+async def test_a_reused_process_number_is_not_the_update_process(
+        nexus: Installation, updater: Updater) -> None:
+    """After a restart another program may have the number of the updater or the switcher."""
+    pid, started = os.getpid(), switch.pid_started(os.getpid())
+    assert started is not None
+    assert switch.pid_running(pid) and switch.pid_running(pid, started)
+    assert not switch.pid_running(pid, started - 1)
+
+    nexus.release()
+    await updater.check()
+    update_id = updater.start(nexus.new, requested_by="test")
+    assert updater.settle() == []
+    with nexus.db.session() as s:
+        s.get_one(SelfUpdate, update_id).pid_started = started - 1
+    assert updater.settle() == [update_id]
+    assert row(nexus, update_id).status == "failed"
+
+
+@windows
+async def test_a_power_cut_is_recovered_when_the_switchers_number_was_reused(
+        nexus: Installation, updater: Updater) -> None:
+    update_id = staged(nexus, updater)
+    first = switcher(nexus, updater, update_id)
+    other = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+    try:
+        started = switch.pid_started(other.pid)
+        assert started is not None
+        first.stop_services()
+        first.copy_database()
+        first.set_old_aside()
+        first.state.update(changed=True, pid=other.pid, pid_started=started)
+        first.save()
+        switch.write_whole(first.marker, {"pid": other.pid, "pid_started": started})
+        assert switcher(nexus, updater, update_id).recover() == 3  # it is really still working
+        first.state["pid_started"] = started - 1
+        first.save()
+        assert switcher(nexus, updater, update_id).recover() == 1
+    finally:
+        other.communicate(b"\n")
+    nexus.assert_old()
+
+
+def test_a_file_cut_off_while_it_is_written_leaves_the_old_one(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "UPDATING"
+    switch.write_whole(path, {"pid": 1})
+
+    def cut(_fd: int) -> None:
+        raise OSError("power cut")
+
+    monkeypatch.setattr(os, "fsync", cut)
+    with pytest.raises(OSError, match="power cut"):
+        switch.write_whole(path, {"pid": 2})
+    assert json.loads(path.read_text(encoding="utf-8")) == {"pid": 1}
+
+
 # ------------------------------------------------------------------ commands and scripts
 
 def test_the_tested_copy_gets_no_settings_or_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -636,7 +704,6 @@ def test_the_switcher_uses_only_the_standard_library() -> None:
     assert imported <= set(sys.stdlib_module_names) | {"__future__"}
 
 
-windows = pytest.mark.skipif(sys.platform != "win32", reason="Windows scripts")
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts" / "windows"
 
 
@@ -689,12 +756,21 @@ def test_start_script_leaves_a_running_update_alone_and_recovers_a_cut_off_one(
     out = powershell("start_nexus.ps1", "-Root", str(nexus.root), "-NoBrowser")
     assert out.returncode == 0 and "update_in_progress" in out.stdout and not seen.exists()
 
+    started = switch.pid_started(os.getpid())
+    assert started is not None
+    marker.write_text(json.dumps({**info, "pid_started": started}))
+    out = powershell("start_nexus.ps1", "-Root", str(nexus.root), "-NoBrowser")
+    assert out.returncode == 0 and "update_in_progress" in out.stdout and not seen.exists()
+
     dead = subprocess.Popen([sys.executable, "-c", ""])
     dead.wait()
-    marker.write_text(json.dumps({**info, "pid": dead.pid}))
-    out = powershell("start_nexus.ps1", "-Root", str(nexus.root), "-NoBrowser")
-    assert out.returncode == 0, out.stderr
-    assert "update_recovered" in out.stdout and seen.read_text() == "--recover"
+    # the second: a program that got the number of the updater after a restart
+    for gone in ({"pid": dead.pid}, {"pid_started": started - 1}):
+        marker.write_text(json.dumps({**info, **gone}))
+        out = powershell("start_nexus.ps1", "-Root", str(nexus.root), "-NoBrowser")
+        assert out.returncode == 0, out.stderr
+        assert "update_recovered" in out.stdout and seen.read_text() == "--recover"
+        seen.unlink()
 
 
 @windows

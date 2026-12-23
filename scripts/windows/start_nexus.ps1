@@ -89,7 +89,8 @@ if (-not $Updating -and (Test-Path -LiteralPath $marker)) {
     $update = $null
     try { $update = [System.IO.File]::ReadAllText($marker) | ConvertFrom-Json } catch { }
     if ($null -eq $update) { throw "$marker cannot be read; see docs/SELF_CARE.md." }
-    if (Get-Process -Id $update.pid -ErrorAction SilentlyContinue) {
+    . (Join-Path $PSScriptRoot "update_marker.ps1")
+    if (Test-NexusUpdaterRunning $update) {
         Write-Output '{"status": "update_in_progress"}'
         exit 0
     }

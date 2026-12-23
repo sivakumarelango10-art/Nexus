@@ -84,7 +84,40 @@ def answers(url: str, timeout_s: float = 5.0) -> bool:
         return False
 
 
-def pid_running(pid: int) -> bool:
+def _windows_process(pid: int) -> tuple[bool, int | None]:
+    """(is it running, when it started as Windows counts time)."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE,
+                                         *[ctypes.POINTER(wintypes.FILETIME)] * 4]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel32.OpenProcess(0x1000, False, pid)  # query limited information
+    if not handle:
+        return False, None
+    try:
+        code = wintypes.DWORD()
+        running = bool(kernel32.GetExitCodeProcess(handle, ctypes.byref(code))) and (
+            code.value == 259)  # STILL_ACTIVE
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if not kernel32.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+            return running, None
+        return running, times[0].dwHighDateTime << 32 | times[0].dwLowDateTime
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def pid_started(pid: int) -> int | None:
+    """When a process started. With its number this names one process for good: Windows gives the
+    number of an ended process to a new one, above all after a restart. None where unknown."""
+    return _windows_process(pid)[1] if sys.platform == "win32" else None
+
+
+def pid_running(pid: int, started: int | None = None) -> bool:
+    """Is this process running, and is it still the one that started at ``started``?"""
     if sys.platform != "win32":
         try:
             os.kill(pid, 0)
@@ -93,16 +126,19 @@ def pid_running(pid: int) -> bool:
         except PermissionError:
             return True
         return True
-    import ctypes
+    running, seen = _windows_process(pid)
+    return running and (started is None or seen == started)
 
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    handle = kernel32.OpenProcess(0x1000, False, pid)  # query limited information
-    if not handle:
-        return False
-    code = ctypes.c_ulong()
-    ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
-    kernel32.CloseHandle(handle)
-    return bool(ok) and code.value == 259  # STILL_ACTIVE
+
+def write_whole(path: Path, data: dict[str, Any]) -> None:
+    """Write a file that is complete or absent, also when the power fails while it is written.
+    A half-written marker or journal would keep NEXUS from starting."""
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("w", encoding="utf-8") as out:
+        out.write(json.dumps(data, indent=2))
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(tmp, path)
 
 
 def remove_tree(path: Path) -> None:
@@ -142,17 +178,19 @@ class Switch:
         self.journal_path = self.work / "result.json"
         self.log_path = self.work / "switch.log"
         self.state: dict[str, Any] = {
-            "status": "running", "pid": os.getpid(), "from_sha": p["from_sha"],
+            "status": "running", **self.myself(), "from_sha": p["from_sha"],
             "to_sha": p["to_sha"], "started_at": now(), "steps": [], "error": None,
             "changed": False, "new_version_started": False}
         self.move_wait_s = float(p.get("move_wait_s", 90))
 
     # ------------------------------------------------------------------ journal
 
+    @staticmethod
+    def myself() -> dict[str, Any]:
+        return {"pid": os.getpid(), "pid_started": pid_started(os.getpid())}
+
     def save(self) -> None:
-        tmp = self.journal_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.state, indent=2), encoding="utf-8")
-        os.replace(tmp, self.journal_path)
+        write_whole(self.journal_path, self.state)
 
     def step(self, name: str, work: Callable[[], Any]) -> None:
         entry: dict[str, Any] = {"name": name, "status": "running", "started_at": now()}
@@ -384,9 +422,9 @@ class Switch:
             return self.finish("failed", f"{exc}")
         try:
             self.marker.parent.mkdir(parents=True, exist_ok=True)
-            self.marker.write_text(json.dumps({
-                "pid": os.getpid(), "python": sys.executable, "script": str(Path(__file__)),
-                "plan": str(self.work / "plan.json"), "since": now()}), encoding="utf-8")
+            write_whole(self.marker, {
+                **self.myself(), "python": sys.executable, "script": str(Path(__file__)),
+                "plan": str(self.work / "plan.json"), "since": now()})
             self.state["changed"] = True
             self.step("stop NEXUS", self.stop_services)
             self.step("copy the database", self.copy_database)
@@ -416,11 +454,11 @@ class Switch:
                 self.marker.unlink(missing_ok=True)
                 return 0
             if (seen["status"] == "running" and seen.get("pid") != os.getpid()
-                    and pid_running(int(seen.get("pid") or 0))):
+                    and pid_running(int(seen.get("pid") or 0), seen.get("pid_started"))):
                 return 3  # still working
-            self.state = {**seen, "pid": os.getpid(), "status": "running"}
-            self.marker.write_text(json.dumps({**json.loads(self.marker.read_text(
-                encoding="utf-8")), "pid": os.getpid()}), encoding="utf-8")
+            self.state = {**seen, **self.myself(), "status": "running"}
+            write_whole(self.marker, {**json.loads(self.marker.read_text(encoding="utf-8")),
+                                      **self.myself()})
         lock = self.root / ".git" / "index.lock"
         if lock.exists():  # left by the git command that was cut off
             self.set_aside_as_failed(lock)

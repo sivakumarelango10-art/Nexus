@@ -3,6 +3,13 @@
 All notable changes to NEXUS AI. Dates are commit dates (UTC). A readable summary for each
 release is in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## Unreleased: safer update checks and recovery (2026-12-23)
+
+- An update is ready only when every check that the branch requires on GitHub has passed. Before,
+  one early check could be enough in the moments after a merge.
+- After a power cut during an update, NEXUS no longer mistakes another program for the updater,
+  and its marker and journal files are never left half-written. Both could keep it from starting.
+
 ## Unreleased: autonomy modes described correctly (2026-12-23)
 
 - The docs and the description of mode 4 said that NEXUS opens pull requests on real repositories
