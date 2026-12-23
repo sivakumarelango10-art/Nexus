@@ -56,7 +56,7 @@ MODE_SUMMARY: dict[int, str] = {
     1: "Read-only monitoring and reporting.",
     2: "Diagnosis, research and recommendations; nothing is changed.",
     3: "Prepares and verifies patches; a person approves every pull request and merge.",
-    4: "Opens pull requests on its own for approved categories; merges need a person.",
+    4: "As Assist on real repositories; opens pull requests on its own only in the fixture.",
     5: "Runs the whole pipeline, merging through the gate only where the hard rules allow.",
 }
 OPERATIONS = ("scan", "ai_analysis", "propose_patch", "branch_push",

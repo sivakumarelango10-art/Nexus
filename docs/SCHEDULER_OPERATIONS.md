@@ -298,8 +298,9 @@ have a commit.
   backdating. If nothing worth changing exists, or NEXUS may not publish it, the day ends as
   missed and you are told once.
 - **A pushed `nexus/*` branch does not count by itself.** GitHub counts it once a pull request is
-  opened or it reaches the default branch. In mode 3 (Assist) opening the pull request waits for
-  you, so unattended contributions need mode 4 or 5 for that repository ([AUTONOMY](AUTONOMY.md)).
+  opened or it reaches the default branch. On a real repository opening the pull request waits for
+  you in every mode, so NEXUS cannot make a counted contribution there without your approval
+  ([AUTONOMY](AUTONOMY.md)).
 - **Record:** one row per day in `system_state` (`contribution:YYYY-MM-DD`): `fulfilled`,
   `pending` (with the reason), `waiting` (GitHub not reachable) or `missed`. Every change of state
   is audited (`contribution.*`).

@@ -3,6 +3,11 @@
 All notable changes to NEXUS AI. Dates are commit dates (UTC). A readable summary for each
 release is in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## Unreleased: autonomy modes described correctly (2026-12-23)
+
+- The docs and the description of mode 4 said that NEXUS opens pull requests on real repositories
+  by itself in modes 4 and 5. It never does: that always waits for a person. Only text changed.
+
 ## Unreleased: daily check, monitoring and offline work (2026-12-23)
 
 - One time-based schedule: the daily cycle at **12:10 AM IST**. The hourly health check is gone;

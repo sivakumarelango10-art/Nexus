@@ -12,7 +12,7 @@ work. The code lives in `backend/nexus/core/policy/autonomy.py`, a protected pat
 | 1 | observe | Scans and reports. Nothing else. |
 | 2 | analyze | Also uses AI for diagnosis and recommendations. Nothing is changed. |
 | 3 | assist | Also prepares patches, verifies them in the sandbox and pushes them to `nexus/*` branches where branch pushes are allowed. Every pull request and every merge waits for your approval. |
-| 4 | controlled | Also opens pull requests on its own, but only for approved finding categories within the change limits. Merges wait for your approval. |
+| 4 | controlled | The same as mode 3 on a real repository. In the private fixture it also opens pull requests on its own, for approved finding categories within the change limits. |
 | 5 | full | Runs the whole pipeline, merging through the merge gate only where the hard rules allow it (today: the private fixture). |
 
 Each mode maps every operation to `allow`, `approval` (ask a person first) or `deny`:
@@ -23,8 +23,8 @@ Each mode maps every operation to `allow`, `approval` (ask a person first) or `d
 | `ai_analysis` | deny | allow | allow | allow | allow |
 | `propose_patch` | deny | deny | allow | allow | allow |
 | `branch_push` | deny | deny | allow** | allow** | allow** |
-| `open_pr` | deny | deny | approval | allow* | allow* |
-| `merge` | deny | deny | approval | approval | allow* |
+| `open_pr` | deny | deny | approval | approval (fixture: allow*) | approval (fixture: allow*) |
+| `merge` | deny | deny | approval | approval | approval (fixture: allow*) |
 | `create_repo` | deny | deny | approval | approval | approval |
 
 \* Automatic only when the repository policy's conditions hold (section 3). Otherwise the action
@@ -46,6 +46,7 @@ For each repository and operation NEXUS takes the **strictest** of the following
    - The emergency stop denies every operation except read-only scanning. Chat answers are not an
      operation and continue; they follow `ai_analysis` with STOP left out ([AGENT_CHAT §4](AGENT_CHAT.md)).
    - `open_pr` and `merge` are `deny` for every repository except the private fixture and those in `NEXUS_WRITE_ALLOWLIST`. `branch_push` has its own switch and allowlist.
+   - A pull request on a real repository is never opened without a person's approval, so `open_pr` is at most `approval` for anything except the fixture. `NEXUS_AUTO_OPEN_PR=false` asks there too.
    - A real repository is never merged without a person's approval, so `merge` is at most `approval` for anything except the fixture.
    - A new repository is never created without a person's approval, except the fixture.
    - Archived, disabled or inaccessible repositories are never written to.
@@ -80,7 +81,7 @@ A policy can set any of the following. Anything left unset is inherited.
 | rollback on failure | `delete_branch` or `keep_branch` | `delete_branch` |
 
 A verified patch becomes a pull request **without asking** only when all of these hold:
-- `open_pr` is `allow`.
+- `open_pr` is `allow`, which is possible only for the private fixture.
 - The finding's category is approved for automatic repair.
 - The risk tier is at or below the automatic limit.
 - The change is within the size limits.
@@ -237,7 +238,7 @@ Two separate steps, both deliberate:
 1. Add the repository to `NEXUS_WRITE_ALLOWLIST` in `.env`. This is authorisation, which only
    the owner of the machine can give; it cannot be changed from the dashboard.
 2. Give it a mode of 3 or higher. Start with 3 (assist): every pull request and merge waits for
-   you. Mode 4 lets NEXUS open pull requests on its own for the approved categories.
+   you. That stays so in modes 4 and 5.
 
 Merges into a real repository always wait for your approval, whatever the mode.
 
