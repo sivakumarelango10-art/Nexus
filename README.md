@@ -130,12 +130,12 @@ better patches if the hardware allows it; set it with `OLLAMA_MODEL`. Routing an
 | 1 Observe | Scans and reports | Nothing else happens |
 | 2 Analyze | Also uses AI for diagnosis and advice | Nothing else happens |
 | 3 Assist | Also prepares, tests and pushes fixes to `nexus/*` branches | Pull requests, merges, new repositories |
-| 4 Controlled | Also opens pull requests for approved kinds of fixes, within limits | Merges, new repositories |
-| 5 Full workflow | The whole pipeline | Merges into real repositories, new repositories |
+| 4 Controlled | The same on your repositories; opens pull requests by itself only in the private test repository | Pull requests, merges, new repositories |
+| 5 Full workflow | The same on your repositories; runs the whole pipeline only in the private test repository | Pull requests, merges, new repositories |
 
 The mode that applies is the **lower** of the global limit and the repository's own mode, and the
-allowlists above always apply on top. In every mode, merging into a real repository and creating
-a new one need a person. Changes to CI, secrets or NEXUS's own rules are never published
+allowlists above always apply on top. In every mode, opening a pull request on a real repository,
+merging into one and creating a new one need a person. Changes to CI, secrets or NEXUS's own rules are never published
 automatically.
 
 Requests wait on the **Autonomy & approvals** page:
@@ -180,8 +180,8 @@ uv run nexus contribution history
 ```
 
 Good to know: GitHub counts commits on the **default branch** and **opened pull requests**. A
-`nexus/*` branch alone is not a contribution, so a fully unattended contribution needs mode 4 or 5
-and the repository in `NEXUS_WRITE_ALLOWLIST`. NEXUS never invents work to fill a day. A PC that is
+`nexus/*` branch alone is not a contribution. NEXUS prepares and pushes the work, and it counts once
+you approve the pull request; no mode skips that approval on a real repository. NEXUS never invents work to fill a day. A PC that is
 off cannot work either; that needs an always-on machine. See
 [SCHEDULER_OPERATIONS](docs/SCHEDULER_OPERATIONS.md).
 
