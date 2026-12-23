@@ -79,6 +79,11 @@ Voice sends recordings and general answers to Sarvam, a cloud service. The serve
 private conversations, whose answers are read by a voice installed on this PC. The key stays in
 Windows Credential Manager and is added on the server (`docs/VOICE.md`).
 
+Web research runs only for a chat message that asks for it, never for a private conversation and
+never while STOP is on. Pages are written by strangers: they reach the model as quoted data, cannot
+choose what is fetched next, and an answer still cannot act. Every request goes to a public address
+over https, checked again after each redirect (`docs/RESEARCH.md`).
+
 ### Kill switch and autonomy modes
 
 `nexus autonomy kill` (or the Autonomy page) engages the stop, drops the global autonomy limit to

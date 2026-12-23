@@ -153,6 +153,7 @@ export function ChatView() {
   const [agent, setAgent] = useState("");
   const [repository, setRepository] = useState("");
   const [keepLocal, setKeepLocal] = useState(false);
+  const [web, setWeb] = useState(false);
   const [sending, setSending] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const loaded = useThread(open, `${revision}:${stopped}`);
@@ -226,7 +227,7 @@ export function ChatView() {
       const out = await chatAction<{ conversation_id: number }>({ action: "ask", text: message,
         ...(open ? { conversation_id: open } : {}), ...(agent ? { agent } : {}),
         ...(repository ? { repository } : {}), ...(keepLocal ? { keep_local: true } : {}),
-        ...(dictated ? { spoken: true } : {}) });
+        ...(dictated ? { spoken: true } : {}), ...(web && !isPrivate ? { web: true } : {}) });
       setText("");
       setDictated(false);
       if (out.conversation_id !== open) openConversation(out.conversation_id);
@@ -265,6 +266,8 @@ export function ChatView() {
     : recorder.phase === "starting" ? "Starting the microphone."
     : isPrivate
     ? "This conversation stays on this PC, so answers are slower and the microphone is off."
+    : web ? (stopped ? "Emergency STOP is on, so the web is not used until you resume."
+      : "NEXUS looks things up for you. Search words go to the search service, never the name of a private repository.")
     : "General questions use a cloud model. Private repositories and pasted code stay on this PC.";
 
   return (
@@ -331,6 +334,9 @@ export function ChatView() {
             <label className="check"><input type="checkbox" checked={keepLocal || Boolean(thread?.private)}
               disabled={Boolean(thread?.private)} onChange={(e) => setKeepLocal(e.target.checked)} />
               Keep on this PC</label>
+            <label className="check"><input type="checkbox" checked={web && !isPrivate}
+              disabled={isPrivate} onChange={(e) => setWeb(e.target.checked)} />
+              Search the web</label>
             <label className="check"><input type="checkbox" checked={readAnswers} onChange={(e) => {
               setReadAnswers(e.target.checked);
               writeFlag("read-answers", e.target.checked);

@@ -118,6 +118,52 @@ test.describe("chat: a refused message", () => {
   });
 });
 
+test("chat: a web answer shows its sources; private and stopped chats do not use the web", async ({
+  page, request, consoleErrors }) => {
+  void consoleErrors;
+  await trackCls(page);
+  await page.goto("/chat");
+  await ready(page);
+  await page.getByLabel("Search the web").check();
+  await send(page, "What is the newest httpx? See https://docs.example/notes");
+  const answer = answers(page).last();
+  await expect(answer).toHaveAttribute("data-status", "done");
+  const sources = answer.getByRole("region", { name: "Sources from the web" });
+  await expect(sources.locator("li")).toHaveCount(3);
+  await expect(sources).toContainText("nexus keys set TAVILY_API_KEY"); // no key in E2E
+  const cite = answer.locator(".chat-text a.chat-cite"); // [9] names no source: no link
+  await expect(cite).toHaveCount(2);
+  for (const link of await answer.locator(".chat-cite, .chat-web li > a").all()) {
+    expect(await link.getAttribute("href")).toMatch(/^https:\/\//);
+    expect(await link.getAttribute("rel")).toBe("noopener noreferrer");
+  }
+  await sources.getByText("What it says").first().click();
+  await expect(sources.locator("blockquote").first()).toBeVisible();
+  await expect(answers(page).getByRole("group")).toHaveCount(await sources.locator("details").count());
+  const axe = await new AxeBuilder({ page }).exclude("canvas").analyze();
+  expect(axe.violations.filter((v) => v.impact === "serious" || v.impact === "critical")
+    .map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`)).toEqual([]);
+  const cls = await page.evaluate(() => (window as unknown as { __cls: number }).__cls);
+  expect(cls).toBe(0);
+
+  await page.getByLabel("Keep on this PC").check();
+  await expect(page.getByLabel("Search the web")).toBeDisabled();
+  await expect(page.getByLabel("Search the web")).not.toBeChecked();
+  await page.getByLabel("Keep on this PC").uncheck();
+  try {
+    expect((await request.post(`${API}/api/control/stop`, TOKEN)).status()).toBe(200);
+    await expect(page.locator(".chat-privacy")).toContainText("the web is not used");
+    await send(page, "Search the web for the newest httpx");
+    await expect(answers(page)).toHaveCount(2);
+    await expect(answers(page).last()).toHaveAttribute("data-status", "done");
+    await expect(answers(page).last()).toContainText("Emergency STOP is on, so the web was not used.");
+    await expect(answers(page).last().locator(".chat-web li")).toHaveCount(0);
+  } finally {
+    expect((await request.post(`${API}/api/control/resume`, {
+      ...TOKEN, data: { reason: "web test finished", confirm: true } })).status()).toBe(200);
+  }
+});
+
 test("chat: usable on a phone, nothing spills sideways", async ({ page, consoleErrors }) => {
   void consoleErrors;
   await page.setViewportSize({ width: 390, height: 844 });

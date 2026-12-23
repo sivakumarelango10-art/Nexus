@@ -42,6 +42,7 @@ from nexus.github.client import GitHubClient
 from nexus.inventory.service import DiscoverySummary, run_discovery
 from nexus.notify.service import summary as notify_summary
 from nexus.redaction import redact
+from nexus.research import ResearchService
 from nexus.voice import VoiceService
 
 
@@ -279,11 +280,12 @@ def create_app(settings: Settings | None = None, db: Database | None = None,
                recovery_launcher: Callable[[Settings], int] | None = None,
                worker_launcher: Callable[[Settings, Database], int | None] | None = None,
                chat_ai_factory: Callable[[], Any] | None = None,
-               voice_client_factory: Callable[[], Any] | None = None) -> FastAPI:
+               voice_client_factory: Callable[[], Any] | None = None,
+               research: ResearchService | None = None) -> FastAPI:
     settings = settings or Settings.load()
     database = db or Database(settings.database_url)
     discovery_lock = asyncio.Lock()
-    chat = ChatService(settings, database, chat_ai_factory)
+    chat = ChatService(settings, database, chat_ai_factory, research)
     voice = VoiceService(settings, database, voice_client_factory)
 
     async def health_loop() -> None:

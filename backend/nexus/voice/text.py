@@ -39,6 +39,7 @@ def speakable(markdown: str) -> str:
                   flags=re.S | re.M)
     text = re.sub(r"\[([^\]\n]+)\]\([^)\n]*\)", r"\1", text)
     text = re.sub(r"https?://\S+", "a web address", text)
+    text = re.sub(r" \[\d{1,3}\](?:\[\d{1,3}\])*", "", text)  # source numbers of web answers
     text = re.sub(r"^\s*(?:#{1,6}|[-*•>]|\d{1,3}[.)])\s+", "", text, flags=re.M)
     text = re.sub(r"[`*]+|<[^<>\n]*>", "", text)
     lines = []

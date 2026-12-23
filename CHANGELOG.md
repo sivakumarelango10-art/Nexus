@@ -45,6 +45,15 @@ release is in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
   malformed `?repo=` address crashed the page.
 - Logs and memory also mask Sarvam-style keys (`sk_…`).
 
+## Unreleased: web research in chat (2026-12-22)
+
+- Tick **Search the web**, or write "search the web for …": the answer cites numbered sources you
+  can open, with the text NEXUS read ([RESEARCH](docs/RESEARCH.md)).
+- Works without a key for packages (PyPI, npm), security advisories (OSV) and pages you link.
+  General search needs a free Tavily key: `uv run nexus keys set TAVILY_API_KEY`.
+- Private conversations and emergency STOP keep the web off. New settings `NEXUS_RESEARCH` and
+  `NEXUS_RESEARCH_DAILY_SEARCHES`.
+
 ## Unreleased: dashboard bug fixes (2026-12-22)
 
 - Phones: every page is in one **Menu**, tables become cards, and list rows show their full text.

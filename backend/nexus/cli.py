@@ -109,11 +109,13 @@ def _keys(settings: Settings, action: str, name: str | None) -> int:
         resolve_secret,
     )
     from nexus.notify.channels import SECRET_NAMES
+    from nexus.research import KEY_NAME as SEARCH_KEY
     from nexus.voice.service import KEY_NAME as VOICE_KEY
 
+    single = {VOICE_KEY: "voice", SEARCH_KEY: "web search"}
     github_names = set(GITHUB_TOKEN_ROLES)
     valid = {f"{p.upper()}_API_KEY_{i:02d}" for p, n in SLOTS.items() for i in range(1, n + 1)}
-    valid |= set(SECRET_NAMES) | github_names | {VOICE_KEY}
+    valid |= set(SECRET_NAMES) | github_names | set(single)
     if action == "list":
         configured = {s.env_name: s for s in load_slots(settings.env)}
         from nexus.notify.channels import secret
@@ -127,9 +129,9 @@ def _keys(settings: Settings, action: str, name: str | None) -> int:
                 state = f"set ({src}, role={role})" if val else "-"
             elif slot_name in SECRET_NAMES:
                 state = "set" if secret(slot_name) else "-"
-            elif slot_name == VOICE_KEY:
+            elif slot_name in single:
                 val, src = resolve_secret(slot_name, settings.env)
-                state = f"set ({src}, voice)" if val else "-"
+                state = f"set ({src}, {single[slot_name]})" if val else "-"
             print(f"{slot_name:<26} {state}")
         return 0
     if name not in valid:

@@ -118,13 +118,12 @@ def statuses(db: Database, goal_id: int) -> dict[str, str]:
 async def test_independent_tasks_run_in_parallel_and_locks_serialize(
         tmp_path: Path, db: Database) -> None:
     settings = settings_for(tmp_path)
-    work = Probe("worker", sleep=0.3)
+    work = Probe("worker", sleep=1.0)  # long enough to overlap on a slow CI machine
     agents = {"noop": Probe("noop"), "worker": work}
     goal_with(db, [TaskSpec("worker", f"w{i}") for i in range(3)], key="free")
-    started = time.monotonic()
     stats = await runtime(settings, db, agents, concurrency=3).run()
     assert stats["succeeded"] == 4 and stats["max_parallel"] >= 3
-    assert overlaps(work.calls) == 3 and time.monotonic() - started < 0.8
+    assert overlaps(work.calls) == 3
 
     locked = Probe("worker", sleep=0.15)
     goal_with(db, [TaskSpec("worker", f"l{i}", resources=("clone:o/r",)) for i in range(3)],

@@ -32,7 +32,7 @@ Open <http://localhost:3000>. The dashboard only listens on this PC.
 | Page | Use it to |
 |---|---|
 | **Overview** | See the 3D command centre: the avatar's state is the backend's real job state; the live activity feed and the emergency stop button. "Needs attention" lists an active stop, waiting approvals and unread alerts; numbers, categories, jobs and repairs open their page |
-| **Chat** | Ask the agents a question; NEXUS picks the agent and says why, or you choose one. Chat only answers: work starts when you press its button. What stays on this PC: [AGENT_CHAT](AGENT_CHAT.md). Speak and listen: [VOICE](VOICE.md) |
+| **Chat** | Ask the agents a question; NEXUS picks the agent and says why, or you choose one. Chat only answers: work starts when you press its button. What stays on this PC: [AGENT_CHAT](AGENT_CHAT.md). Speak and listen: [VOICE](VOICE.md). Tick **Search the web** for an answer with linked sources: [RESEARCH](RESEARCH.md) |
 | **Repositories** | See each repository's last scan: verdict (`clean`, `findings`, `partial`, `empty`, `failed`), coverage, confidence, checks per category, findings with evidence. Mark a finding a false positive or an accepted risk (reason required). Click a column name to sort |
 | **Autonomous tasks** | See the job queue (scans, repairs, approvals) and the repair jobs with their patches and pull requests. Cancel a job with `uv run nexus jobs --cancel ID` |
 | **Agents** | Start a repository review or a repair, follow each agent's task and messages, cancel a goal |
