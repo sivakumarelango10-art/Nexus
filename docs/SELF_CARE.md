@@ -23,7 +23,9 @@ or fix can start. The button **Check for updates** still works, because it only 
 Only the newest commit of the default branch on GitHub, and only when all of this is true:
 
 - GitHub confirms its signature. Merging a pull request on github.com signs the commit.
-- Every GitHub check of that commit passed, and at least one test ran.
+- Every GitHub check of that commit passed, and every check that the branch's protection rules
+  require is among them. Right after a merge some have not started yet; then NEXUS waits. Without
+  required checks on the branch nothing is installed.
 - It follows directly from the installed version. Local commits or changed files block the update.
 
 You install exactly the commit that was checked. If a newer one appears, you check again.
@@ -54,6 +56,8 @@ The tested copy does not get your settings, tokens or keys.
 If any step fails, or you press STOP before the new version starts, it goes back: old code, old
 packages, old dashboard. The database is restored only if the new version had already started. After
 a power cut, `start_nexus.ps1` (also run at sign-in) and the daily task finish going back first.
+They recognise a cut-off update by the updater's process number and start time together, because
+Windows may have given the number to another program since.
 
 A version that failed once is not tried again by itself. You can still start it by hand.
 

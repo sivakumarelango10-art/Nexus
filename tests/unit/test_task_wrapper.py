@@ -19,6 +19,8 @@ from typing import Any
 
 import pytest
 
+from nexus.updater import switch
+
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows Task Scheduler wrapper")
 
 WRAPPER = Path(__file__).resolve().parents[2] / "scripts" / "windows" / "run_nexus_task.ps1"
@@ -339,3 +341,22 @@ def test_wrapper_isolates_scratch_root_env_and_working_directory(tmp_path: Path)
     assert "PR=false" in text
     assert "MERGE=false" in text
     assert f"CWD={proj}" in text
+
+
+@pytest.mark.parametrize("reused", [False, True])
+def test_a_run_waits_for_an_update_and_finishes_one_that_was_cut_off(
+        tmp_path: Path, reused: bool) -> None:
+    """``reused``: after a restart another program has the process number of the updater."""
+    root, uv = _setup(tmp_path)
+    marker, recover = root / "data" / "UPDATING", tmp_path / "recover.py"
+    recover.write_text("import pathlib, sys; pathlib.Path(sys.argv[2]).unlink()")
+    started = switch.pid_started(os.getpid())
+    assert started is not None
+    marker.parent.mkdir(parents=True)
+    marker.write_text(json.dumps({
+        "pid": os.getpid(), "pid_started": started - 1 if reused else started,
+        "python": sys.executable, "script": str(recover), "plan": str(marker)}))
+    result = _run(_command(root, uv, "-TimeoutSeconds", "10"), _env(tmp_path, FAKE_MODE="ok"))
+    assert marker.exists() is not reused
+    assert (result.returncode == 0) is reused, result.stderr
+    assert (_out(root).exists() and "fake" in _out(root).read_text("utf-8")) is reused

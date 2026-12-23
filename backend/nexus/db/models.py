@@ -654,6 +654,8 @@ class SelfUpdate(Base):
     error: Mapped[str | None] = mapped_column(Text)
     requested_by: Mapped[str] = mapped_column(String(64))
     pid: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Windows reuses process numbers; with its start time a number names one process
+    pid_started: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow)
     finished_at: Mapped[datetime | None] = mapped_column(nullable=True)

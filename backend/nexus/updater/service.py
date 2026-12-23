@@ -56,8 +56,17 @@ def _iso(value: datetime | None) -> str | None:
     return value.isoformat() if value is not None else None
 
 
-def ci_verdict(payload: Any) -> tuple[str, str]:
-    """(passed|running|failed|missing, explanation) for one commit's check runs."""
+def required_checks(branch: Any) -> list[str]:
+    """The checks GitHub demands before anything reaches this branch (its protection rules)."""
+    rules = ((branch or {}).get("protection") or {}).get("required_status_checks") or {}
+    return [str(name) for name in rules.get("contexts") or []]
+
+
+def ci_verdict(payload: Any, required: list[str]) -> tuple[str, str]:
+    """(passed|running|failed|missing, explanation) for one commit's check runs. Checks appear
+    one by one after a merge, so those that ran prove nothing until every required one is there."""
+    if not required:
+        return "missing", "GitHub requires no tests for this branch, so none can be relied on"
     runs = [r for r in (payload or {}).get("check_runs", []) if isinstance(r, dict)]
     if not runs or int((payload or {}).get("total_count") or 0) > len(runs):
         return "missing", "GitHub shows no complete list of tests for it"
@@ -68,8 +77,13 @@ def ci_verdict(payload: Any) -> tuple[str, str]:
         return "failed", f"its tests failed on GitHub ({', '.join(bad[:4])})"
     if waiting:
         return "running", f"its tests are still running on GitHub ({', '.join(waiting[:4])})"
-    if not any(r.get("conclusion") == "success" for r in runs):
-        return "missing", "no test passed for it on GitHub"
+    absent = [name for name in required if name not in {str(r.get("name")) for r in runs}]
+    if absent:
+        return "running", f"GitHub has not started all of its tests yet ({', '.join(absent[:4])})"
+    skipped = [name for name in required if not any(
+        r.get("name") == name and r.get("conclusion") == "success" for r in runs)]
+    if skipped:
+        return "missing", f"a required test did not run for it ({', '.join(skipped[:4])})"
     return "passed", f"{len(runs)} GitHub checks passed"
 
 
@@ -136,6 +150,7 @@ class Updater:
                                          allow=(404,))
                 checks = await gh.get_json(f"/repos/{full}/commits/{sha}/check-runs",
                                            {"per_page": 100})
+                rules = await gh.get_json(f"/repos/{full}/branches/{branch}")
         except (GitHubError, OSError, ValueError) as exc:
             raise UpdateError(f"could not ask GitHub: {redact(str(exc))[:200]}") from None
         if diff is None or diff.get("status") != "ahead":
@@ -146,7 +161,7 @@ class Updater:
             (c.get("commit") or {}).get("message"))} for c in reversed(diff.get("commits") or [])
             if len(c.get("parents") or []) < 2][:20]
         out["ahead_by"] = int(diff.get("ahead_by") or 0)
-        verdict, why = ci_verdict(checks)
+        verdict, why = ci_verdict(checks, required_checks(rules))
         if not out["latest"]["signed"]:
             out["reason"] = "GitHub does not confirm who made the newest commit (no signature)"
         elif verdict == "running":
@@ -247,7 +262,7 @@ class Updater:
         with self.db.session() as s:
             started = s.get(SelfUpdate, update_id)
             if started is not None and started.pid is None:
-                started.pid = pid
+                started.pid, started.pid_started = pid, switch.pid_started(pid)
         return update_id
 
     def _spawn(self, update_id: int) -> int:
@@ -273,7 +288,7 @@ class Updater:
             row = s.get(SelfUpdate, update_id)
             if row is None or row.status != "preparing":
                 raise UpdateError(f"update #{update_id} is not waiting to run")
-            row.pid = os.getpid()
+            row.pid, row.pid_started = os.getpid(), switch.pid_started(os.getpid())
             from_sha, to_sha = row.from_sha, row.to_sha
         work = self.work_dir(update_id)
         source, data = work / "source", work / "data"
@@ -431,7 +446,8 @@ class Updater:
         pid = spawn_detached([python, "-I", str(script), str(work / "plan.json")],
                              cwd=work, env=dict(os.environ), log_path=work / "switch.log")
         with self.db.session() as s:
-            s.get_one(SelfUpdate, update_id).pid = pid
+            row = s.get_one(SelfUpdate, update_id)
+            row.pid, row.pid_started = pid, switch.pid_started(pid)
 
     def _clear_old(self, update_id: int) -> None:
         """Remove folders of earlier, finished updates (NEXUS made them; only numbers match)."""
@@ -446,11 +462,11 @@ class Updater:
     def settle(self) -> list[int]:
         """Copy finished switch results into the database, audit log and notifications."""
         with self.db.session() as s:
-            open_rows = [(r.id, r.status, r.pid) for r in s.scalars(
+            open_rows = [(r.id, r.status, r.pid, r.pid_started) for r in s.scalars(
                 select(SelfUpdate).where(SelfUpdate.status.in_((*ACTIVE, "rollback_failed"))))]
         done = []
-        for update_id, status, pid in open_rows:
-            alive = pid is not None and switch.pid_running(pid)
+        for update_id, status, pid, started in open_rows:
+            alive = pid is not None and switch.pid_running(pid, started)
             journal = _read_json(self.work_dir(update_id) / "result.json")
             if journal is not None and journal.get("status") not in ("running", status):
                 self._end(update_id, str(journal["status"]), journal.get("error"),
@@ -462,7 +478,8 @@ class Updater:
                 done.append(update_id)
             elif status == "switching" and not alive and (journal is None or not (
                     journal.get("changed") or self.marker.exists()
-                    or switch.pid_running(int(journal.get("pid") or 0)))):
+                    or switch.pid_running(int(journal.get("pid") or 0),
+                                              journal.get("pid_started")))):
                 self._end(update_id, "failed", "the switcher did not start or was ended before "
                                                "it began; the installation was not changed")
                 done.append(update_id)
