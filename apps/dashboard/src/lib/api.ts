@@ -132,6 +132,17 @@ export async function autonomyAction<T = unknown>(body: AutonomyAction): Promise
   return postJson("/control/autonomy", body, body.action);
 }
 
+export type SelfCareAction =
+  | { action: "check" }
+  | { action: "install"; sha: string; confirm: true }
+  | { action: "repair"; id: number }
+  | { action: "dismiss"; id: number; reason: string };
+
+/** Updating and repairing NEXUS itself goes through the dashboard server (token stays there). */
+export async function selfCareAction<T = unknown>(body: SelfCareAction): Promise<T> {
+  return postJson("/control/self-care", body, body.action);
+}
+
 export function relativeTime(iso: string | null, now = Date.now()): string {
   if (!iso) return "—";
   const t = Date.parse(iso.endsWith("Z") || iso.includes("+") ? iso : `${iso}Z`);

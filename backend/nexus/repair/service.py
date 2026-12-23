@@ -9,11 +9,11 @@ import logging
 import re
 import shutil
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
 from sqlalchemy import func, select
@@ -66,6 +66,9 @@ from nexus.repair.verification import (
 )
 from nexus.workspace.clones import CloneError, ensure_clone
 from nexus.workspace.clones import git as run_git
+
+if TYPE_CHECKING:
+    from nexus.repair.improvements import ImprovementCandidate
 
 log = logging.getLogger(__name__)
 ACTOR = "repair"
@@ -502,11 +505,14 @@ async def start_improvement_job(
     router: AIRouter,
     ignore_job_ids: Iterable[int] = (),
     reader: GitHubClient | None = None,
+    choose: Callable[[Path], ImprovementCandidate] | None = None,
 ) -> tuple[_Context | None, int | None, str | None]:
     """Inspect a clean repository, justify at most one non-duplicate improvement, and open a job.
 
     Returns ``(ctx, job_id, None)`` when a scoped improvement is justified and recorded with its
     expected benefit, or ``(None, None, reason)`` when no worthwhile change should be made.
+    With ``choose`` the change is already known (a crash NEXUS recorded in itself): it builds the
+    candidate from the clean clone, and no model selects anything.
     """
     from nexus.repair.improvements import (
         release_stale_improvement_orphans,
@@ -560,19 +566,23 @@ async def start_improvement_job(
         return None, None, "repository moved since the scan; rescan before selecting improvements"
 
     remote_branches, remote_pr_heads = await _remote_open_nexus_refs(reader, full_name)
-    candidate, decline_reason = await select_improvement(
-        settings,
-        db,
-        full_name=full_name,
-        repo_id=repo_id,
-        root=clone.path,
-        head_sha=clone.head_sha,
-        private=is_private,
-        router=router,
-        ignore_job_ids=tuple(ignore_job_ids),
-        remote_open_branches=remote_branches,
-        remote_open_pr_heads=remote_pr_heads,
-    )
+    if choose is not None:
+        candidate: ImprovementCandidate | None = choose(clone.path)
+        decline_reason: str | None = None
+    else:
+        candidate, decline_reason = await select_improvement(
+            settings,
+            db,
+            full_name=full_name,
+            repo_id=repo_id,
+            root=clone.path,
+            head_sha=clone.head_sha,
+            private=is_private,
+            router=router,
+            ignore_job_ids=tuple(ignore_job_ids),
+            remote_open_branches=remote_branches,
+            remote_open_pr_heads=remote_pr_heads,
+        )
     if candidate is None:
         return None, None, decline_reason or "no worthwhile improvement identified"
 

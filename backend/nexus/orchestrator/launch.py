@@ -61,14 +61,6 @@ def spawn_recovery(settings: Settings) -> int:
     Its output goes to its own log, never to scheduler.log, which the task wrapper appends its
     ``start``/``end`` lines to while the catch-up runs.
     """
-    log_path = settings.log_dir / RECOVERY_LOG
-    flag_sets = [0]
-    if sys.platform == "win32":
-        base = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
-        # Leave the scheduled task's job object, so the catch-up keeps running after the
-        # health-check task ends; without permission to break away, start it normally.
-        flag_sets = [base | subprocess.CREATE_BREAKAWAY_FROM_JOB, base]
-    last_error: OSError | None = None
     child_env = dict(os.environ)
     child_env["NEXUS_ROOT"] = str(settings.project_root)
     child_env["NEXUS_DATA_DIR"] = str(settings.data_dir)
@@ -87,13 +79,26 @@ def spawn_recovery(settings: Settings) -> int:
     child_env["NEXUS_FIXTURE_MODE_ENABLED"] = (
         "true" if settings.fixture_mode_enabled else "false"
     )
+    return spawn_detached([sys.executable, "-m", "nexus.cli", "health-check", "--recover"],
+                          cwd=settings.project_root, env=child_env,
+                          log_path=settings.log_dir / RECOVERY_LOG)
+
+
+def spawn_detached(argv: list[str], *, cwd: Path, env: dict[str, str], log_path: Path) -> int:
+    """Start a fixed command that outlives this process, output appended to ``log_path``."""
+    flag_sets = [0]
+    if sys.platform == "win32":
+        base = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+        # Leave the scheduled task's job object, so the child keeps running after the task
+        # ends; without permission to break away, start it normally.
+        flag_sets = [base | subprocess.CREATE_BREAKAWAY_FROM_JOB, base]
+    last_error: OSError | None = None
     out = append_only_fd(log_path)
     try:
         for flags in flag_sets:
             try:
                 process = subprocess.Popen(  # noqa: S603 - fixed argv, no shell
-                    [sys.executable, "-m", "nexus.cli", "health-check", "--recover"],
-                    cwd=settings.project_root, env=child_env,
+                    argv, cwd=cwd, env=env,
                     stdin=subprocess.DEVNULL, stdout=out,
                     stderr=subprocess.STDOUT, creationflags=flags,
                     start_new_session=sys.platform != "win32")
@@ -102,7 +107,7 @@ def spawn_recovery(settings: Settings) -> int:
                 last_error = exc
     finally:
         os.close(out)  # the child has its own copy of the handle
-    raise last_error or OSError("could not start the recovery process")
+    raise last_error or OSError("could not start the process")
 
 
 REQUEST_KEY = "cycle_recovery_requested_at"

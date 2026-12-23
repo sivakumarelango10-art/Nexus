@@ -11,8 +11,8 @@ its own. Each call does at most one thing, in this order:
 4. the allowed repository that waited longest is scanned again.
 
 Nothing here decides permissions: the scan allowlist, the autonomy policy and every limit are
-enforced where the work runs. During an emergency stop, on a low battery, or while any worker or
-cycle is active it does nothing.
+enforced where the work runs. During an emergency stop, on a low battery, while any worker or
+cycle is active, or while an update of NEXUS is being installed it does nothing.
 """
 
 from __future__ import annotations
@@ -36,6 +36,7 @@ from nexus.db.models import (
     ScanFinding,
     SystemState,
 )
+from nexus.db.queries import update_switching
 from nexus.db.session import Database
 from nexus.orchestrator.conditions import Conditions
 from nexus.orchestrator.queue import NEEDS_INTERNET, JobQueue
@@ -63,6 +64,9 @@ def tick(settings: Settings, db: Database, *, launcher: Launcher | None = None,
         return {"action": "disabled"}
     if settings.stop_file.exists():
         return {"action": "stopped"}
+    with db.session() as s:
+        if update_switching(s):
+            return {"action": "updating"}
     if worker_active(db, settings):
         return {"action": "busy"}
     cond = (conditions or conditions_mod.recovery_conditions)(settings)

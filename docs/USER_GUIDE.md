@@ -40,6 +40,7 @@ Open <http://localhost:3000>. The dashboard only listens on this PC.
 | **Autonomy & approvals** | Approve or reject pending actions; change the global limit or a repository's policy (mode, operations, files and lines per fix, pull requests a day, a note); kill switch |
 | **Project creator** | Review project ideas; creating a repository always needs your approval |
 | **Integrations** | See AI providers, GitHub, notifications and platform services in one place, each with a real test button (GitHub rate-limit call, provider health pass, live doctor checks) and a receipt in the test history. "Send TEST notification…" asks before it sends. Secrets are never entered here: each panel shows the terminal command that configures it (`/providers` redirects here) |
+| **Updates & self-repair** | Install a newer NEXUS (tested in a separate copy first, with an automatic way back); see crashes NEXUS found in itself and let it prepare a fix for your approval: [SELF_CARE](SELF_CARE.md) |
 | **Security & audit** | Check the audit chain and the effective safety policy: write scope, automatic merge, daily PR cap, sandbox, emergency stop |
 | **Notifications** | Read and acknowledge alerts; see the nightly cycle runs and recover a missed one |
 

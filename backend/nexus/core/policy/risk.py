@@ -13,8 +13,11 @@ _CRITICAL = [
     (re.compile(r"(^|/)(secrets?|credentials?)(/|\.|$)", re.I), "secrets path"),
     (re.compile(r"^\.github/workflows/"), "CI workflow (can exfiltrate secrets)"),
     (re.compile(r"(^|/)CODEOWNERS$|^\.github/(settings|branch)"), "repository governance"),
-    (re.compile(r"^backend/nexus/(core/policy|audit)/|^backend/nexus/redaction\.py$"
-                r"|^backend/nexus/github/writer\.py$|^docs/SECURITY_MODEL\.md$"),
+    (re.compile(r"^backend/nexus/(core/policy|audit|autonomy|updater|maintenance)/"
+                r"|^backend/nexus/redaction\.py$|^backend/nexus/github/(writer|client|auth)\.py$"
+                r"|^backend/nexus/workspace/clones\.py$|^backend/nexus/repair/merge_gate\.py$"
+                r"|^backend/nexus/execution/sandbox\.py$|^scripts/windows/"
+                r"|^docs/SECURITY_MODEL\.md$"),
      "NEXUS protected path"),
 ]
 _HIGH = [

@@ -10,6 +10,7 @@ else (above all a real NEXUS data directory) is refused before a file is created
 from __future__ import annotations
 
 import argparse
+import asyncio
 import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -476,6 +477,64 @@ class FakeSpeech:
         return Speech(out.getvalue(), "audio/wav")
 
 
+def fake_updater(settings: Settings, db: Database) -> Any:
+    """E2E never asks GitHub for a newer NEXUS and never installs one: the check always finds
+    the same version, and a started update stays in its first step."""
+    import os
+
+    from nexus.db.models import SelfProblem, SelfUpdate
+    from nexus.updater import Updater
+    from nexus.updater.recipe import Recipe
+
+    old, new = "3f9c2a71" * 5, "a41d07be" * 5
+
+    class FakeUpdater(Updater):
+        def installed(self) -> dict[str, Any]:
+            return {"sha": old, "title": "Give agents cited web research", "branch": "main",
+                    "at": "2026-12-20T09:00:00+00:00", "changed_files": 0}
+
+        def blockers(self, here: dict[str, Any] | None = None, *, ignore: int | None = None
+                     ) -> list[str]:
+            # the seeded running scan would block every update
+            return [b for b in super().blockers(here, ignore=ignore)
+                    if not b.startswith("NEXUS is working")]
+
+        async def check(self) -> dict[str, Any]:
+            return self._store({
+                "checked_at": datetime.now(UTC).isoformat(), "repository": f"{OWNER}/Nexus",
+                "installed": old, "branch": "main", "state": "ready", "ahead_by": 2,
+                "reason": "2 GitHub checks passed",
+                "latest": {"sha": new, "title": "Repair crashes and update safely",
+                           "at": "2026-12-22T09:00:00Z", "signed": True},
+                "commits": [{"sha": new, "title": "Repair crashes and update safely"},
+                            {"sha": "9" * 40, "title": "Explain why a scan was skipped"}]})
+
+    updater = FakeUpdater(settings, db, launcher=lambda _id: os.getpid(),
+                          recipe=lambda _p: Recipe((), (), (), (), (), (), ()))
+    asyncio.run(updater.check())
+    now = datetime.now(UTC)
+    with db.session() as s:
+        s.add(SelfUpdate(
+            from_sha="7" * 40, to_sha="5be8d190" * 5, status="failed", requested_by="dashboard",
+            created_at=now - timedelta(days=2), finished_at=now - timedelta(days=2),
+            error="run the tests: exit code 1: 1 failed, 1161 passed",
+            steps=[{"name": "back up the database", "status": "passed", "seconds": 1.2},
+                   {"name": "install packages", "status": "passed", "seconds": 94.0},
+                   {"name": "run the tests", "status": "failed", "seconds": 212.4,
+                    "detail": "exit code 1: 1 failed, 1161 passed"}]))
+        for i, (exc, path, func, line, msg, n) in enumerate((
+                ("KeyError", "backend/nexus/ops/services.py", "restart_reason", 88,
+                 "'dashboard'", 3),
+                ("TypeError", "backend/nexus/core/policy/autonomy.py", "effective", 402,
+                 "'NoneType' object is not subscriptable", 1))):
+            s.add(SelfProblem(fingerprint=f"e2e-{i}", exception=exc, path=path, function=func,
+                              line=line, message=msg, occurrences=n,
+                              frames=[{"path": path, "line": line, "function": func}],
+                              first_seen_at=now - timedelta(days=3, hours=i),
+                              last_seen_at=now - timedelta(hours=5 + i)))
+    return updater
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8799)
@@ -545,7 +604,8 @@ def main() -> None:
     uvicorn.run(create_app(settings, db, health_interval_s=0, recovery_launcher=fake_recovery,
                            worker_launcher=fake_worker, client_factory=fake_github,
                            chat_ai_factory=FakeChatAI, voice_client_factory=FakeSpeech,
-                           research=fake_research(settings, db)),
+                           research=fake_research(settings, db),
+                           updater=fake_updater(settings, db)),
                 host="127.0.0.1", port=args.port, log_level="warning")
 
 

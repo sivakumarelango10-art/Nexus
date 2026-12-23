@@ -561,7 +561,9 @@ async def run_worker(settings: Settings, db: Database, *, max_jobs: int | None =
                 state = queue.fail(job.id, f"{exc.__class__.__name__}: {exc}", retryable=retry)
                 stats["retried" if state == "queued" else "failed"] += 1
                 _alert_failure(settings, db, job, exc, state)
-                log.warning("job %s (%s %s) failed: %s", job.id, job.kind, job.target, exc)
+                # With the traceback: a bug in NEXUS shows up under "Updates & self-repair".
+                log.error("job %s (%s %s) failed: %s", job.id, job.kind, job.target, exc,
+                          exc_info=exc)
                 if state == "queued":
                     continue
     finally:

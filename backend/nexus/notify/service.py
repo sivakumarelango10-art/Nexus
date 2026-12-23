@@ -60,6 +60,8 @@ class Category(StrEnum):
     PR_MERGED = "pr_merged"
     DELIVERY_FAILED = "delivery_failed"
     DAILY_CHECK = "daily_check"
+    SELF_UPDATE = "self_update"
+    SELF_PROBLEM = "self_problem"
     TEST = "test"
 
 

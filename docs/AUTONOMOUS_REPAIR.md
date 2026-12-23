@@ -17,6 +17,8 @@ holds, a merge. The code lives in `backend/nexus/repair/` (`service.py`, `edits.
   (`docs/AUTONOMY.md`).
 - The managed clone must be at exactly the commit the scan saw. Otherwise: "repository moved
   since the scan; rescan before repairing".
+- NEXUS's own crashes go through the same steps, started from **Updates & self-repair**
+  ([SELF_CARE §5](SELF_CARE.md)).
 
 ## 2. The steps
 

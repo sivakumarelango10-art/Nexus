@@ -5,11 +5,17 @@
   Acquires a per-user Windows mutex, checks whether the API and dashboard are already listening
   and healthy, launches only missing services, and polls both health endpoints before exiting.
   Use -NoBrowser for unattended/sign-in startup, or -CheckOnly to verify health without launching.
+
+  While an update is being installed (data\UPDATING, docs/SELF_CARE.md) this script starts
+  nothing. If the update was cut off, for example by a power loss, it first runs the updater's
+  own recovery, which puts the old version back and starts it. -Updating is used by the updater.
 #>
 param(
     [string]$Root = (Resolve-Path "$PSScriptRoot\..\..").Path,
     [switch]$NoBrowser,
     [switch]$CheckOnly,
+    [switch]$Updating,
+    [int]$DashboardPort = 3000,
     [int]$TimeoutSeconds = 30
 )
 $ErrorActionPreference = "Stop"
@@ -49,7 +55,7 @@ function Test-ApiHealth([string]$ApiHost, [int]$ApiPort) {
 
 function Test-DashboardHealth {
     try {
-        $resp = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:3000" -TimeoutSec 2
+        $resp = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$DashboardPort" -TimeoutSec 2
         return ($resp.StatusCode -eq 200)
     } catch {
         return $false
@@ -70,12 +76,26 @@ if ($CheckOnly) {
     $out = [ordered]@{
         mode = "check_only"
         api = @{ host = $apiHost; port = $apiPort; pid = (Get-ListeningPid $apiPort); healthy = $apiOk }
-        dashboard = @{ port = 3000; pid = (Get-ListeningPid 3000); healthy = $dashOk }
+        dashboard = @{ port = $DashboardPort; pid = (Get-ListeningPid $DashboardPort); healthy = $dashOk }
         healthy = ($apiOk -and $dashOk)
     } | ConvertTo-Json -Depth 4
     Write-Output $out
     if (-not ($apiOk -and $dashOk)) { exit 1 }
     exit 0
+}
+
+$marker = Join-Path $Root "data\UPDATING"
+if (-not $Updating -and (Test-Path -LiteralPath $marker)) {
+    $update = $null
+    try { $update = [System.IO.File]::ReadAllText($marker) | ConvertFrom-Json } catch { }
+    if ($null -eq $update) { throw "$marker cannot be read; see docs/SELF_CARE.md." }
+    if (Get-Process -Id $update.pid -ErrorAction SilentlyContinue) {
+        Write-Output '{"status": "update_in_progress"}'
+        exit 0
+    }
+    & $update.python -I $update.script --recover $update.plan
+    Write-Output ('{"status": "update_recovered", "exit": ' + $LASTEXITCODE + '}')
+    exit $LASTEXITCODE
 }
 
 $mutex = New-Object System.Threading.Mutex($false, "Local\NexusAiStartupLock")
@@ -102,9 +122,9 @@ try {
 
     $dashAction = "already_running"
     if (-not (Test-DashboardHealth)) {
-        $existingDashPid = Get-ListeningPid 3000
+        $existingDashPid = Get-ListeningPid $DashboardPort
         if ($null -ne $existingDashPid) {
-            throw "Port 3000 is already in use by PID $existingDashPid, but http://localhost:3000 is unhealthy."
+            throw "Port $DashboardPort is already in use by PID $existingDashPid, but http://localhost:$DashboardPort is unhealthy."
         }
         if (-not (Test-Path (Join-Path $dashDir ".next\BUILD_ID"))) {
             Push-Location $dashDir
@@ -112,7 +132,11 @@ try {
         }
         $npm = (Get-Command npm.cmd -ErrorAction Stop).Source
         $dashLog = Join-Path $logDir "dashboard.log"
-        $dashCmd = "Set-Location -LiteralPath '$dashDir'; & '$npm' run start *>> '$dashLog'"
+        # The dashboard asks port 8765 unless told otherwise: that could be another NEXUS.
+        if ($apiPort -ne 8765 -and -not $env:NEXUS_API_URL) {
+            $env:NEXUS_API_URL = "http://${apiHost}:${apiPort}"
+        }
+        $dashCmd = "Set-Location -LiteralPath '$dashDir'; & '$npm' run start -- --port $DashboardPort *>> '$dashLog'"
         Start-Process -WorkingDirectory $dashDir -WindowStyle Hidden powershell.exe `
             -ArgumentList "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", $dashCmd | Out-Null
         $dashAction = "started"
@@ -131,7 +155,7 @@ try {
     $summary = [ordered]@{
         timestamp = (Get-Date).ToString("o")
         api = @{ action = $apiAction; host = $apiHost; port = $apiPort; pid = (Get-ListeningPid $apiPort); healthy = $apiOk }
-        dashboard = @{ action = $dashAction; port = 3000; pid = (Get-ListeningPid 3000); healthy = $dashOk }
+        dashboard = @{ action = $dashAction; port = $DashboardPort; pid = (Get-ListeningPid $DashboardPort); healthy = $dashOk }
         healthy = ($apiOk -and $dashOk)
     }
     $json = $summary | ConvertTo-Json -Depth 4 -Compress
@@ -143,7 +167,7 @@ try {
     }
 
     if (-not $NoBrowser) {
-        Start-Process "http://localhost:3000"
+        Start-Process "http://localhost:$DashboardPort"
     }
 } finally {
     if ($locked) { $mutex.ReleaseMutex() }

@@ -114,6 +114,7 @@ GROUPS = [
     ("Agents and memory", ("/api/agents", "/api/chat", "/api/voice", "/api/memory")),
     ("AI, projects and notifications", ("/api/ai", "/api/ideas", "/api/integrations",
                                        "/api/notifications")),
+    ("Updates and self-repair", ("/api/self-care",)),
     ("Audit", ("/api/audit",)),
 ]
 

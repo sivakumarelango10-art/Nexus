@@ -433,3 +433,30 @@ def ensure_clone(
     git("checkout", "--detach", "FETCH_HEAD", cwd=target)
     after = git("rev-parse", "HEAD", cwd=target)
     return CloneResult(full_name, target, after, "unchanged" if after == before else "updated")
+
+
+def clone_release(full_name: str, branch: str, sha: str, target: Path, *,
+                  auth_mode: str = "auto", clone_base_url: str = "https://github.com",
+                  min_free_gb: float = 5.0) -> None:
+    """A complete, separate copy of one branch, checked out at exactly ``sha`` (the updater's
+    staging copy). Full history, because the installation is fast-forwarded from it."""
+    clean_base, _, _ = _validated_clone_base_url(clone_base_url)
+    if not _SAFE_NAME.match(full_name):
+        raise CloneError(f"unsafe repository name {full_name!r}")
+    if target.exists():
+        raise CloneError(f"{target} already exists")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    free_gb = shutil.disk_usage(target.parent).free / 1024**3
+    if free_gb < min_free_gb:
+        raise CloneError(f"only {free_gb:.1f} GB free; need {min_free_gb} GB")
+    try:
+        cred = resolve_clone_credential(auth_mode, os.environ)
+    except CredentialError as exc:
+        raise CloneError(str(exc)) from exc
+    with _clone_askpass_env(cred, clean_base) as (auth_env, secret):
+        git("clone", "--no-tags", "--single-branch", "--branch", branch,
+            "--no-recurse-submodules", f"{clean_base}/{full_name}.git", str(target),
+            timeout_s=900, _auth_env=auth_env, _secret=secret)
+    git("checkout", "--detach", sha, cwd=target)
+    if git("rev-parse", "HEAD", cwd=target) != sha:
+        raise CloneError(f"the downloaded copy is not at {sha[:9]}")

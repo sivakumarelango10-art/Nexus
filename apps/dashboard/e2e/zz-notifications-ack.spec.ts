@@ -1,5 +1,7 @@
 import { expect, ready, test } from "./fixtures";
 
+// Runs last (files run in name order against one server): other tests need the unread alerts.
+
 // 2026-12-12: "Acknowledge all" must clear every unread notification, and a refused request must
 // say why instead of blaming the API.
 test("acknowledge all clears the unread notifications", async ({ page }) => {

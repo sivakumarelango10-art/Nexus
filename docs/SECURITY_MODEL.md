@@ -97,6 +97,15 @@ Patches NEXUS writes to its own code may never touch: `backend/nexus/core/policy
 `backend/nexus/redaction.py`, `backend/nexus/audit/`, `docs/SECURITY_MODEL.md`, or the git wrapper.
 Those changes always require human review regardless of risk tier.
 
+The same holds for everything that decides, isolates or installs: `backend/nexus/autonomy/`,
+`updater/`, `maintenance/`, `github/client.py`, `github/writer.py`, `github/auth.py`,
+`workspace/clones.py`, `repair/merge_gate.py`, `execution/sandbox.py` and `scripts/windows/`
+(`core/policy/risk.py` marks them critical, which blocks the patch).
+
+A branch push to NEXUS's own repository always needs a person's approval, in every autonomy mode
+(`core/policy/autonomy.py`). Updates install only a signed commit from the default branch whose
+GitHub checks passed. Details: [SELF_CARE](SELF_CARE.md).
+
 ## 8. Write path guarantees (Phases 5–9, implemented and tested)
 
 - **Separate writer.** `github/client.py` stays read-only. All writes go through

@@ -45,6 +45,18 @@ release is in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
   malformed `?repo=` address crashed the page.
 - Logs and memory also mask Sarvam-style keys (`sk_…`).
 
+## Unreleased: updates and self-repair (2026-12-23)
+
+- New page **Updates & self-repair**: NEXUS tests a newer version of itself in a separate copy,
+  installs it, and goes back by itself if anything fails ([SELF_CARE](docs/SELF_CARE.md)).
+- NEXUS lists its own crashes and can prepare a fix. Nothing is pushed without your approval.
+- By default it only checks after the nightly cycle and tells you. New settings
+  `NEXUS_SELF_UPDATE`, `NEXUS_SELF_REPAIR`, `NEXUS_SELF_REPO`; new commands `nexus update` and
+  `nexus problems`.
+- Stricter: NEXUS may no longer patch its approval, updater, sandbox, clone or Windows script code,
+  and a push to its own repository always needs approval.
+- API crashes and failed jobs are now logged with their traceback.
+
 ## Unreleased: web research in chat (2026-12-22)
 
 - Tick **Search the web**, or write "search the web for …": the answer cites numbered sources you

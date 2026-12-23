@@ -348,3 +348,39 @@ export interface IntegrationTestResult {
   providers?: ProviderStatus[]; failed?: string[]; warnings?: string[];
   checks?: DiagnosticCheck[];
 }
+
+export interface SelfVersion { sha: string; title: string; at: string | null }
+export interface SelfUpdateStep {
+  name: string; status: "running" | "passed" | "failed"; seconds?: number; detail?: string;
+}
+export type SelfUpdateStatus = "preparing" | "switching" | "installed" | "failed" | "rolled_back"
+  | "rollback_failed";
+export interface SelfUpdateRow {
+  id: number; from_sha: string; to_sha: string; status: SelfUpdateStatus; error: string | null;
+  requested_by: string; steps: SelfUpdateStep[]; created_at: string; finished_at: string | null;
+}
+export interface SelfUpdateCheck {
+  state: "current" | "ready" | "waiting" | "blocked"; reason: string; checked_at: string;
+  latest: (SelfVersion & { signed: boolean }) | null; commits: { sha: string; title: string }[];
+}
+export type SelfProblemState = "open" | "working" | "prepared" | "not_fixed" | "fixed"
+  | "dismissed";
+export interface SelfProblemRow {
+  id: number; exception: string; message: string | null; path: string; line: number;
+  function: string; frames: { path: string; line: number; function: string }[];
+  occurrences: number; first_seen_at: string; last_seen_at: string;
+  dismissed_reason: string | null; state: SelfProblemState; protected: string | null;
+  repair: { goal_id: number; status: string | null; explanation: string | null;
+    risk_tier: string | null; files: string[]; diff: string; pr_url: string | null;
+    problem: string | null } | null;
+}
+export interface SelfCare {
+  update: {
+    mode: "off" | "notify" | "install"; repository: string;
+    installed: { sha: string | null; title?: string; at?: string; branch?: string;
+      error?: string };
+    check: SelfUpdateCheck | null; blockers: string[]; updates: SelfUpdateRow[];
+  };
+  repair: { mode: "off" | "notify" | "prepare"; repository: string; blocked: string | null;
+    problems: SelfProblemRow[] };
+}

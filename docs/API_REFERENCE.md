@@ -441,6 +441,39 @@ A real connection test with an audit receipt. GitHub: `/rate_limit` + `/user` (r
 
 
 
+## Updates and self-repair
+
+### `GET /api/self-care`
+
+The installed version, the last check for a newer one, recent updates with their steps, and problems NEXUS recorded in itself.
+
+
+### `POST /api/self-care/check` — **token**
+
+Ask GitHub for a newer version (read-only) and read new problems from the log. Works during emergency STOP, because it changes nothing.
+
+
+### `POST /api/self-care/updates` — **token**
+
+Install exactly the version the last check found ready. It is tested in a separate copy first and rolled back on failure. 409 with the reasons when it cannot start.
+
+- Body (JSON):
+  - `sha`: string
+  - `confirm`: boolean
+
+### `POST /api/self-care/problems/{problem_id}/repair` — **token**
+
+Prepare a fix for one problem in an isolated copy. Nothing is pushed without a separate approval. 409 when a rule, policy or emergency STOP refuses.
+
+
+### `POST /api/self-care/problems/{problem_id}/dismiss` — **token**
+
+Hide a problem until it happens again (reason required).
+
+- Body (JSON):
+  - `reason`: string
+
+
 ## Audit
 
 ### `GET /api/audit/verify`

@@ -160,6 +160,11 @@ Dedicated module `backend/nexus/research/`:
   6. Switch launcher target atomically and verify post-switch health.
   7. Roll back automatically (code + DB backup if migration failed) if any verification fails.
 
+  As built ([SELF_CARE](SELF_CARE.md)): the source is the newest signed commit of the default branch
+  with passed checks instead of a release tag, and the switch replaces the folders of the one
+  installation instead of a launcher target. The repository maintenance scheduler above is not
+  built; the nightly cycle keeps scanning as before.
+
 ### 2.6 Security Boundaries Summary
 
 | Boundary | Enforcement Mechanism |

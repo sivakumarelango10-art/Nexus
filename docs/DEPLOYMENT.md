@@ -110,6 +110,9 @@ It shows the data as of the last publish, says how old it is, and has no buttons
 
 ## 4. Upgrading
 
+The page **Updates & self-repair** does all of this with a test run first and an automatic way back
+([SELF_CARE](SELF_CARE.md)). By hand:
+
 1. Check the release notes ([RELEASE_NOTES](RELEASE_NOTES.md)).
 2. Stop NEXUS and take a backup:
    ```powershell
